@@ -93,7 +93,9 @@ export function EntryEnvironmentTable() {
   const submit = async (acknowledgeMask = false) => {
     setSaving(true);
     try {
-      await putTenantEnv(emailInput, modeInput, acknowledgeMask);
+      // An existing row is addressed by its key (the sub): an email can belong to
+      // users of more than one brand, and the API refuses to guess between them.
+      await putTenantEnv(editTarget?.userId || emailInput, modeInput, acknowledgeMask);
       setModalOpen(false);
       setMaskConfirmOpen(null);
       await refresh();
@@ -146,7 +148,7 @@ export function EntryEnvironmentTable() {
                 <Button variant="inline-link" onClick={() => openEdit(i)}>
                   {t('optimization.tenantEnv.edit')}
                 </Button>
-                <Button variant="inline-link" onClick={() => remove(i.email)}>
+                <Button variant="inline-link" onClick={() => remove(i.userId || i.email)}>
                   {t('optimization.tenantEnv.remove')}
                 </Button>
               </SpaceBetween>

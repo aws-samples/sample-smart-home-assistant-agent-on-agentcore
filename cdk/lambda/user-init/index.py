@@ -13,6 +13,9 @@ from datetime import datetime, timezone
 
 import boto3
 
+# Binds a self-registered user to the brand whose app client they signed up through.
+import brands
+
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
@@ -315,6 +318,24 @@ def rebuild_tool_policy(tool_name):
 # Handler
 # ---------------------------------------------------------------------------
 
+def _bind_brand(event, user_sub: str) -> None:
+    """Bind a self-registered user to the brand of the app client they used.
+
+    The one moment the client legitimately decides the brand: sign-up through
+    brand X's app makes a brand X user. Afterwards the binding, not the client,
+    decides (brands.py; pre-auth refuses the same account on another brand's app).
+    A client that belongs to no brand binds nothing. Never fails the sign-up.
+    """
+    client_id = (event.get("callerContext") or {}).get("clientId", "")
+    try:
+        brand = brands.brand_for_client(brands.registry(table), client_id)
+        if brand:
+            bound = brands.bind(table, user_sub, brand, f"signup:{client_id}")
+            logger.info("bound new user %s... to brand %s", user_sub[:8], bound)
+    except Exception as e:  # noqa: BLE001
+        logger.error("brand binding failed for %s...: %s", user_sub[:8], e)
+
+
 def handler(event, context):
     """Cognito Post-Confirmation trigger handler."""
     logger.info("Event: %s", json.dumps(event, default=str))
@@ -330,6 +351,8 @@ def handler(event, context):
     if not user_sub:
         logger.warning(f"No sub in trigger event for user '{username}', skipping")
         return event
+
+    _bind_brand(event, user_sub)
 
     if not GATEWAY_ID or GATEWAY_ID == "PLACEHOLDER_SET_BY_SETUP_SCRIPT":
         logger.warning("GATEWAY_ID not configured, skipping auto-provision")

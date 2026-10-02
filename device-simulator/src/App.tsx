@@ -17,6 +17,8 @@ import VirtualClock from './components/VirtualClock';
 import MediaSync from './components/MediaSync';
 import LoginPage from './auth/LoginPage';
 import { getCurrentSession, refreshSession, getUserSub, ensureIotPolicyAttached, signOut, AuthTokens } from './auth/CognitoAuth';
+import { currentBrand } from './auth/brand';
+import { completeHostedSignIn } from './auth/HostedLogin';
 import { useI18n } from './i18n';
 import { detectInitialTheme, setTheme, Theme } from './theme/applyTheme';
 
@@ -42,6 +44,7 @@ const MOON_ICON = (
 const App: React.FC = () => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [loginError, setLoginError] = useState('');
   const [userSub, setUserSub] = useState('');
   const [connected, setConnected] = useState(false);
   const [theme, setLocalTheme] = useState<Theme>(() => detectInitialTheme());
@@ -64,12 +67,19 @@ const App: React.FC = () => {
 
   // On load, refresh the cached Cognito session so MQTT + IoT policy attach
   // start on a freshly-issued idToken. Fall back to the stored session if
-  // refresh fails.
+  // refresh fails. Back from managed login (an `oidc` brand), the code is
+  // exchanged first and its brand-new tokens are used as they are.
   useEffect(() => {
     (async () => {
       try {
+        const hosted = await completeHostedSignIn();
+        if (hosted.status === 'error') setLoginError(hosted.message);
         let tokens: AuthTokens;
-        try { tokens = await refreshSession(); } catch { tokens = await getCurrentSession(); }
+        if (hosted.status === 'signedIn') {
+          tokens = hosted.tokens;
+        } else {
+          try { tokens = await refreshSession(); } catch { tokens = await getCurrentSession(); }
+        }
         const sub = await getUserSub();
         setUserSub(sub);
         setIsAuthenticated(true);
@@ -108,8 +118,12 @@ const App: React.FC = () => {
   }
 
   if (!isAuthenticated) {
-    return <LoginPage onAuthenticated={handleAuthenticated} />;
+    return <LoginPage onAuthenticated={handleAuthenticated} initialError={loginError} />;
   }
+
+  // The brand's accent tints the logo; brandConfig.ts only lets hex through.
+  const brand = currentBrand();
+  const logoColor = brand.color ?? '#0972d3';
 
   // The screen-sync master. Looked up rather than hardcoded: the catalog marks it
   // with a `sync_mode` capability, so a second syncable light would be found here
@@ -121,10 +135,10 @@ const App: React.FC = () => {
     <TopNavigation
       identity={{
         href: '#',
-        title: t('app.title'),
+        title: `${brand.displayName} · ${t('app.title')}`,
         logo: {
           src: 'data:image/svg+xml;utf8,' + encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0972d3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>'
+            `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="${logoColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>`
           ),
           alt: 'logo',
         },

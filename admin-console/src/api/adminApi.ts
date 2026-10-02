@@ -232,7 +232,11 @@ export async function updateSettings(
 }
 
 export interface SessionInfo {
+  /** The row key: the user's Cognito sub (an email on rows older than the sub
+   *  keying). Never shown on its own when `email` is present. */
   userId: string;
+  /** Display only — users of different brands can share one. */
+  email?: string;
   sessionId: string;
   lastActiveAt: string;
   totalTokens7d?: number;
@@ -1032,10 +1036,10 @@ export async function importRegistryRecords(
 // ---------------------------------------------------------------------------
 
 export async function stopSession(sessionId: string, kind?: 'text' | 'voice'): Promise<void> {
-  // The runtime uses AWS_IAM (SigV4) auth now (see docs §9.7), so calling
-  // StopRuntimeSession directly from the browser with a Bearer JWT fails with
-  // 403 "Authorization method mismatch". Route through the admin Lambda
-  // instead — it already has bedrock-agentcore:StopRuntimeSession granted.
+  // Routed through the admin Lambda, which forwards the admin's own idToken as
+  // the bearer: the runtimes are CUSTOM_JWT and refuse SigV4 on every operation,
+  // StopRuntimeSession included (cdk/lambda/admin-api/runtime_bearer.py). Going
+  // through the Lambda keeps the session-record cleanup next to the stop.
   //
   // `kind` selects which runtime ARN to target. Text and voice sessions share
   // the same sessionId (chatbot derives it from the Cognito sub) but live on
@@ -1881,7 +1885,9 @@ export const stopABTest = (testId: string) =>
 export type EntryEnvironmentMode = 'default' | 'ab-bundles' | 'ab-targets';
 
 export interface TenantEnvOverride {
+  /** Display email (the row is keyed by `userId`, the user's sub). */
   email: string;
+  userId?: string;
   mode: EntryEnvironmentMode;
   updatedAt?: string;
   updatedBy?: string;

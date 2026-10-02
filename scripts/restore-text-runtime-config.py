@@ -13,8 +13,11 @@ leaves the runtime looking healthy and quietly broken:
     retrieved (episodes are stored under `/strategy/{id}/...`, so without the id
     the namespace cannot be built and the entry is skipped)
   - SKILLS_TABLE_NAME goes, so per-user prompts, models and grants stop being read
-  - the requestHeaderAllowlist goes, so the Runtime edge DROPS the chatbot's
-    forwarded idToken and every Gateway call loses the end user's identity
+  - the CUSTOM_JWT authorizer can go if agentcore.json no longer declares it, and
+    the runtime is back on AWS_IAM: every chatbot request is refused (the
+    container verifies the token itself, so it fails closed rather than open)
+  - the requestHeaderAllowlist goes, so the Runtime edge DROPS the user's
+    `Authorization` and the container sees a request with no identity
   - filesystemConfigurations goes, so /mnt/workspace is unmounted and the code
     interpreter's artifacts have nowhere to land
   - protocolConfiguration goes
@@ -32,9 +35,27 @@ half-remembered.
 
 So the whole sequence for an orchestrator change is:
 
-    ./venv/bin/python scripts/sync-agent-code.py
+    ./venv/bin/python scripts/sync-agent-code.py --voice
     cd .agentcore-project/smarthome && agentcore deploy -y && cd -
     ./venv/bin/python scripts/restore-text-runtime-config.py
+    ./venv/bin/python scripts/restore-text-runtime-config.py --bundles
+
+and for the voice runtime:
+
+    ./venv/bin/python scripts/restore-text-runtime-config.py --voice
+
+The voice runtime runs the TEXT runtime's CodeZip with `voice_agent.py` as the
+entrypoint — it is the same agent/ package with the same pinned dependencies
+(strands-agents[bidi]). `--voice` points it at the artifact the last text deploy
+built. It used to be deployed from its own CLI project, but that copy was never
+refreshed (sync-agent-code.py named a directory that does not exist) and the CLI
+later rewrote that project's runtime into a `harnesses` entry, so a deploy there
+would no longer update the runtime and could remove it.
+
+`--bundles` re-mirrors the A/B bundles runtime from the primary (same artifact,
+same inbound auth, env identical but for ENABLE_BUNDLE_HOOK), so the two arms
+cannot drift after a text deploy. `--voice` restores the voice runtime's env and
+inbound auth. Every mode reads the inbound auth back and fails if it did not stick.
 
 Values come from the live deployment (cdk-outputs.json, agentcore-state.json, the
 A2A deployed-state.json) rather than being hardcoded, and are MERGED onto whatever
@@ -52,6 +73,9 @@ from pathlib import Path
 
 import boto3
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime_inbound  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 CDK_OUTPUTS = ROOT / "cdk-outputs.json"
 AGENTCORE_STATE = ROOT / "agentcore-state.json"
@@ -64,10 +88,91 @@ def _load(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+BUNDLES_RUNTIME_NAME = "smarthome_bundles"
+
+
+def _authorizer(region: str, cdk_out: dict) -> tuple[dict, dict]:
+    """(CUSTOM_JWT block, the env the container needs to verify tokens itself)."""
+    client_ids = runtime_inbound.client_ids_from_outputs(cdk_out)
+    authorizer = runtime_inbound.jwt_authorizer(region, cdk_out["UserPoolId"], client_ids)
+    return authorizer, {"COGNITO_USER_POOL_ID": cdk_out["UserPoolId"],
+                        "COGNITO_APP_CLIENT_IDS": ",".join(client_ids)}
+
+
+def restore_voice(ac_state: dict, cdk_out: dict, region: str) -> int:
+    runtime_id = ac_state.get("voiceRuntimeId", "")
+    if not runtime_id:
+        sys.exit("no voiceRuntimeId in agentcore-state.json")
+    ac = boto3.client("bedrock-agentcore-control", region_name=region)
+    authorizer, identity_env = _authorizer(region, cdk_out)
+    text = ac.get_agent_runtime(agentRuntimeId=ac_state["runtimeId"])
+    env = {
+        "AWS_REGION": region, "DISABLE_ADOT": "1",
+        "SKILLS_TABLE_NAME": cdk_out.get("SkillsTableName", "smarthome-skills"),
+        "RUNTIME_SESSIONS_TABLE_NAME": cdk_out.get(
+            "RuntimeSessionsTableName", "smarthome-runtime-sessions"),
+        "NOVA_SONIC_MODEL_ID": "amazon.nova-2-sonic-v1:0",
+        **identity_env,
+    }
+    # The gateway the voice tools come from is the text runtime's.
+    for k, v in (text.get("environmentVariables") or {}).items():
+        if k.startswith("AGENTCORE_GATEWAY_") and (k.endswith("_URL") or k.endswith("_ARN")):
+            env[k] = v
+    rt = runtime_inbound.wait_ready(ac, runtime_id)
+    code = dict((text.get("agentRuntimeArtifact") or {}).get("codeConfiguration") or {})
+    if not code:
+        sys.exit("the text runtime has no codeConfiguration to share with voice")
+    code["entryPoint"] = ["opentelemetry-instrument", "voice_agent.py"]
+    runtime_inbound.update_runtime(
+        ac, runtime_id, authorizer=authorizer, env_updates=env, info=rt,
+        overrides={"protocolConfiguration": {"serverProtocol": "HTTP"},
+                   "agentRuntimeArtifact": {"codeConfiguration": code}})
+    print(f"voice runtime {runtime_id}: text CodeZip {code['code']['s3']['prefix'][:12]}... "
+          f"with voice_agent.py, CUSTOM_JWT + env restored; waiting for READY...")
+    runtime_inbound.verify_inbound(ac, runtime_id, authorizer, "voice runtime")
+    print("  inbound auth read back: CUSTOM_JWT + Authorization allowlisted")
+    return 0
+
+
+def restore_bundles(ac_state: dict, cdk_out: dict, region: str) -> int:
+    """Mirror the primary onto the bundles runtime (run after restoring the primary)."""
+    ac = boto3.client("bedrock-agentcore-control", region_name=region)
+    bundles_id = ""
+    for page in ac.get_paginator("list_agent_runtimes").paginate():
+        for rt in page.get("agentRuntimes", []):
+            if rt.get("agentRuntimeName") == BUNDLES_RUNTIME_NAME:
+                bundles_id = rt["agentRuntimeId"]
+    if not bundles_id:
+        print(f"no {BUNDLES_RUNTIME_NAME} runtime; nothing to mirror")
+        return 0
+    primary = runtime_inbound.wait_ready(ac, ac_state["runtimeId"])
+    authorizer, _ = _authorizer(region, cdk_out)
+    if runtime_inbound.inbound_problems(primary, authorizer):
+        sys.exit("restore the primary first: its inbound auth is not CUSTOM_JWT yet")
+    env = dict(primary.get("environmentVariables") or {})
+    env["ENABLE_BUNDLE_HOOK"] = "1"
+    overrides = {k: primary[k] for k in (
+        "agentRuntimeArtifact", "roleArn", "networkConfiguration",
+        "protocolConfiguration", "filesystemConfigurations") if k in primary}
+    # Replaced, not merged: the arms differ only in ENABLE_BUNDLE_HOOK.
+    overrides["environmentVariables"] = env
+    runtime_inbound.update_runtime(ac, bundles_id, authorizer=authorizer,
+                                   overrides=overrides)
+    print(f"bundles runtime {bundles_id}: mirrored from the primary; waiting for READY...")
+    runtime_inbound.verify_inbound(ac, bundles_id, authorizer, "bundles runtime")
+    print("  inbound auth read back: CUSTOM_JWT + Authorization allowlisted")
+    return 0
+
+
 def main() -> int:
     ac_state = _load(AGENTCORE_STATE)
     cdk = _load(CDK_OUTPUTS)
     cdk_out = cdk[next(iter(cdk))]
+    region_arg = ac_state.get("region") or os.environ.get("AWS_REGION", "us-west-2")
+    if "--voice" in sys.argv:
+        return restore_voice(ac_state, cdk_out, region_arg)
+    if "--bundles" in sys.argv:
+        return restore_bundles(ac_state, cdk_out, region_arg)
 
     region = ac_state.get("region") or os.environ.get("AWS_REGION", "us-west-2")
     runtime_id = ac_state.get("runtimeId", "")
@@ -142,38 +247,36 @@ def main() -> int:
     # REGISTRY_ID above is now the only A2A-related var, and it is still the gate: no
     # REGISTRY_ID means no AgentCards resolve and no `a2a_*` tool is registered.
 
+    # The inbound auth, and the two vars the container needs to verify the token
+    # a second time (agent/user_identity.py).
+    authorizer, identity_env = _authorizer(region, cdk_out)
+    client_ids = authorizer["customJWTAuthorizer"]["allowedAudience"]
+    env_wanted.update(identity_env)
+
     ac = boto3.client("bedrock-agentcore-control", region_name=region)
-    rt = ac.get_agent_runtime(agentRuntimeId=runtime_id)
+    rt = runtime_inbound.wait_ready(ac, runtime_id)
+    before = set(rt.get("environmentVariables") or {})
 
-    env = dict(rt.get("environmentVariables") or {})
-    before = set(env)
-    env.update(env_wanted)
-
-    ac.update_agent_runtime(
-        agentRuntimeId=runtime_id,
-        agentRuntimeArtifact=rt["agentRuntimeArtifact"],
-        roleArn=rt["roleArn"],
-        networkConfiguration=rt.get("networkConfiguration",
-                                    {"networkMode": "PUBLIC"}),
-        environmentVariables=env,
-        protocolConfiguration={"serverProtocol": "HTTP"},
-        # Without the allowlist the Runtime edge drops this header before the
-        # container sees it, and does so silently — the request arrives looking
-        # like one that simply chose not to forward a user token.
-        requestHeaderConfiguration={
-            "requestHeaderAllowlist": [
-                "X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken"]},
-        filesystemConfigurations=[{"sessionStorage": {"mountPath": "/mnt/workspace"}}],
-    )
+    sent = runtime_inbound.update_runtime(
+        ac, runtime_id, authorizer=authorizer, env_updates=env_wanted, info=rt,
+        overrides={
+            "protocolConfiguration": {"serverProtocol": "HTTP"},
+            "filesystemConfigurations": [
+                {"sessionStorage": {"mountPath": "/mnt/workspace"}}],
+        })
+    env = sent["environmentVariables"]
 
     restored = sorted(set(env) - before)
     print(f"runtime {runtime_id}")
     print(f"  env: {len(env)} vars ({len(restored)} restored: {restored})")
-    print("  protocol=HTTP, header allowlist, /mnt/workspace: applied")
+    print(f"  CUSTOM_JWT (audience {client_ids}), Authorization allowlisted, "
+          f"protocol=HTTP, /mnt/workspace: applied")
     # platformVersion is not passed, so the runtime keeps whichever it is on.
     print(f"  platform {rt.get('platformVersion') or 'V1'} kept")
-    print("  NOTE: the runtime goes UPDATING before it is READY: ~1 minute on V1, "
-          "several on V2 while the snapshot is prepared.")
+    print("  waiting for READY to read the inbound config back "
+          "(~1 minute on V1, several on V2 while the snapshot is prepared)...")
+    runtime_inbound.verify_inbound(ac, runtime_id, authorizer, "text runtime")
+    print("  inbound auth read back: CUSTOM_JWT + Authorization allowlisted")
     return 0
 
 

@@ -1,7 +1,24 @@
+/**
+ * One sign-in brand, as the deploy scripts write it. All brands share the
+ * platform user pool; each signs in through its own app client. Read through
+ * auth/brand.ts, which validates the entries and falls back to a single
+ * password brand on `cognitoClientId` when the list is absent or empty.
+ */
+export interface BrandConfig {
+  id: string;
+  displayName: string;
+  clientId: string;
+  login: 'password' | 'oidc';
+  idpName?: string;
+  color?: string;
+}
+
 interface AppConfig {
   cognitoUserPoolId: string;
   cognitoClientId: string;
+  // Platform pool's managed-login domain (bare host), used by `oidc` brands.
   cognitoDomain: string;
+  brands?: BrandConfig[];
   cognitoIdentityPoolId: string;
   agentRuntimeArn: string;
   // Bundles-mode runtime ARN (direct invocation for users in ab-bundles mode).
@@ -30,6 +47,7 @@ export function getConfig(): AppConfig {
     cognitoUserPoolId: raw.cognitoUserPoolId ?? '',
     cognitoClientId: raw.cognitoClientId ?? '',
     cognitoDomain: raw.cognitoDomain ?? '',
+    brands: Array.isArray(raw.brands) ? raw.brands : undefined,
     cognitoIdentityPoolId: raw.cognitoIdentityPoolId ?? '',
     agentRuntimeArn: raw.agentRuntimeArn ?? '',
     bundlesRuntimeArn: raw.bundlesRuntimeArn ?? '',

@@ -14,6 +14,8 @@ import * as apigw from "aws-cdk-lib/aws-apigateway";
 import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
+import * as kms from "aws-cdk-lib/aws-kms";
+import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import { Construct } from "constructs";
 import * as path from "path";
 
@@ -53,59 +55,136 @@ export class SmartHomeStack extends cdk.Stack {
     const userPoolDomain = userPool.addDomain("SmartHomeDomain", {
       cognitoDomain: { domainPrefix: `smarthome-${cdk.Aws.ACCOUNT_ID}` },
     });
+    const platformHostedUi = `${userPoolDomain.domainName}.auth.${cdk.Aws.REGION}.amazoncognito.com`;
+
+    // ========================
+    // Brand AWS-B: its own account system, federated into the platform pool
+    // ========================
+    // Several brands share this one pool, the agent and the gateways. Brand AWS-A
+    // signs users in with platform accounts through `SmartHomeAppClient`; brand
+    // AWS-B keeps its OWN account system and federates it in over OIDC, so its
+    // users never migrate and the agent still sees a single token issuer (each
+    // AgentCore authorizer trusts exactly one discovery URL). The pool below plays
+    // AWS-B's IdP in this demo; in production it is the brand's existing IdP.
+    const awsBIdpPool = new cognito.UserPool(this, "AwsBIdpUserPool", {
+      userPoolName: "aws-b-idp",
+      selfSignUpEnabled: false,
+      signInAliases: { email: true },
+      autoVerify: { email: true },
+      passwordPolicy: { minLength: 8, requireLowercase: true, requireUppercase: true,
+                        requireDigits: true, requireSymbols: false },
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    // Cognito refuses a domain prefix containing "aws", "amazon" or "cognito"
+    // ("Invalid request provided" — it does not say which rule).
+    awsBIdpPool.addDomain("AwsBIdpDomain", {
+      cognitoDomain: { domainPrefix: `brandb-idp-${cdk.Aws.ACCOUNT_ID}` },
+    });
+    const awsBIdpClient = awsBIdpPool.addClient("AwsBIdpFederationClient", {
+      userPoolClientName: "smarthome-platform-federation",
+      generateSecret: true,
+      oAuth: {
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+        callbackUrls: [`https://${platformHostedUi}/oauth2/idpresponse`],
+      },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+    });
+    // The brand hands the platform an OIDC client secret; it lives in Secrets
+    // Manager and reaches the identity provider as a dynamic reference.
+    const awsBIdpClientSecret = new secretsmanager.Secret(this, "AwsBIdpClientSecret", {
+      secretName: "smarthome/brands/aws-b/oidc-client-secret",
+      description: "OIDC client secret the AWS-B identity provider issued to the platform",
+      secretStringValue: awsBIdpClient.userPoolClientSecret,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const awsBIdentityProvider = new cognito.UserPoolIdentityProviderOidc(this, "AwsBIdentityProvider", {
+      userPool,
+      name: "AWS-B",
+      clientId: awsBIdpClient.userPoolClientId,
+      clientSecret: awsBIdpClientSecret.secretValue.unsafeUnwrap(),
+      issuerUrl: `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${awsBIdpPool.userPoolId}`,
+      scopes: ["openid", "email", "profile"],
+      attributeMapping: { email: cognito.ProviderAttribute.other("email") },
+      attributeRequestMethod: cognito.OidcAttributeRequestMethod.GET,
+    });
+    // AWS-B's app client on the PLATFORM pool: managed login, authorization code +
+    // PKCE, and only the AWS-B IdP — so it cannot be used with a platform password.
+    // Callback URLs are set once the CloudFront domains exist (below).
+    const awsBAppClient = userPool.addClient("AwsBAppClient", {
+      userPoolClientName: "aws-b-app",
+      generateSecret: false,
+      authFlows: {},
+      oAuth: {
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+        callbackUrls: ["http://localhost:3000/"],
+        logoutUrls: ["http://localhost:3000/"],
+      },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.custom("AWS-B")],
+    });
+    awsBAppClient.node.addDependency(awsBIdentityProvider);
 
     // ========================
     // Cognito Identity Pool (for IoT device simulator)
     // ========================
     const identityPool = new cognito.CfnIdentityPool(this, "SmartHomeIdentityPool", {
       identityPoolName: "smarthome_identity_pool",
-      allowUnauthenticatedIdentities: true,
-      cognitoIdentityProviders: [{
-        clientId: userPoolClient.userPoolClientId,
+      // No guest identities. Every client signs in first, and a guest role is a
+      // standing grant to anyone holding the pool id (which ships in config.js).
+      allowUnauthenticatedIdentities: false,
+      // Every brand's app client: the device simulator federates whichever
+      // client its user signed in through.
+      cognitoIdentityProviders: [userPoolClient, awsBAppClient].map((c) => ({
+        clientId: c.userPoolClientId,
         providerName: userPool.userPoolProviderName,
-      }],
+      })),
     });
 
-    const unauthRole = new iam.Role(this, "CognitoUnauthRole", {
-      assumedBy: new iam.FederatedPrincipal("cognito-identity.amazonaws.com", {
-        StringEquals: { "cognito-identity.amazonaws.com:aud": identityPool.ref },
-        "ForAnyValue:StringLike": { "cognito-identity.amazonaws.com:amr": "unauthenticated" },
-      }, "sts:AssumeRoleWithWebIdentity"),
-    });
-    unauthRole.addToPolicy(new iam.PolicyStatement({
-      actions: ["iot:Connect", "iot:Subscribe", "iot:Receive", "iot:Publish"],
-      resources: ["*"],
-    }));
-
+    // `.withSessionTags()` adds sts:TagSession to the trust policy. Required: the
+    // Identity Pool now passes the User Pool `sub` as the session tag `usersub`
+    // (below), and AssumeRoleWithWebIdentity with tags fails for every user,
+    // console and chatbot included, if the role does not allow tagging.
     const authRole = new iam.Role(this, "CognitoAuthRole", {
       assumedBy: new iam.FederatedPrincipal("cognito-identity.amazonaws.com", {
         StringEquals: { "cognito-identity.amazonaws.com:aud": identityPool.ref },
         "ForAnyValue:StringLike": { "cognito-identity.amazonaws.com:amr": "authenticated" },
-      }, "sts:AssumeRoleWithWebIdentity"),
+      }, "sts:AssumeRoleWithWebIdentity").withSessionTags(),
     });
-    // Authenticated users can connect to IoT Core and subscribe/publish on
-    // any topic. Per-user isolation at the topic level is NOT enforced by
-    // this IAM policy — that would require mapping the Identity Pool
-    // identity ID (which is what `cognito-identity.amazonaws.com:sub` resolves
-    // to in policy conditions) back to the User Pool `sub` our topic scheme
-    // uses, which isn't trivial. Instead:
-    //   • The agent→Lambda path is gated: iot-control derives the User Pool
-    //     `sub` from the validated JWT and publishes to
-    //     `smarthome/<sub>/<device>/command` only. The LLM cannot forge it.
-    //   • Device-simulator clients only subscribe to their own
-    //     `smarthome/<own-sub>/+` filter, so browser-side isolation holds as
-    //     long as the device-simulator client composes topics correctly.
-    // A determined user can still subscribe to another user's topics with
-    // raw MQTT; closing that would require an IoT Core Policy keyed on a
-    // Cognito User Pool custom claim (future hardening).
+
+    // Per-user MQTT isolation. The topic scheme is `smarthome/<User Pool sub>/...`,
+    // but the obvious policy variable, `cognito-identity.amazonaws.com:sub`, is the
+    // IDENTITY POOL id, not that sub — which is why every user used to get `*`.
+    // Principal tags close the gap: the Identity Pool copies the token's `sub`
+    // claim into the session tag `usersub`, and the policy keys every MQTT
+    // resource on `${aws:PrincipalTag/usersub}`. A user can now connect only as
+    // `<own sub>-*`, and subscribe, receive and publish only under their own
+    // prefix; another user's `/command`, `/state` and `/history` are out of reach.
+    // The iot-control Lambda (the agent's path) is unaffected: it has its own role.
+    new cognito.CfnIdentityPoolPrincipalTag(this, "IdentityPoolPrincipalTags", {
+      identityPoolId: identityPool.ref,
+      identityProviderName: userPool.userPoolProviderName,
+      principalTags: { usersub: "sub" },
+      useDefaults: false,
+    });
+    const iotArn = (kind: string, rest: string) =>
+      `arn:aws:iot:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:${kind}/${rest}`;
     authRole.addToPolicy(new iam.PolicyStatement({
-      actions: ["iot:Connect", "iot:Subscribe", "iot:Receive", "iot:Publish"],
-      resources: ["*"],
+      actions: ["iot:Connect"],
+      resources: [iotArn("client", "${aws:PrincipalTag/usersub}-*")],
+    }));
+    authRole.addToPolicy(new iam.PolicyStatement({
+      actions: ["iot:Subscribe"],
+      resources: [iotArn("topicfilter", "smarthome/${aws:PrincipalTag/usersub}/*")],
+    }));
+    authRole.addToPolicy(new iam.PolicyStatement({
+      actions: ["iot:Receive", "iot:Publish"],
+      resources: [iotArn("topic", "smarthome/${aws:PrincipalTag/usersub}/*")],
     }));
 
     new cognito.CfnIdentityPoolRoleAttachment(this, "IdentityPoolRoles", {
       identityPoolId: identityPool.ref,
-      roles: { authenticated: authRole.roleArn, unauthenticated: unauthRole.roleArn },
+      roles: { authenticated: authRole.roleArn },
     });
 
     // ========================
@@ -128,11 +207,11 @@ export class SmartHomeStack extends cdk.Stack {
 
     // AWS IoT Core, even for SigV4 WebSocket MQTT, enforces authorization
     // via an IoT *Policy* (distinct from IAM) — this is a long-standing quirk
-    // of connecting authenticated Cognito users. We declare a permissive
-    // policy here, and the device-simulator attaches it to each user's
-    // Cognito identity at login via iot:AttachPolicy. (The unauthenticated
-    // Cognito role happens to pass without this — only the authenticated
-    // flow trips the check.)
+    // of connecting authenticated Cognito users. The device-simulator attaches
+    // this policy to each user's Cognito identity at login via iot:AttachPolicy.
+    // For an authenticated Cognito identity the effective permission is the
+    // INTERSECTION of this policy and the role's IAM policy, so the per-user
+    // scoping lives in the IAM statements above and this one can stay broad.
     new iot.CfnPolicy(this, "DeviceSimClientPolicy", {
       policyName: "smarthome-device-sim-client",
       policyDocument: {
@@ -371,82 +450,73 @@ export class SmartHomeStack extends cdk.Stack {
     // ========================
     // Cognito Admin Group + Default Admin User
     // ========================
-    new cognito.CfnUserPoolGroup(this, "AdminGroup", {
+    const adminGroup = new cognito.CfnUserPoolGroup(this, "AdminGroup", {
       userPoolId: userPool.userPoolId,
       groupName: "admin",
       description: "Administrators who can manage agent skills",
     });
 
     const adminUsername = "admin@smarthome.local";
-    const adminPassword = "SmartHome#Admin1";
 
-    // Create the admin user with a permanent password
-    const adminUser = new cr.AwsCustomResource(this, "CreateAdminUser", {
-      onCreate: {
-        service: "CognitoIdentityServiceProvider",
-        action: "adminCreateUser",
-        parameters: {
-          UserPoolId: userPool.userPoolId,
-          Username: adminUsername,
-          TemporaryPassword: adminPassword,
-          MessageAction: "SUPPRESS",
-          UserAttributes: [
-            { Name: "email", Value: `admin@smarthome.local` },
-            { Name: "email_verified", Value: "true" },
-          ],
-        },
-        physicalResourceId: cr.PhysicalResourceId.of("admin-user"),
+    // The admin password is GENERATED, not written down. It used to be a literal
+    // here and a stack output, so every template, every cdk-outputs.json and every
+    // deploy log carried a working admin credential for every deployment of this
+    // reference solution. Secrets Manager now generates it, under a dedicated KMS
+    // key with rotation on, and only the bootstrap function below can read it.
+    // Operators fetch it from Secrets Manager when they need to sign in; scripts
+    // read it at run time and never print it (scripts/admin_credentials.py).
+    const adminSecretKey = new kms.Key(this, "AdminSecretKey", {
+      alias: "alias/smarthome-admin-secret",
+      description: "Encrypts the generated platform admin password",
+      enableKeyRotation: true,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const adminSecret = new secretsmanager.Secret(this, "AdminPasswordSecret", {
+      secretName: "smarthome/admin-password",
+      description: "Generated password of the platform administrator (Admin Console)",
+      encryptionKey: adminSecretKey,
+      generateSecretString: {
+        secretStringTemplate: JSON.stringify({ username: adminUsername }),
+        generateStringKey: "password",
+        passwordLength: 24,
+        // Characters that break shells, JSON or URLs when an operator pastes it.
+        excludeCharacters: "\"'`\\/@ :;&$|<>{}[]()",
+        requireEachIncludedType: true,
       },
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({
-          actions: ["cognito-idp:AdminCreateUser"],
-          resources: [userPool.userPoolArn],
-        }),
-      ]),
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
-    // Set a permanent password (moves user out of FORCE_CHANGE_PASSWORD state)
-    const adminSetPassword = new cr.AwsCustomResource(this, "SetAdminPassword", {
-      onCreate: {
-        service: "CognitoIdentityServiceProvider",
-        action: "adminSetUserPassword",
-        parameters: {
-          UserPoolId: userPool.userPoolId,
-          Username: adminUsername,
-          Password: adminPassword,
-          Permanent: true,
-        },
-        physicalResourceId: cr.PhysicalResourceId.of("admin-password"),
-      },
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({
-          actions: ["cognito-idp:AdminSetUserPassword"],
-          resources: [userPool.userPoolArn],
-        }),
-      ]),
+    // Creates the admin if missing and sets the secret's password as permanent,
+    // on Create AND Update — so an existing deployment moves off the old literal
+    // at its next deploy. See cdk/lambda/admin-bootstrap/index.py.
+    const adminBootstrapFn = new lambda.Function(this, "AdminBootstrapLambda", {
+      functionName: "smarthome-admin-bootstrap",
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: "index.handler",
+      code: lambda.Code.fromAsset(path.join(__dirname, "../lambda/admin-bootstrap"), {
+        exclude: ["tests", "__pycache__"],
+      }),
+      timeout: cdk.Duration.seconds(30),
     });
-    adminSetPassword.node.addDependency(adminUser);
-
-    // Add admin user to admin group
-    const adminGroupMembership = new cr.AwsCustomResource(this, "AddAdminToGroup", {
-      onCreate: {
-        service: "CognitoIdentityServiceProvider",
-        action: "adminAddUserToGroup",
-        parameters: {
-          UserPoolId: userPool.userPoolId,
-          Username: adminUsername,
-          GroupName: "admin",
-        },
-        physicalResourceId: cr.PhysicalResourceId.of("admin-group-membership"),
+    adminSecret.grantRead(adminBootstrapFn);
+    adminBootstrapFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["cognito-idp:AdminGetUser", "cognito-idp:AdminCreateUser",
+                "cognito-idp:AdminSetUserPassword", "cognito-idp:AdminAddUserToGroup"],
+      resources: [userPool.userPoolArn],
+    }));
+    const adminBootstrap = new cdk.CustomResource(this, "PlatformAdmin", {
+      serviceToken: new cr.Provider(this, "AdminBootstrapProvider", {
+        onEventHandler: adminBootstrapFn,
+      }).serviceToken,
+      properties: {
+        UserPoolId: userPool.userPoolId,
+        SecretArn: adminSecret.secretArn,
+        GroupName: "admin",
+        // Bumped to force a re-apply (e.g. after rotating the secret by hand).
+        Revision: "1",
       },
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({
-          actions: ["cognito-idp:AdminAddUserToGroup"],
-          resources: [userPool.userPoolArn],
-        }),
-      ]),
     });
-    adminGroupMembership.node.addDependency(adminUser);
+    adminBootstrap.node.addDependency(adminSecret, adminGroup);
 
     // ========================
     // DynamoDB - Skills Table
@@ -733,7 +803,9 @@ export class SmartHomeStack extends cdk.Stack {
         REGISTRY_ID: "PLACEHOLDER_SET_BY_SETUP_SCRIPT",
       },
     });
-    skillsTable.grantReadData(preTokenLambda);
+    // Read for grants and brands; write ONLY to bind a federated user to their
+    // IdP's brand on first sign-in (brands.bind, conditional, never overwrites).
+    skillsTable.grantReadWriteData(preTokenLambda);
     // Registry left the `bedrock-agentcore` namespace at GA and the broad grant no
     // longer covers it, so these are named explicitly. Read-only: this Lambda
     // decides what a token may claim and must never be able to change a record.
@@ -746,6 +818,27 @@ export class SmartHomeStack extends cdk.Stack {
     }));
     userPool.addTrigger(cognito.UserPoolOperation.PRE_TOKEN_GENERATION,
                         preTokenLambda);
+
+    // ========================
+    // Lambda - pre authentication (an account signs in only through its own brand)
+    // ========================
+    // The pool is shared, so nothing else stops a password user of one brand from
+    // presenting their credentials to another brand's app client. Fails open on
+    // its own errors: the brand claim never comes from the client, so a sign-in
+    // let through still carries the user's own brand. See lambda/pre-auth.
+    const preAuthLambda = new lambda.Function(this, "PreAuthLambda", {
+      functionName: "smarthome-pre-auth",
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: "index.handler",
+      code: lambda.Code.fromAsset(path.join(__dirname, "../lambda/pre-auth"), {
+        exclude: ["tests", "__pycache__"],
+      }),
+      timeout: cdk.Duration.seconds(5),
+      memorySize: 256,
+      environment: { SKILLS_TABLE_NAME: skillsTable.tableName },
+    });
+    skillsTable.grantReadData(preAuthLambda);
+    userPool.addTrigger(cognito.UserPoolOperation.PRE_AUTHENTICATION, preAuthLambda);
 
     // ========================
     // API Gateway - Admin API
@@ -1483,6 +1576,21 @@ export class SmartHomeStack extends cdk.Stack {
       `https://${chatbotDistribution.distributionDomainName}/`,
       `https://${skillErpDistribution.distributionDomainName}/`,
     ];
+    // AWS-B returns to the app origin itself (the SPA handles `?code=`).
+    const awsBAppUrls = [
+      "http://localhost:3000/",
+      "http://localhost:3001/",
+      `https://${chatbotDistribution.distributionDomainName}/`,
+      `https://${deviceSimDistribution.distributionDomainName}/`,
+    ];
+    const cfnAwsBClient = awsBAppClient.node.defaultChild as cognito.CfnUserPoolClient;
+    cfnAwsBClient.callbackUrLs = awsBAppUrls;
+    cfnAwsBClient.logoutUrLs = awsBAppUrls;
+    // Refresh only. Left unset, Cognito defaults to SRP and custom auth too, which
+    // would let a platform PASSWORD sign in through AWS-B's client; the browser
+    // never needs them here (sign-in is managed login, sessions refresh with
+    // REFRESH_TOKEN_AUTH). The pre-authentication trigger is the second fence.
+    cfnAwsBClient.explicitAuthFlows = ["ALLOW_REFRESH_TOKEN_AUTH"];
 
     // ========================
     // Config injection
@@ -1621,6 +1729,10 @@ export class SmartHomeStack extends cdk.Stack {
     new cdk.CfnOutput(this, "IoTEndpointOutput", { value: iotEndpointAddress });
     new cdk.CfnOutput(this, "UserPoolId", { value: userPool.userPoolId });
     new cdk.CfnOutput(this, "UserPoolClientId", { value: userPoolClient.userPoolClientId });
+    // Read by scripts/runtime_inbound.client_ids_from_outputs: every
+    // `BrandAppClientId*` output joins the runtimes' and gateways' allowedAudience.
+    new cdk.CfnOutput(this, "BrandAppClientIdAwsB", { value: awsBAppClient.userPoolClientId });
+    new cdk.CfnOutput(this, "AwsBIdpUserPoolId", { value: awsBIdpPool.userPoolId });
     new cdk.CfnOutput(this, "IdentityPoolId", { value: identityPool.ref });
     new cdk.CfnOutput(this, "CognitoDomain", {
       value: `${userPoolDomain.domainName}.auth.${cdk.Aws.REGION}.amazoncognito.com`,
@@ -1649,7 +1761,9 @@ export class SmartHomeStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, "SkillFilesBucketName", { value: skillFilesBucket.bucketName });
     new cdk.CfnOutput(this, "AdminUsername", { value: adminUsername });
-    new cdk.CfnOutput(this, "AdminPassword", { value: adminPassword });
+    // The ARN, never the value: `aws secretsmanager get-secret-value` with this
+    // id is how an operator signs in for the first time.
+    new cdk.CfnOutput(this, "AdminPasswordSecretArn", { value: adminSecret.secretArn });
     new cdk.CfnOutput(this, "KBDocsBucketName", { value: kbDocsBucket.bucketName });
     new cdk.CfnOutput(this, "KBQueryLambdaArn", { value: kbQueryLambda.functionArn });
     new cdk.CfnOutput(this, "KBServiceRoleArn", { value: kbServiceRole.roleArn });

@@ -61,7 +61,12 @@ GLOBAL_SCOPE = "__global__"
 # ---------------------------------------------------------------------------
 
 def read_intent(table, user_id: str) -> dict[str, list[str]]:
-    """The raw grants stored for one scope. `{}` when the row is absent."""
+    """The raw grants stored for one scope. `{}` when the row is absent.
+
+    `user_id` is `__global__` or a user's Cognito SUB — never an email, which two
+    users of different brands can share. Cognito calls take the username instead;
+    the two are not interchangeable (see the admin API's `_affected_users`).
+    """
     item = table.get_item(
         Key={"userId": user_id, "skillName": A2A_PERMS_SK}).get("Item") or {}
     grants = item.get("a2aGrants") or {}

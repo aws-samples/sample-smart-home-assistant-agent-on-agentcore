@@ -28,6 +28,9 @@ GENERATED = [
     # to and still be refused.
     ("a2a_manifest.py", ["admin-api"]),
     ("a2a_session.py", ["admin-api"]),
+    # Settings are keyed by sub; a stale copy still resolving sub -> email would
+    # read a same-email user of another brand's coordinates.
+    ("user_settings.py", ["admin-api", "scenario-runner"]),
 ]
 
 CASES = [(module, d) for module, dirs in GENERATED for d in dirs]

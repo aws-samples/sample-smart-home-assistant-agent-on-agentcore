@@ -8,9 +8,10 @@ a live browser and a Python sandbox with no admin lever at all.
 
 Two pieces, both pure enough to test without strands:
 
-  - `read_disabled` / `apply_disabled`: the per-user `__skill_policy__` row names
-    skills this user does NOT get, applied AFTER the merge. Only global skills are
-    worth listing (a per-user skill can simply be deleted), but any name is honoured.
+  - `read_disabled` / `apply_disabled`: the per-user `__skill_policy__` row (keyed
+    by the user's Cognito `sub`, like every per-user row) names skills this user
+    does NOT get, applied AFTER the merge. Only global skills are worth listing
+    (a per-user skill can simply be deleted), but any name is honoured.
   - `builtin_wanted`: `http_request` and `file_write` used to be registered for
     everyone unconditionally. They are registered only when an effective skill
     DECLARES them in `allowedTools` — which the shipped skills already do
@@ -29,17 +30,21 @@ logger = logging.getLogger(__name__)
 
 SKILL_POLICY_SK = "__skill_policy__"
 
-# Actors that are not a user. `default` is the AgentCore warm-up caller; the other
+# Keys that are not a user. `default` is the AgentCore warm-up caller; the other
 # two are storage scopes, not people.
 _NOT_A_USER = ("", "default", "__global__")
 
 
-def read_disabled(table, actor_id: str) -> set[str]:
-    """Skill names this user is denied. Empty for no row or no real user."""
-    if not actor_id or actor_id in _NOT_A_USER:
+def read_disabled(table, user_key: str) -> set[str]:
+    """Skill names this user is denied. Empty for no row or no real user.
+
+    `user_key` is the caller's Cognito `sub` — never the email, which two users of
+    different brands can share.
+    """
+    if not user_key or user_key in _NOT_A_USER:
         return set()
     item = table.get_item(
-        Key={"userId": actor_id, "skillName": SKILL_POLICY_SK}).get("Item") or {}
+        Key={"userId": user_key, "skillName": SKILL_POLICY_SK}).get("Item") or {}
     raw = item.get("disabledSkills") or []
     if isinstance(raw, (set, list, tuple)):
         return {str(s) for s in raw if str(s).strip()}

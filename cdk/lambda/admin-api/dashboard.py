@@ -1174,8 +1174,13 @@ def _fetch_satisfaction(days):
     }
 
 
-def _session_to_email():
-    """Map runtime sessionId → userId (email) from the sessions table."""
+def _session_owners():
+    """Map runtime sessionId → {"userId", "email"} from the sessions table.
+
+    `userId` is the row key — the user's sub for rows the agent writes now, an
+    email for older ones — and is what joins to `__tenant_env_<key>__`. `email` is
+    for display only: users of different brands can share one.
+    """
     mapping = {}
     try:
         t = _table(RUNTIME_SESSIONS_TABLE_NAME)
@@ -1185,7 +1190,8 @@ def _session_to_email():
             for item in resp.get("Items", []):
                 sid = item.get("sessionId")
                 if sid:
-                    mapping[sid] = item.get("userId", "")
+                    mapping[sid] = {"userId": item.get("userId", ""),
+                                    "email": item.get("email", "")}
             token = resp.get("LastEvaluatedKey")
             if not token:
                 break
@@ -1196,7 +1202,7 @@ def _session_to_email():
 
 
 def _tenant_modes():
-    """Map email → entryEnvironment mode from the tenant_env rows."""
+    """Map row key (sub) → entryEnvironment mode from the tenant_env rows."""
     modes = {}
     try:
         resp = _table().query(
@@ -1205,9 +1211,9 @@ def _tenant_modes():
         )
         for item in resp.get("Items", []):
             sk = item.get("skillName", "")
-            email = sk[len("__tenant_env_"):-len("__")] if sk.endswith("__") else ""
-            if email:
-                modes[email] = item.get("mode", "default")
+            key = sk[len("__tenant_env_"):-len("__")] if sk.endswith("__") else ""
+            if key:
+                modes[key] = item.get("mode", "default")
     except Exception as e:  # noqa: BLE001
         logger.warning("tenant_env query failed: %s", e)
     return modes
@@ -1216,7 +1222,8 @@ def _tenant_modes():
 def _attribute(rows, dim):
     """Roll per-session token sums up to the requested dimension.
 
-    dim=user   → Cognito email (via the runtime-sessions table)
+    dim=user   → the user's email for display, else their row key (via the
+                 runtime-sessions table)
     dim=tenant → entryEnvironment mode from tenant_env, else "default"
     dim=agent  → the runtime that emitted the span (its service.name), with the
                  model id kept alongside for context
@@ -1246,15 +1253,18 @@ def _attribute(rows, dim):
         return sorted(buckets.values(),
                       key=lambda b: -(b["inputTokens"] + b["outputTokens"]))[:20]
 
-    sess_map = _session_to_email()
+    sess_map = _session_owners()
     tenant_map = _tenant_modes() if dim == "tenant" else {}
     buckets = {}
     for r in rows:
-        email = sess_map.get(r.get("sessionId", ""), "")
+        owner = sess_map.get(r.get("sessionId", "")) or {}
+        user_key = owner.get("userId", "")
         if dim == "tenant":
-            key = tenant_map.get(email, "default") if email else "default"
+            # Joined on the row KEY (sub), never the email, for the same reason
+            # the rows are keyed that way.
+            key = tenant_map.get(user_key, "default") if user_key else "default"
         else:
-            key = email or "(unattributed)"
+            key = owner.get("email") or user_key or "(unattributed)"
         b = buckets.setdefault(key, {"key": key, "inputTokens": 0,
                                      "outputTokens": 0, "sessions": 0})
         b["inputTokens"] += int(_num(r, "inTok"))

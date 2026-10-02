@@ -70,6 +70,7 @@ import boto3
 
 import a2a_groups
 import agent_registry as registry_ns
+import brands
 import subagent_policy
 
 logger = logging.getLogger()
@@ -207,7 +208,7 @@ def _last_known_record_names() -> dict[str, str]:
     return _catalog_cache.get("names") or {}
 
 
-def a2a_groups_for(email: str) -> list[str]:
+def a2a_groups_for(sub: str) -> list[str]:
     """The `a2a-` group names this user's grant INTENT entitles them to.
 
     Global merged with the user's own override, per-user REPLACING global per
@@ -215,12 +216,17 @@ def a2a_groups_for(email: str) -> list[str]:
     materialises with. Two implementations of that merge would not fail loudly; one
     class of user would simply end up with more access than an admin granted.
 
+    The override is read by the user's Cognito SUB, never their email. Several
+    brands share this pool and a federated brand can bring a user whose email equals
+    another brand's user's: keyed by email, one of them would carry the other's
+    grants — or the other's narrowing — in every token.
+
     Raises `CatalogUnavailable` when the record catalog cannot be resolved. It does
     NOT return [] in that case — see that class.
     """
     table = _skills_table()
     global_intent = subagent_policy.read_intent(table, GLOBAL_SCOPE)
-    user_intent = subagent_policy.read_intent(table, email) if email else {}
+    user_intent = subagent_policy.read_intent(table, sub) if sub else {}
     effective = subagent_policy.effective_grants(global_intent, user_intent)
     if not effective:
         return []
@@ -234,14 +240,51 @@ def a2a_groups_for(email: str) -> list[str]:
         # A warm container can still answer from the last catalog it read. Loud,
         # because a claim built without a fresh grantability check is a state
         # someone must be able to see.
-        logger.error("REGISTRY UNAVAILABLE while building the a2a claim for %s (%s) "
-                     "— falling back to the last catalog this container read",
-                     email, exc)
+        logger.error("REGISTRY UNAVAILABLE while building the a2a claim for %s... "
+                     "(%s) — falling back to the last catalog this container read",
+                     sub[:8], exc)
 
     # An empty result here is a DECISION, not a failure: every granted record was
     # rejected, deprecated, past its window, or narrowed to nothing. The
     # "cannot decide" cases raise above, before this point.
     return sorted(subagent_policy.wanted_groups(effective, names))
+
+
+def apply_brand_claim(event) -> str | None:
+    """Put the user's brand into the ID token as the `brand` claim. Returns it.
+
+    The brand comes from the user's BINDING (brands.py), never from the app client
+    this sign-in used. A federated user with no binding yet is bound here, on their
+    first token, to the brand that owns their IdP — the IdP is asserted by Cognito,
+    not by the browser. A user with no binding and no brand-owning IdP gets no
+    claim, and every downstream reader treats "no brand" as least privilege.
+
+    Written into the event before the A2A logic runs, so none of that logic's early
+    returns can drop it. Raises nothing the caller does not catch.
+    """
+    request = event.get("request") or {}
+    attrs = request.get("userAttributes") or {}
+    sub = (attrs.get("sub") or "").strip()
+    if not sub or not SKILLS_TABLE_NAME:
+        return None
+    table = _skills_table()
+    brand = brands.binding(table, sub)
+    if not brand:
+        provider = brands.federated_provider(attrs)
+        if provider:
+            owner = brands.brand_for_provider(brands.registry(table), provider)
+            if owner:
+                brand = brands.bind(table, sub, owner, f"federated:{provider}")
+                logger.info("bound federated user %s... to %s via %s",
+                            sub[:8], brand, provider)
+    if brand:
+        response_block = event.setdefault("response", {})
+        override = response_block.setdefault("claimsOverrideDetails", {}) or {}
+        response_block["claimsOverrideDetails"] = override
+        claims = override.setdefault("claimsToAddOrOverride", {}) or {}
+        override["claimsToAddOrOverride"] = claims
+        claims[brands.CLAIM] = brand
+    return brand
 
 
 def handler(event, _context=None):
@@ -253,12 +296,20 @@ def handler(event, _context=None):
     user's next token rather than needing a sign-out no one could afford at scale.
     """
     try:
+        apply_brand_claim(event)
+    except Exception as exc:  # noqa: BLE001
+        # No brand claim is the least-privilege outcome, so sign-in proceeds.
+        logger.exception("could not resolve the brand claim (%s)", exc)
+
+    try:
         if os.environ.get("A2A_CLAIM_INJECTION", "on").strip().lower() == "off":
             logger.info("A2A_CLAIM_INJECTION=off — leaving the claim untouched")
             return event
 
         request = event.get("request") or {}
-        email = ((request.get("userAttributes") or {}).get("email") or "").strip()
+        # The sub, not the email: per-user grant intent is keyed by it (see
+        # `a2a_groups_for`). Cognito asserts it; the client cannot choose it.
+        sub = ((request.get("userAttributes") or {}).get("sub") or "").strip()
         # The user's REAL memberships, which is what `groupsToOverride` replaces.
         existing = list(
             (request.get("groupConfiguration") or {}).get("groupsToOverride") or [])
@@ -269,20 +320,22 @@ def handler(event, _context=None):
                      if not str(g).startswith(a2a_groups.GROUP_PREFIX)]
 
         try:
-            injected = a2a_groups_for(email)
+            injected = a2a_groups_for(sub)
         except CatalogUnavailable as exc:
             # Leave the claim ALONE. Not "inject nothing" — returning early here is
             # what makes the promise at the top of this file true: the user holds
             # exactly what their real memberships give them, which is what they
             # would hold if this trigger were not installed.
-            logger.error("cannot decide a2a groups for %s (%s) — leaving the claim "
-                         "untouched so real memberships still apply", email, exc)
+            logger.error("cannot decide a2a groups for %s... (%s) — leaving the "
+                         "claim untouched so real memberships still apply",
+                         sub[:8], exc)
             return event
 
 
         merged = preserved + [g for g in injected if g not in preserved]
         logger.info("claim for %s: %d preserved + %d a2a group(s)",
-                    email or "<no email>", len(preserved), len(injected))
+                    f"{sub[:8]}..." if sub else "<no sub>", len(preserved),
+                    len(injected))
 
         response_block = event.setdefault("response", {})
         override = response_block.setdefault("claimsOverrideDetails", {}) or {}

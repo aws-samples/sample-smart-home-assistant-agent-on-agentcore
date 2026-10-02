@@ -103,14 +103,15 @@ def fetch_admin_tokens() -> tuple[str, str]:
     out = outputs[next(iter(outputs))]
     try:
         region = out["UserPoolId"].split("_")[0]
+        # The admin password is generated and read at run time, never printed.
+        sys.path.insert(0, str(HERE.parent / "scripts"))
+        from admin_credentials import admin_login
+        username, password = admin_login(out, region)
         cognito = boto3.client("cognito-idp", region_name=region)
         resp = cognito.initiate_auth(
             ClientId=out["UserPoolClientId"],
             AuthFlow="USER_PASSWORD_AUTH",
-            AuthParameters={
-                "USERNAME": out["AdminUsername"],
-                "PASSWORD": out["AdminPassword"],
-            },
+            AuthParameters={"USERNAME": username, "PASSWORD": password},
         )
         result = resp["AuthenticationResult"]
         return result["IdToken"], result.get("AccessToken", "")

@@ -95,14 +95,16 @@ class CallerIdentity:
     formats the object.
     """
 
-    __slots__ = ("sub", "email", "raw_token", "allowed_skills")
+    __slots__ = ("sub", "email", "raw_token", "allowed_skills", "brand")
 
     def __init__(self, sub: str, email: str, raw_token: str,
-                 allowed_skills: frozenset[str]):
+                 allowed_skills: frozenset[str], brand: str = ""):
         self.sub = sub
         self.email = email
         self.raw_token = raw_token
         self.allowed_skills = allowed_skills
+        # The brand claim on the verified token; scopes this user's Memory actor.
+        self.brand = brand
 
     @property
     def memory_actor(self) -> str:
@@ -287,6 +289,7 @@ def resolve_caller(a2a_context, require_user_identity: bool) -> CallerIdentity:
             email=claims.get("email", ""),
             raw_token=bearer,
             allowed_skills=allowed,
+            brand=str(claims.get("brand") or ""),
         )
 
     # No credential. Refused by the skill gate whenever this agent publishes a

@@ -143,13 +143,32 @@ def test_a_tool_without_user_id_is_left_alone():
     assert _props(tool) == {"page": {"type": "string"}}
 
 
+def _call(wrapped, **tool_input):
+    """Invoke a wrapped tool the way the agent loop does: with a ToolUse."""
+    return wrapped._tool_func({"toolUseId": "tu-1", "name": wrapped.tool_name,
+                               "input": tool_input})
+
+
+def test_wrapper_is_called_with_the_model_input_not_kwargs():
+    """strands 1.56 turned a `**kwargs` @tool into one required `kwargs` field."""
+    client = MagicMock()
+    client.call_tool_sync.return_value = {"status": "success", "toolUseId": "x",
+                                          "content": [{"text": "ok"}]}
+    tool = _gateway_tool("SmartHomeDeviceDiscovery___discover_devices", {})
+    wrapped = vs._wrap_scoped_voice_tool(client, tool, "sub-alice")
+    out = _call(wrapped)
+    assert out["toolUseId"] == "tu-1"
+    assert client.call_tool_sync.call_args.kwargs["arguments"] == {"user_id": "sub-alice"}
+    assert client.call_tool_sync.call_args.kwargs["tool_use_id"] == "tu-1"
+
+
 def test_wrapper_injects_the_sub():
     client = MagicMock()
     tool = _gateway_tool("SmartHomeDeviceQuery___query_device_state",
                          {"device_id": {"type": "string"}})
     wrapped = vs._wrap_scoped_voice_tool(client, tool, "sub-alice")
 
-    wrapped(device_id="living-sensor-1")
+    _call(wrapped, device_id="living-sensor-1")
 
     args = client.call_tool_sync.call_args.kwargs
     assert args["name"] == "SmartHomeDeviceQuery___query_device_state"
@@ -164,7 +183,7 @@ def test_wrapper_overrides_a_model_supplied_user_id():
                          {"device_id": {"type": "string"}})
     wrapped = vs._wrap_scoped_voice_tool(client, tool, "sub-alice")
 
-    wrapped(device_id="living-sensor-1", user_id="sub-bob")
+    _call(wrapped, device_id="living-sensor-1", user_id="sub-bob")
 
     assert client.call_tool_sync.call_args.kwargs["arguments"]["user_id"] == "sub-alice"
 
@@ -176,7 +195,7 @@ def test_wrapper_sends_no_identity_when_there_is_no_sub():
                          {"device_type": {"type": "string"}})
     wrapped = vs._wrap_scoped_voice_tool(client, tool, None)
 
-    wrapped(device_type="fan", user_id="sub-bob")
+    _call(wrapped, device_type="fan", user_id="sub-bob")
 
     assert "user_id" not in client.call_tool_sync.call_args.kwargs["arguments"]
 
@@ -197,7 +216,7 @@ def test_a_scoped_tool_is_wrapped_even_when_its_schema_is_already_clean():
                          {"device_id": {"type": "string"}})
     assert vs._strip_user_id_from_spec(tool) is False  # nothing to strip
     wrapped = vs._wrap_scoped_voice_tool(client, tool, "sub-alice")
-    wrapped(device_id="living-sensor-1")
+    _call(wrapped, device_id="living-sensor-1")
     assert client.call_tool_sync.call_args.kwargs["arguments"]["user_id"] == "sub-alice"
 
 
@@ -206,9 +225,9 @@ def test_every_scoped_suffix_matches_the_text_path():
     text_scoped = set(("query_knowledge_base", "control_device",
                        "discover_devices", "query_device_state",
                        "query_sensor_history"))
-    # The voice path omits query_knowledge_base because the KB is keyed by email
-    # (actor_id), not by sub — voice has no wrapper for that identifier.
-    assert set(vs._VOICE_SCOPED_SUFFIXES) == text_scoped - {"query_knowledge_base"}
+    # The knowledge base is scoped too (by email): since the Gateway binds
+    # `user_id` in Cedar, an unwrapped KB call carries no user_id and is refused.
+    assert set(vs._VOICE_SCOPED_SUFFIXES) == text_scoped
     # navigate_to_page must be in neither: its result is user-independent.
     assert "navigate_to_page" not in vs._VOICE_SCOPED_SUFFIXES
     src = open(os.path.join(_AGENT_DIR, "agent.py")).read()
@@ -216,3 +235,77 @@ def test_every_scoped_suffix_matches_the_text_path():
     for suffix in vs._VOICE_SCOPED_SUFFIXES:
         assert f'"{suffix}"' in scoped_block, suffix
     assert "navigate_to_page" not in scoped_block
+
+
+# --- strands 1.56 transcript normalisation (see voice_session._TranscriptNormalizer) ---
+
+def test_deltas_accumulate_and_the_complete_event_is_final():
+    n = vs._TranscriptNormalizer()
+    # Nova sends word chunks without the separating space; strands' own
+    # append_transcript re-inserts it between non-space boundaries, and so do we.
+    a, _ = n.normalize({"type": "bidi_transcript_stream", "delta": "Turning", "role": "assistant"})
+    b, _ = n.normalize({"type": "bidi_transcript_stream", "delta": "on", "role": "assistant"})
+    assert b["text"] == "Turning on" and b["is_final"] is False
+    assert a["completionId"] == b["completionId"]
+    c, final = n.normalize({"type": "bidi_transcript_complete",
+                            "transcript": "Turning on the fan.", "role": "assistant"})
+    assert c["is_final"] is True and c["text"] == "Turning on the fan."
+    assert c["completionId"] == a["completionId"]          # final replaces speculative
+    assert final == ("assistant", "Turning on the fan.")
+    d, _ = n.normalize({"type": "bidi_transcript_stream", "delta": "Next", "role": "assistant"})
+    assert d["completionId"] != a["completionId"] and d["text"] == "Next"   # a new bubble
+
+
+def test_chinese_deltas_join_without_spaces():
+    n = vs._TranscriptNormalizer()
+    n.normalize({"type": "bidi_transcript_stream", "delta": "打开", "role": "user"})
+    e, _ = n.normalize({"type": "bidi_transcript_stream", "delta": "风扇", "role": "user"})
+    assert e["text"] == "打开风扇"
+
+
+def test_roles_are_tracked_separately():
+    n = vs._TranscriptNormalizer()
+    n.normalize({"type": "bidi_transcript_stream", "delta": "hi", "role": "user"})
+    a, _ = n.normalize({"type": "bidi_transcript_stream", "delta": "hello", "role": "assistant"})
+    assert a["text"] == "hello" and a["completionId"].startswith("assistant")
+
+
+def test_old_shape_and_other_events_pass_through():
+    n = vs._TranscriptNormalizer()
+    old = {"type": "bidi_transcript_stream", "text": "done", "is_final": True, "role": "user"}
+    assert n.normalize(old) == (old, ("user", "done"))
+    audio = {"type": "bidi_audio_stream", "audio": "AAAA"}
+    assert n.normalize(audio) == (audio, None)
+
+
+def test_nova_model_kwargs_match_the_installed_strands_signature():
+    """1.56 takes audio=/voice=; older takes provider_config=. Wrong form is dropped."""
+    import inspect
+    kw = vs._nova_model_kwargs({"model_id": "m", "input_sample_rate": 16000,
+                                "output_sample_rate": 24000, "voice": "tiffany"}, "us-west-2")
+    params = inspect.signature(vs.BidiNovaSonicModel.__init__).parameters
+    if "audio" in params:
+        assert kw["audio"]["output"]["sample_rate"] == 24000 and kw["voice"] == "tiffany"
+    else:
+        assert kw["provider_config"]["audio"]["voice"] == "tiffany"
+
+
+def test_object_params_are_flattened_for_nova_and_parsed_back():
+    """Nova 2 Sonic went silent on control_device's nested `command` object."""
+    client = MagicMock()
+    client.call_tool_sync.return_value = {"status": "success", "toolUseId": "x",
+                                          "content": [{"text": "ok"}]}
+    tool = _gateway_tool("SmartHomeDeviceControl___control_device", {
+        "device_id": {"type": "string"},
+        "command": {"type": "object", "properties": {"action": {"type": "string"}},
+                    "required": ["action"], "description": "Command object."},
+    })
+    wrapped = vs._wrap_scoped_voice_tool(client, tool, "sub-alice")
+    shown = wrapped.tool_spec["inputSchema"]["json"]["properties"]["command"]
+    assert shown["type"] == "string" and "JSON" in shown["description"]
+    _call(wrapped, device_id="living-fan-1", command='{"action": "setPower", "power": false}')
+    sent = client.call_tool_sync.call_args.kwargs["arguments"]
+    assert sent["command"] == {"action": "setPower", "power": False}
+    assert sent["user_id"] == "sub-alice"
+    # The gateway's own tool object is not mutated.
+    assert tool.tool_spec["inputSchema"]["json"]["properties"]["command"]["type"] == "object"

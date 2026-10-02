@@ -47,7 +47,10 @@ ROOT = Path(__file__).resolve().parent.parent
 AGENT_SRC = ROOT / "agent"
 PROJECTS = {
     "text": ROOT / ".agentcore-project" / "smarthome" / "app" / "smarthome",
-    "voice": ROOT / ".agentcore-project" / "smarthomevoice" / "app" / "smarthomevoice",
+    # setup-agentcore.py creates the voice project under `voice-workdir/`. This
+    # used to name `.agentcore-project/smarthomevoice/`, which never exists, so
+    # `--voice` could not refresh the copy a voice deploy actually packages.
+    "voice": ROOT / ".agentcore-project" / "voice-workdir" / "smarthomevoice" / "app" / "smarthomevoice",
 }
 IGNORE = shutil.ignore_patterns("tests", "__pycache__", "*.pyc")
 # Files the CLI or a provision step writes INTO the copy, which have no counterpart

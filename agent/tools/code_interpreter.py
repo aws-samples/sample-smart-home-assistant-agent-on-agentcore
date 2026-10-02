@@ -14,7 +14,8 @@ The LLM calls execute_python(code=..., title=...). We:
   5. Mark the step idle/failed and return a short text summary to the model.
 
 User identity and agent session id are injected at agent.py registration time
-(closure over actor_id / session_id) — the LLM cannot override them.
+(closure over the caller's Cognito sub / session_id) — the LLM cannot override
+them. Rows are keyed by that sub, which is what the chatbot's poll reads back.
 """
 from __future__ import annotations
 

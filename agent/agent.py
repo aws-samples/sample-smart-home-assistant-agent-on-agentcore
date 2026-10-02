@@ -36,6 +36,10 @@ import a2a_groups
 # Claim parsing lives in its own module so it can be imported and tested without
 # pulling in strands/playwright/browser-use.
 from a2a_grants import grants_from_user_token
+# The verified caller of a request. Identity is read from the token only.
+import caller
+# Binds a runtime session to the first verified user who uses it.
+import session_guard
 import skill_policy
 # The generated half of the delegation prompt. Also import-light.
 import a2a_prompt
@@ -93,8 +97,20 @@ def _get_dynamodb():
     return _dynamodb_resource
 
 
-def load_skills_from_dynamodb(actor_id: str) -> list:
-    """Load global + user-specific skills from DynamoDB, return list of Skill instances."""
+# Per-user DynamoDB rows (skills, `__settings__`, `__skill_policy__`,
+# `__prompt_<type>__`) are keyed by the caller's Cognito `sub` — `Caller.user_key`.
+# NOT by email: several brands share one user pool, and a brand that federates its
+# own IdP can produce a user with the same email as another brand's user. Keyed by
+# email, the two would share skills, settings and prompts. Memory is the one store
+# still keyed by email (`Caller.actor_id`); it is migrated separately.
+_NOT_A_USER_KEY = ("", "default", "__global__")
+
+
+def load_skills_from_dynamodb(user_key: str) -> list:
+    """Load global + user-specific skills from DynamoDB, return list of Skill instances.
+
+    `user_key` is the caller's Cognito sub (see `_NOT_A_USER_KEY` above).
+    """
     table = _get_dynamodb().Table(SKILLS_TABLE_NAME)
     skills_by_name = {}
 
@@ -113,8 +129,8 @@ def load_skills_from_dynamodb(actor_id: str) -> list:
             metadata=item.get("metadata") or {},
         )
 
-    if actor_id and actor_id not in ("default", "__global__"):
-        resp = table.query(KeyConditionExpression=Key("userId").eq(actor_id))
+    if user_key and user_key not in _NOT_A_USER_KEY:
+        resp = table.query(KeyConditionExpression=Key("userId").eq(user_key))
         for item in resp.get("Items", []):
             allowed_tools = item.get("allowedTools")
             if isinstance(allowed_tools, set):
@@ -133,13 +149,14 @@ def load_skills_from_dynamodb(actor_id: str) -> list:
     # admin has disabled for this user on the Skills page. See skill_policy.py.
     return skill_policy.apply_disabled(
         list(skills_by_name.values()),
-        skill_policy.read_disabled(table, actor_id))
+        skill_policy.read_disabled(table, user_key))
 
 
-def load_user_settings(actor_id: str) -> dict:
+def load_user_settings(user_key: str) -> dict:
+    """The `__settings__` model choice: the user's (by sub), else the global one."""
     table = _get_dynamodb().Table(SKILLS_TABLE_NAME)
-    for uid in [actor_id, "__global__"]:
-        if uid in ("default", ""):
+    for uid in [user_key, "__global__"]:
+        if not uid or uid == "default":
             continue
         resp = table.get_item(Key={"userId": uid, "skillName": "__settings__"})
         item = resp.get("Item")
@@ -161,7 +178,7 @@ def load_user_settings(actor_id: str) -> dict:
 
 
 
-def load_system_prompt(actor_id: str, agent_type: str,
+def load_system_prompt(user_key: str, agent_type: str,
                        headers: dict | None = None) -> str | None:
     """Resolve the active system prompt for this user/agent.
 
@@ -176,7 +193,8 @@ def load_system_prompt(actor_id: str, agent_type: str,
 
     On the default runtime, this is the §8.10 additive resolution:
       1. Read (__global__, __prompt_{type}__) → returns "" if missing.
-      2. Read (actor_id,    __prompt_{type}__) → returns "" if missing.
+      2. Read (user_key,    __prompt_{type}__) → returns "" if missing.
+         `user_key` is the caller's Cognito sub, never the email.
       3. Concatenate non-empty parts with "\\n\\n". None when both empty.
     """
     if os.environ.get("ENABLE_BUNDLE_HOOK") == "1":
@@ -188,7 +206,7 @@ def load_system_prompt(actor_id: str, agent_type: str,
     table = _get_dynamodb().Table(SKILLS_TABLE_NAME)
 
     def _read(uid: str) -> str:
-        if uid in ("default", ""):
+        if not uid or uid == "default":
             return ""
         resp = table.get_item(Key={"userId": uid, "skillName": sk})
         item = resp.get("Item")
@@ -196,7 +214,7 @@ def load_system_prompt(actor_id: str, agent_type: str,
         return body.strip() if isinstance(body, str) else ""
 
     global_body = _read("__global__")
-    user_body = _read(actor_id) if actor_id != "__global__" else ""
+    user_body = _read(user_key) if user_key != "__global__" else ""
 
     parts = [p for p in (global_body, user_body) if p]
     return "\n\n".join(parts) if parts else None
@@ -589,7 +607,18 @@ def _extract_sub_from_auth(auth_header: str | None) -> str | None:
 
 
 def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=None,
-                 headers=None, on_event=None, json_output=False):
+                 headers=None, on_event=None, json_output=False, user_key=None):
+    """One agent turn.
+
+    Two identities, deliberately separate. `actor_id` names the AgentCore Memory
+    actor (still the email). `user_key` is the Cognito sub that every per-user
+    DynamoDB row — skills, skill policy, settings, prompts — and the live browser /
+    code-interpreter session rows are keyed by. Omitted, it is taken from the sub
+    of the token in `auth_header`; it NEVER falls back to `actor_id`, because
+    reading per-user rows by email is the cross-brand leak this split closes.
+    """
+    if user_key is None:
+        user_key = _extract_sub_from_auth(auth_header) or ""
     session_manager = get_memory_session_manager(session_id, actor_id)
 
     skills = None
@@ -598,11 +627,11 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
     user_system_prompt = None
     if SKILLS_TABLE_NAME:
         try:
-            skills = load_skills_from_dynamodb(actor_id)
+            skills = load_skills_from_dynamodb(user_key)
         except Exception as e:
             logger.warning(f"DynamoDB skill load failed, using filesystem fallback: {e}")
         try:
-            settings = load_user_settings(actor_id)
+            settings = load_user_settings(user_key)
             user_model_id = settings.get("modelId") or None
             user_model_endpoint = settings.get("modelEndpoint") or None
             if user_model_id:
@@ -610,7 +639,7 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
         except Exception as e:
             logger.warning(f"Failed to load user settings: {e}")
         try:
-            user_system_prompt = load_system_prompt(actor_id, "text", headers=headers)
+            user_system_prompt = load_system_prompt(user_key, "text", headers=headers)
             if user_system_prompt:
                 logger.info(f"Using per-user/global text system prompt override for actor {actor_id}")
         except Exception as e:
@@ -881,7 +910,11 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
             skill_names = {getattr(s, "name", "") for s in (skills or [])}
             if "browser-use" in skill_names:
                 from tools.browser_use import run_browse_web as _run_browse_web
-                _bound_user = actor_id
+                # The sub: the live-view row this writes carries a presigned
+                # stream URL, and the chatbot's poll reads it back by the caller's
+                # verified sub. Keyed by email, a same-email user of another brand
+                # could read it.
+                _bound_user = user_key
                 _bound_session = session_id
 
                 @strands_tool
@@ -903,7 +936,7 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
             # the model cannot forge identity — same guarantee as browse_web.
             if "code-interpreter" in skill_names:
                 from tools.code_interpreter import run_execute_python as _run_exec
-                _ci_user = actor_id
+                _ci_user = user_key  # the sub, for the same reason as browse_web
                 _ci_session = session_id
 
                 @strands_tool
@@ -1109,30 +1142,6 @@ def _safe_emit(on_event, kind: str, detail: str) -> None:
         logger.warning("progress callback raised (ignored): %s", exc)
 
 
-def _extract_user_auth(context) -> str | None:
-    """Read the chatbot-supplied idToken from the custom allowlisted header and
-    format it as a Bearer header for downstream gateway MCP calls.
-
-    Header name: X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken.
-    We also keep the legacy Authorization-header path for local-dev invocations
-    where the header is passed directly.
-    """
-    rh = getattr(context, "request_headers", None)
-    if not rh:
-        return None
-    headers = rh
-
-    # Custom header (current prod path under AWS_IAM auth). Search
-    # case-insensitively across whatever case the runtime forwards.
-    lowered = {str(k).lower(): v for k, v in headers.items()} if hasattr(headers, "items") else {}
-    token = lowered.get("x-amzn-bedrock-agentcore-runtime-custom-authtoken")
-    if token:
-        return f"Bearer {token}" if not token.lower().startswith("bearer ") else token
-
-    # Legacy: raw Authorization header (still used in some dev flows).
-    return lowered.get("authorization")
-
-
 _memory_client_singleton = None
 
 
@@ -1198,7 +1207,7 @@ def _persist_vision_turn(session_id, actor_id, user_prompt, description, images,
     and pollute future Kimi context. Failure is non-fatal: logs and returns.
     """
     memory_id = os.environ.get("MEMORY_SMARTHOMEMEMORY_ID", "")
-    if not memory_id:
+    if not memory_id or not (actor_id or "").strip():
         return
     client = _memory_client()
     if not client:
@@ -1274,7 +1283,13 @@ def _persist_vision_turn(session_id, actor_id, user_prompt, description, images,
         logger.warning(f"Memory create_event failed (non-fatal): {e}")
 
 
-def _record_session(actor_id: str, session_id: str) -> None:
+def _record_session(user_key: str, session_id: str, email: str = "") -> None:
+    """One row per login session for the admin Sessions tab and the dashboard.
+
+    Keyed by the caller's sub like every other per-user row, so the dashboard's
+    per-tenant join (`__tenant_env_<sub>__`) lines up. `email` rides along for
+    display only — two brands can each have a user with the same one.
+    """
     if not RUNTIME_SESSIONS_TABLE_NAME:
         return
     try:
@@ -1282,9 +1297,9 @@ def _record_session(actor_id: str, session_id: str) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         # `kind` is a DynamoDB reserved word — alias via ExpressionAttributeNames.
         _get_dynamodb().Table(RUNTIME_SESSIONS_TABLE_NAME).update_item(
-            Key={"userId": actor_id, "sessionKey": f"text#{session_id}"},
+            Key={"userId": user_key, "sessionKey": f"text#{session_id}"},
             UpdateExpression=(
-                "SET #k = :k, sessionId = :s, lastActiveAt = :la, "
+                "SET #k = :k, sessionId = :s, lastActiveAt = :la, email = :e, "
                 "createdAt = if_not_exists(createdAt, :ca)"
             ),
             ExpressionAttributeNames={"#k": "kind"},
@@ -1292,6 +1307,7 @@ def _record_session(actor_id: str, session_id: str) -> None:
                 ":k": "text",
                 ":s": session_id,
                 ":la": now_iso,
+                ":e": email,
                 ":ca": now_iso,
             },
         )
@@ -1314,13 +1330,26 @@ def handle_invocation(payload, context):
     if hasattr(context, "session_id") and context.session_id:
         session_id = context.session_id
 
-    actor_id = payload.get("userId", "default")
-
-    # Under AWS_IAM auth on the runtime, the `Authorization` header can't be
-    # passthrough-allowlisted, so the chatbot sends the user's idToken in a
-    # custom allowlisted header instead. We forward it to the CUSTOM_JWT gateway
-    # MCP client as `Bearer <token>` for per-user Cedar policy evaluation.
-    auth_header = _extract_user_auth(context)
+    # Identity comes from the verified token and nothing else — see caller.py.
+    # The body's `userId` is ignored; logging a mismatch makes a client still
+    # sending someone else's id visible instead of silently honoured.
+    who = caller.verified_caller(getattr(context, "request_headers", None))
+    if who is None:
+        return {"error": "Unauthenticated: sign in again to continue.",
+                "status": "error"}
+    # A runtime session is not tied to a user by the platform; the first verified
+    # user to reach it owns it (session_guard.py).
+    if not session_guard.claim(who.sub):
+        return {"error": "This session belongs to another user. Sign in again.",
+                "status": "error"}
+    # Two keys from the one verified token: `actor_id` (email) names the Memory
+    # actor, `user_key` (sub) every per-user DynamoDB row. See caller.Caller.
+    actor_id = who.actor_id
+    user_key = who.user_key
+    auth_header = who.auth_header
+    claimed = payload.get("userId")
+    if claimed and claimed not in (actor_id, user_key):
+        logger.warning("ignoring body userId that does not match the token")
 
     # Warm-up ping sent right after login — proves the runtime + JWT are healthy
     # without burning an LLM turn. Warmups never carry images.
@@ -1336,7 +1365,7 @@ def handle_invocation(payload, context):
         if not isinstance(images, list) or len(images) > 3:
             return {"error": "Invalid images payload (max 3)."}
         logger.info(f"Vision invocation: actor_id={actor_id}, session_id={session_id}, images={len(images)}")
-        _record_session(actor_id, session_id)
+        _record_session(user_key, session_id, email=who.email)
 
         # Persist first: save raw bytes so later features (or retries) can
         # recover the originals even if Haiku fails. Failures are non-fatal.
@@ -1370,7 +1399,7 @@ def handle_invocation(payload, context):
         # used for the text agent's modelId.
         user_vision_model = None
         try:
-            settings = load_user_settings(actor_id)
+            settings = load_user_settings(user_key)
             user_vision_model = settings.get("visionModelId") or None
             if user_vision_model:
                 logger.info(f"Using per-user vision model: {user_vision_model} for actor {actor_id}")
@@ -1415,7 +1444,8 @@ def handle_invocation(payload, context):
             try:
                 effect_response = invoke_agent(
                     effect_prompt, session_id=session_id, actor_id=actor_id,
-                    auth_header=auth_header, headers=request_headers)
+                    auth_header=auth_header, headers=request_headers,
+                    user_key=user_key)
             except Exception:
                 # The caption is a real answer on its own, so a failure here
                 # degrades to it rather than losing the turn.
@@ -1426,7 +1456,7 @@ def handle_invocation(payload, context):
         return {"response": response_text, "status": "success"}
 
     logger.info(f"Invocation: actor_id={actor_id}, session_id={session_id}")
-    _record_session(actor_id, session_id)
+    _record_session(user_key, session_id, email=who.email)
 
     request_headers = getattr(context, "request_headers", None) or {}
 
@@ -1446,11 +1476,12 @@ def handle_invocation(payload, context):
 
     if payload.get("stream"):
         return _stream_invocation(prompt, session_id, actor_id, auth_header,
-                                  request_headers, json_output=json_output)
+                                  request_headers, json_output=json_output,
+                                  user_key=user_key)
 
     response = invoke_agent(prompt, session_id=session_id, actor_id=actor_id,
                             auth_header=auth_header, headers=request_headers,
-                            json_output=json_output)
+                            json_output=json_output, user_key=user_key)
     return {"response": response, "status": "success",
             # Echoed so a caller can tell a JSON-mode reply from a prose one
             # without re-reading its own request — a script that fed a prose reply
@@ -1459,7 +1490,7 @@ def handle_invocation(payload, context):
 
 
 def _stream_invocation(prompt, session_id, actor_id, auth_header, request_headers,
-                       json_output=False):
+                       json_output=False, user_key=None):
     """Yield SSE frames: `progress` per tool call, then one `answer`.
 
     A generator, so BedrockAgentCoreApp wraps it in a StreamingResponse. The agent
@@ -1484,7 +1515,7 @@ def _stream_invocation(prompt, session_id, actor_id, auth_header, request_header
                 prompt, session_id=session_id, actor_id=actor_id,
                 auth_header=auth_header, headers=request_headers,
                 on_event=lambda kind, detail: events.put((kind, detail)),
-                json_output=json_output,
+                json_output=json_output, user_key=user_key,
             )
             events.put(("answer", answer))
         except Exception as exc:  # noqa: BLE001

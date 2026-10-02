@@ -51,14 +51,6 @@ def _shared():
     return sc, solar
 
 
-def _cognito():
-    """For resolving a scene owner's sub to the email their settings are under."""
-    import boto3
-
-    return boto3.client("cognito-idp",
-                        region_name=os.environ.get("AWS_REGION", "us-west-2"))
-
-
 # Re-exported so existing callers and tests keep working. The definition lives in
 # shared/scenarios.py because the runner derives the same names — see the module
 # docstring.
@@ -108,11 +100,9 @@ def _settings_lookup(skills_table):
             import user_settings
 
             try:
-                # A scene row is keyed by Cognito sub; the settings row by email.
-                # `read_settings` crosses that line — see shared/user_settings.py.
-                settings = user_settings.read_settings(
-                    skills_table, user_id, cognito=_cognito(),
-                    user_pool_id=os.environ.get("COGNITO_USER_POOL_ID", ""))
+                # A scene row and the settings row are both keyed by the owner's
+                # Cognito sub — see shared/user_settings.py.
+                settings = user_settings.read_settings(skills_table, user_id)
             except Exception as exc:  # noqa: BLE001
                 # Soft failure on purpose. A settings read that fails must not stop
                 # the reconcile: a time schedule still gets created, in UTC, which

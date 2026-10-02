@@ -159,10 +159,10 @@ def test_memory_event_written_with_fingerprint(agent_mod, tiny_png_b64):
     # vision bypass, and voice_session.persist_voice_transcript — and they have to
     # agree, or the transcript gets holes exactly where the user attached an image.
     from memory.session import memory_session_id
-    assert kwargs["session_id"] == memory_session_id("u@x")
+    assert kwargs["session_id"] == memory_session_id("aws-a_sub-test")
     assert kwargs["session_id"] != "sess-1"
-    # actor_id is sanitized (@/. replaced with _ — see memory/session.py)
-    assert "u_x" in kwargs["actor_id"] or kwargs["actor_id"] == "u@x"
+    # The brand-scoped actor (memory_actor.memory_actor_id), not the email.
+    assert kwargs["actor_id"] == "aws-a_sub-test"
     messages = kwargs["messages"]
     assert any("what is this" in m[0] and m[1] == "USER" for m in messages)
     assert any("Image 1: ok." in m[0] and m[1] == "ASSISTANT" for m in messages)
@@ -239,7 +239,7 @@ def test_no_images_still_routes_to_kimi(agent_mod):
     mcap.assert_not_called()
     minvoke.assert_called_once_with(
         "turn on the LED",
-        session_id="sess", actor_id="u@x", auth_header=None,
+        session_id="sess", actor_id="aws-a_sub-test", auth_header="Bearer tok",
         # Request headers ride along for the A/B configuration-bundle hook; the
         # stub context carries none, so this is the empty dict agent.py passes.
         headers={},
@@ -247,6 +247,8 @@ def test_no_images_still_routes_to_kimi(agent_mod):
         # rather than ignored: a default of True would put JSON in front of every
         # chatbot user, and this is the call site that decides.
         json_output=False,
+        # Per-user DynamoDB rows are read by the token's sub, Memory by the email.
+        user_key="sub-test",
     )
     assert out == {"response": "OK", "status": "success"}
 

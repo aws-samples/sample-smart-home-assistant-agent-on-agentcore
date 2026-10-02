@@ -7,6 +7,8 @@ import Spinner from '@cloudscape-design/components/spinner';
 import LoginPage from './auth/LoginPage';
 import ChatInterface from './components/ChatInterface';
 import { getCurrentSession, refreshSession, signOut, AuthTokens } from './auth/CognitoAuth';
+import { currentBrand } from './auth/brand';
+import { completeHostedSignIn } from './auth/HostedLogin';
 import { useI18n } from './i18n';
 import { detectInitialTheme, setTheme, Theme } from './theme/applyTheme';
 
@@ -32,6 +34,7 @@ const MOON_ICON = (
 const App: React.FC = () => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [loginError, setLoginError] = useState('');
   const [theme, setLocalTheme] = useState<Theme>(() => detectInitialTheme());
   const { t, language, setLanguage } = useI18n();
 
@@ -40,14 +43,23 @@ const App: React.FC = () => {
   }, [theme]);
 
   useEffect(() => {
-    // Refresh the Cognito token on page load/reload so the first request
-    // always runs on a freshly-issued idToken. If there's no stored session
-    // (or refresh fails, e.g. the refresh token expired) we fall through to
-    // the login page.
-    refreshSession()
-      .then(() => setIsAuthenticated(true))
-      .catch(() => getCurrentSession().then(() => setIsAuthenticated(true)).catch(() => setIsAuthenticated(false)))
-      .finally(() => setIsLoading(false));
+    (async () => {
+      // Back from managed login (an `oidc` brand): exchange the code first. Its
+      // tokens are brand new, so there is nothing to refresh.
+      const hosted = await completeHostedSignIn();
+      if (hosted.status === 'signedIn') {
+        setIsAuthenticated(true);
+        return;
+      }
+      if (hosted.status === 'error') setLoginError(hosted.message);
+      // Refresh the Cognito token on page load/reload so the first request
+      // always runs on a freshly-issued idToken. If there's no stored session
+      // (or refresh fails, e.g. the refresh token expired) we fall through to
+      // the login page.
+      await refreshSession()
+        .then(() => setIsAuthenticated(true))
+        .catch(() => getCurrentSession().then(() => setIsAuthenticated(true)).catch(() => setIsAuthenticated(false)));
+    })().finally(() => setIsLoading(false));
   }, []);
 
   const handleAuthenticated = (_tokens: AuthTokens) => {
@@ -71,17 +83,21 @@ const App: React.FC = () => {
   }
 
   if (!isAuthenticated) {
-    return <LoginPage onAuthenticated={handleAuthenticated} />;
+    return <LoginPage onAuthenticated={handleAuthenticated} initialError={loginError} />;
   }
+
+  // The brand's accent tints the logo; brandConfig.ts only lets hex through.
+  const brand = currentBrand();
+  const logoColor = brand.color ?? '#0972d3';
 
   const topNav = (
     <TopNavigation
       identity={{
         href: '#',
-        title: t('app.title'),
+        title: `${brand.displayName} · ${t('app.title')}`,
         logo: {
           src: 'data:image/svg+xml;utf8,' + encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#0972d3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>'
+            `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="${logoColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>`
           ),
           alt: 'logo',
         },

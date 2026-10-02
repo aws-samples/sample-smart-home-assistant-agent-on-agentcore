@@ -21,3 +21,5 @@ playwright==1.63.0
 # Strands A2AServer runtimes in a2a-agent-registry/.
 a2a-sdk==0.3.26
 httpx>=0.28
+# agent/user_identity.py: second, in-container verification of the idToken.
+python-jose[cryptography]==3.5.0

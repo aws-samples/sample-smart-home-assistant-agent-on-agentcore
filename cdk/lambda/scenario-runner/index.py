@@ -60,9 +60,6 @@ STATE_TABLE = os.environ.get("DEVICE_STATE_TABLE", "smarthome-device-state")
 HISTORY_TABLE = os.environ.get("SENSOR_HISTORY_TABLE", "smarthome-sensor-history")
 GATEWAY_URL = os.environ.get("SCENARIO_GATEWAY_URL", "")
 USER_POOL_CLIENT_ID = os.environ.get("USER_POOL_CLIENT_ID", "")
-# The pool itself, for resolving a scene owner's sub to the email their
-# settings row is keyed by. Read-only use of ListUsers.
-USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
 # One secret per user, so a single user's credential can be revoked or rotated
 # without touching anyone else's, and so the IAM grant can be prefix-scoped.
 SECRET_PREFIX = os.environ.get("SCENARIO_SECRET_PREFIX", "smarthome/scenario-tokens/")
@@ -396,10 +393,9 @@ def _all_condition_scenarios() -> list[dict]:
 def _user_place(user_id: str) -> tuple[str, tuple[float, float] | None]:
     """(timezone, coordinates) from the user's `__settings__` row.
 
-    `user_id` here is a Cognito SUB, because that is how a scene row is keyed —
-    while the settings row is keyed by EMAIL, because that is what the chatbot
-    sends and the orchestrator reads. `user_settings.read_settings` crosses that
-    line; see shared/user_settings.py for why the two keys both exist.
+    `user_id` here is a Cognito SUB, which is how a scene row is keyed and how the
+    settings row is keyed too — see shared/user_settings.py for why it is not the
+    email.
 
     Coordinates are None when unset, which is the answer that stops a solar scene
     rather than a reason to guess a location. A guessed one would turn the lights on
@@ -407,9 +403,7 @@ def _user_place(user_id: str) -> tuple[str, tuple[float, float] | None]:
     """
     if not SKILLS_TABLE:
         return "", None
-    item = user_settings.read_settings(
-        _table(SKILLS_TABLE), user_id,
-        cognito=_client("cognito-idp"), user_pool_id=USER_POOL_ID)
+    item = user_settings.read_settings(_table(SKILLS_TABLE), user_id)
     return user_settings.timezone_of(item), user_settings.coordinates(item)
 
 

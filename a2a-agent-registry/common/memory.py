@@ -100,8 +100,10 @@ def memory_actor_for(caller) -> str:
     not be computed would trade a better answer for no answer.
     """
     try:
+        # `{brand}_{sub}`: the same actor the orchestrator writes under. Two brands
+        # can hold one email, so the email actor this used to be pooled them.
         return _memory_actor_module().memory_actor_id(
-            email=getattr(caller, "email", ""), sub=getattr(caller, "sub", ""))
+            sub=getattr(caller, "sub", ""), brand=getattr(caller, "brand", ""))
     except Exception as exc:  # noqa: BLE001
         logger.warning("could not derive the memory actor id: %s", exc)
         return ""

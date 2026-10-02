@@ -32,6 +32,8 @@ const en: Record<string, string> = {
   'login.signInFailed': 'Sign in failed',
   'login.signUpFailed': 'Sign up failed',
   'login.confirmFailed': 'Confirmation failed',
+  'login.oidc.signIn': 'Sign in with {brand}',
+  'login.oidc.failed': 'Sign-in did not complete',
 
   // Chat
   'chat.placeholder': 'Type a message...',

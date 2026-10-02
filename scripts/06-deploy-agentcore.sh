@@ -11,8 +11,9 @@ set -e
 #   - AgentCore Memory — semantic / summary / user-preference strategies
 #   - AgentCore Policy Engine + per-tool Cedar permit policies
 #   - Initializes the enterprise KB (AOSS vector index, Bedrock KB data source)
-#   - Patches the Runtime with SKILLS_TABLE_NAME + requestHeaderAllowlist
-#     (so user JWTs are forwarded to the gateway for Cedar enforcement)
+#   - Patches the runtimes to CUSTOM_JWT (AgentCore Identity validates each
+#     user's idToken) with `Authorization` allowlisted, and reads it back
+#   - Binds each per-user tool's user_id to the caller in Cedar
 #
 # Prerequisites:
 #   - CDK stack already deployed (cdk-outputs.json must exist)
@@ -45,6 +46,13 @@ python3 "$SCRIPT_DIR/scripts/setup-agentcore.py"
 # The CLI creates runtimes on platform V1 (CloudFormation cannot set the field),
 # so they are moved to V2 last, after every V1-speed config update above has
 # landed. Each V2 update takes several minutes while the snapshot is prepared.
+# The voice runtime runs the TEXT runtime's CodeZip (entrypoint voice_agent.py),
+# and the A/B bundles runtime mirrors the primary. A full provision creates both
+# from their own projects first; these two make them match the primary.
+echo "==> Pointing the voice and bundles runtimes at the text runtime's CodeZip..."
+python3 "$SCRIPT_DIR/scripts/restore-text-runtime-config.py" --voice
+python3 "$SCRIPT_DIR/scripts/restore-text-runtime-config.py" --bundles
+
 echo "==> Moving runtimes to AgentCore Runtime platform V2..."
 python3 "$SCRIPT_DIR/scripts/set-platform-version.py" --apply
 

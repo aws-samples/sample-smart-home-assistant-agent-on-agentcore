@@ -85,6 +85,13 @@ PLATFORM_VERSION = "V2"
 # Helpers
 # ------------------------------------------------------------------
 
+def _all_client_ids(cdk_out: dict) -> list:
+    """The platform app client plus every brand's (`BrandAppClientId*` outputs)."""
+    ids = [cdk_out.get("UserPoolClientId", "")]
+    ids += [v for k, v in sorted(cdk_out.items()) if k.startswith("BrandAppClientId") and v]
+    return [i for i in dict.fromkeys(ids) if i]
+
+
 def log(msg: str) -> None:
     print(msg, flush=True)
 
@@ -129,6 +136,10 @@ def load_state() -> dict[str, Any]:
         # The chatbot's app client — the `aud` of the user idTokens that get
         # forwarded on an A2A hop, and so the authorizer's `allowedAudience`.
         "user_pool_client_id": cdk_out.get("UserPoolClientId", ""),
+        # Every brand signs in through its own app client of the pool, so the
+        # authorizer and the in-container check accept all of them
+        # (`BrandAppClientId*` outputs; scripts/runtime_inbound.py).
+        "user_pool_client_ids": _all_client_ids(cdk_out),
         "cognito_domain": cdk_out["CognitoDomain"],
         "registry_id": agentcore_out.get("registryId", ""),
         "text_agent_runtime_id": agentcore_out.get("runtimeId", ""),
@@ -474,6 +485,8 @@ def patch_agentcore_json(agent: str, project_dir: Path, state: dict[str, Any]) -
             # Audience for the forwarded USER idToken — the chatbot's app client.
             # Without it the audience check is skipped.
             "COGNITO_APP_CLIENT_ID": state.get("user_pool_client_id", ""),
+            # Every brand's app client (common/user_identity.allowed_audiences).
+            "COGNITO_APP_CLIENT_IDS": ",".join(state.get("user_pool_client_ids") or []),
         }
     cfg_file.write_text(json.dumps(cfg, indent=2))
 
@@ -535,6 +548,8 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         # agentcore CLI drops custom env on deploy, so this has to be re-applied
         # here as well as in agentcore.json.
         "COGNITO_APP_CLIENT_ID": state.get("user_pool_client_id", ""),
+        # Every brand's app client; user_identity.allowed_audiences prefers this.
+        "COGNITO_APP_CLIENT_IDS": ",".join(state.get("user_pool_client_ids") or []),
         "BYPASS_TOOL_CONSENT": "true",
         # Prompt governance: common/governed_prompt reads the admin's override
         # from this table per request. Absent, the agent silently uses the prompt
@@ -752,7 +767,7 @@ def _authorizer_config(agent: str, discovery_url: str,
         f"(skills gated in-container: {sorted(skill_ids)})")
     return {
         "discoveryUrl": discovery_url,
-        "allowedAudience": [app_client],
+        "allowedAudience": state.get("user_pool_client_ids") or [app_client],
         "customClaims": [{
             "inboundTokenClaimName": "cognito:groups",
             "inboundTokenClaimValueType": "STRING_ARRAY",

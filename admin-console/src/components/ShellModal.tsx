@@ -15,7 +15,7 @@ import SpaceBetween from '@cloudscape-design/components/space-between';
 import AnsiOutput, { chunksToPlainText } from './AnsiOutput';
 import { useI18n } from '../i18n';
 import { getConfig } from '../config';
-import { getAwsCredentials } from '../auth/awsCredentials';
+import { getIdToken } from '../auth/CognitoAuth';
 import { runCommand, ShellChunk } from '../api/agentcoreCommand';
 
 const MAX_COMMAND_BYTES = 64 * 1024;
@@ -118,13 +118,12 @@ const ShellModal: React.FC<Props> = ({ target, onClose }) => {
 
     const started = Date.now();
     try {
-      const credentials = await getAwsCredentials();
       for await (const chunk of runCommand({
         agentRuntimeArn: runtimeArn,
         runtimeSessionId: target.sessionId,
         command,
         timeoutSeconds: timeout,
-        credentials,
+        getIdToken,
         region: config.region,
         signal: ac.signal,
       })) {

@@ -40,7 +40,10 @@ type TranscriptEvent = {
 };
 
 export interface VoiceClientOptions {
-  wsUrl: string;          // full wss:// URL including ?token&sessionId
+  wsUrl: string;          // wss:// URL of the voice runtime's /ws, with the session id
+  // The bearer subprotocol pair (api/runtimeAuth.ts#bearerSubprotocols): how the
+  // user's idToken reaches a CUSTOM_JWT runtime on a browser WebSocket upgrade.
+  protocols?: string[];
   inputSampleRate?: number;
   outputSampleRate?: number;
   voice?: string;
@@ -96,7 +99,7 @@ export class VoiceClient {
       throw e;
     }
 
-    this.ws = new WebSocket(this.opts.wsUrl);
+    this.ws = new WebSocket(this.opts.wsUrl, this.opts.protocols);
     this.ws.binaryType = 'arraybuffer';
 
     this.ws.onopen = () => {

@@ -51,7 +51,7 @@ import agent_registry as registry_ns  # noqa: E402
 REGION = "us-west-2"
 
 
-def _deployment_identity() -> tuple[str, str]:
+def _deployment_identity() -> tuple[str, list]:
     """(discoveryUrl, appClientId) for this deployment, from cdk-outputs.json.
 
     Read rather than passed in: an author copying a wrong pool id produces exactly
@@ -60,9 +60,12 @@ def _deployment_identity() -> tuple[str, str]:
     outputs = json.loads((REPO / "cdk-outputs.json").read_text())
     stack = next(iter(outputs.values()))
     pool = stack["UserPoolId"]
-    client = stack["UserPoolClientId"]
+    # Every brand's app client, not only the platform one: an idToken names the
+    # client that issued it in `aud`, and each brand signs in through its own.
+    clients = [stack["UserPoolClientId"]] + [
+        v for k, v in sorted(stack.items()) if k.startswith("BrandAppClientId") and v]
     return (f"https://cognito-idp.{REGION}.amazonaws.com/{pool}"
-            "/.well-known/openid-configuration"), client
+            "/.well-known/openid-configuration"), clients
 
 
 def _card_from_record(record_id: str) -> dict:

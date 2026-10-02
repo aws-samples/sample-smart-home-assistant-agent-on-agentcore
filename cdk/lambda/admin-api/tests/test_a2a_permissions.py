@@ -21,6 +21,14 @@ def _reset():
     # reset_mock() keeps side_effect; a test that wired get_item per-key must not
     # leak into the next test's return_value.
     _mock_table.get_item.side_effect = None
+    # Same for the Cognito lookups the user-key resolver makes: a directory that
+    # knows nobody unless a test says otherwise.
+    _mock_ac.list_users.side_effect = None
+    _mock_ac.list_users.return_value = {"Users": []}
+    # A paginated call answered by a bare MagicMock never ends (its NextToken is
+    # truthy), so membership listings answer "no groups" explicitly.
+    _mock_ac.admin_list_groups_for_user.side_effect = None
+    _mock_ac.admin_list_groups_for_user.return_value = {"Groups": []}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -279,33 +287,56 @@ def test_grants_reverse_lookup_requires_record_id():
     assert resp["statusCode"] == 400
 
 
-def test_put_resolves_sub_to_email_for_ddb_key():
-    """UI passes Cognito sub; agent reads by email. The backend must translate
-    sub → email before writing the DDB row, or grants silently do not apply."""
+def _cognito_users(*users):
+    """Make the mocked directory answer `ListUsers` filters over these users.
+
+    users: (username, sub, email) tuples.
+    """
+    import re
+
+    def _list(**kw):
+        field, value = re.match(r'(\w+) = "(.*)"', kw["Filter"]).groups()
+        out = []
+        for username, sub, email in users:
+            attrs = {"sub": sub, "email": email, "username": username}
+            if attrs.get(field) == value:
+                out.append({"Username": username, "Attributes": [
+                    {"Name": "sub", "Value": sub}, {"Name": "email", "Value": email}]})
+        return {"Users": out}
+
+    _mock_ac.list_users.side_effect = _list
+
+
+SUB = "88c1a3e0-b041-707c-01ae-3ac4d821adbd"
+
+
+def test_put_keys_the_row_by_sub_when_the_ui_passes_a_sub():
+    """The agent and the pre-token trigger read grant intent by sub, so a row
+    under anything else is a grant that silently does not apply."""
     import index
     _approved_catalog_mocks()
+    _cognito_users(("alice", SUB, "alice@example.com"))
 
-    # Mock the cognito-idp lookup: sub → email.
-    _mock_ac.list_users.return_value = {
-        "Users": [{
-            "Username": "alice",
-            "Attributes": [
-                {"Name": "sub", "Value": "88c1a3e0-b041-707c-01ae-3ac4d821adbd"},
-                {"Name": "email", "Value": "alice@example.com"},
-            ],
-        }]
-    }
-
-    resp = index.update_user_a2a_permissions(_put_event(
-        "88c1a3e0-b041-707c-01ae-3ac4d821adbd", {
-            "a2aGrants": {"rec-energy": ["estimate_savings"]}
-        }
-    ))
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        resp = index.update_user_a2a_permissions(_put_event(SUB, {
+            "a2aGrants": {"rec-energy": ["estimate_savings"]}}))
     assert resp["statusCode"] == 200, resp["body"]
-    args = _mock_table.put_item.call_args.kwargs["Item"]
-    assert args["userId"] == "alice@example.com", (
-        f"expected alice@example.com (matches agent runtime key); got {args['userId']}"
-    )
+    assert _mock_table.put_item.call_args.kwargs["Item"]["userId"] == SUB
+
+
+def test_put_resolves_an_email_to_its_one_users_sub():
+    """The console may still pass an email; the row must land under the sub."""
+    import index
+    _approved_catalog_mocks()
+    _cognito_users(("alice", SUB, "alice@example.com"))
+
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        resp = index.update_user_a2a_permissions(_put_event("alice@example.com", {
+            "a2aGrants": {"rec-energy": ["estimate_savings"]}}))
+    assert resp["statusCode"] == 200, resp["body"]
+    item = _mock_table.put_item.call_args.kwargs["Item"]
+    assert item["userId"] == SUB, (
+        f"expected the sub (the key the agent reads); got {item['userId']}")
 
 
 def test_put_global_bypasses_sub_resolution():
@@ -323,19 +354,62 @@ def test_put_global_bypasses_sub_resolution():
     assert args["userId"] == "__global__"
 
 
-def test_put_passthroughs_email_unchanged():
-    """If the UI already passed an email (e.g., legacy), do not re-resolve."""
+def test_an_email_two_users_share_is_refused_not_guessed():
+    """Two brands, one email, two people. Picking either would hand that person's
+    grants to whoever asked, so the save is refused and nothing is written."""
     import index
     _approved_catalog_mocks()
-    _mock_ac.list_users.reset_mock()
+    _cognito_users(("alice", "sub-brand-a", "same@example.com"),
+                   ("AWS-B_alice", "sub-brand-b", "same@example.com"))
 
-    resp = index.update_user_a2a_permissions(_put_event("bob@example.com", {
-        "a2aGrants": {"rec-energy": ["estimate_savings"]}
-    }))
-    assert resp["statusCode"] == 200
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        resp = index.handler(_put_event("same@example.com", {
+            "a2aGrants": {"rec-energy": ["estimate_savings"]}}), None)
+    assert resp["statusCode"] == 409, resp["body"]
+    body = json.loads(resp["body"])
+    assert body["error"] == "AmbiguousEmail"
+    assert "sub-brand-a" in body["message"] and "sub-brand-b" in body["message"]
+    _mock_table.put_item.assert_not_called()
+
+
+def test_resolve_ddb_user_key_refuses_an_ambiguous_email():
+    import index
+    import user_keys
+    _cognito_users(("alice", "sub-brand-a", "same@example.com"),
+                   ("AWS-B_alice", "sub-brand-b", "same@example.com"))
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        with pytest.raises(user_keys.AmbiguousEmail):
+            index._resolve_ddb_user_key("same@example.com")
+        # Each user is still addressable, by sub.
+        assert index._resolve_ddb_user_key("sub-brand-b") == "sub-brand-b"
+
+
+def test_an_email_nobody_has_is_refused_rather_than_written_under_the_email():
+    import index
+    _approved_catalog_mocks()
+    _cognito_users()
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        resp = index.handler(_put_event("ghost@example.com", {
+            "a2aGrants": {"rec-energy": ["estimate_savings"]}}), None)
+    assert resp["statusCode"] == 404, resp["body"]
+    _mock_table.put_item.assert_not_called()
+
+
+def test_a_federated_username_resolves_to_its_sub():
+    """Cognito's admin APIs take the username; the row is keyed by the sub."""
+    import index
+    _cognito_users(("AWS-B_abc", "sub-brand-b", "same@example.com"))
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        assert index._resolve_ddb_user_key("AWS-B_abc") == "sub-brand-b"
+
+
+def test_a_brand_scope_passes_through_unresolved():
+    import index
+    _mock_ac.list_users.reset_mock()
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        assert index._resolve_ddb_user_key("__brand_aws-b__") == "__brand_aws-b__"
+        assert index._resolve_ddb_user_key("__global__") == "__global__"
     _mock_ac.list_users.assert_not_called()
-    args = _mock_table.put_item.call_args.kwargs["Item"]
-    assert args["userId"] == "bob@example.com"
 
 
 # ---------------------------------------------------------------------------
@@ -404,23 +478,20 @@ def test_existing_grants_survive_a_catalog_failure():
 # A global save must not discard per-user overrides (found live 2026-08-13)
 # ---------------------------------------------------------------------------
 
-def test_a_global_save_honours_an_email_keyed_per_user_override():
+def test_a_global_save_reads_each_override_by_sub():
     """The bug an admin actually hit: a revoke that came back.
 
-    This pool has `UsernameAttributes: ['email']`, so a user has a generated UUID
-    `Username` AND an email, and Cognito's admin APIs accept either. Grant intent,
-    though, is stored under the EMAIL (`_resolve_ddb_user_key` normalises to it,
-    because that is the key the agent reads per-user rows by at runtime).
-
-    `list_users` returns the UUID. So a change to `__global__` used to read each
-    user's override under the UUID, find nothing, fall back to global, and re-grant
+    Cognito's admin APIs take the `Username`; grant intent is stored under the
+    user's SUB (the key the agent and the pre-token trigger read). For a federated
+    user the two differ. A change to `__global__` once read each user's override
+    under the wrong one, found nothing, fell back to global, and re-granted
     everything — discarding every per-user narrowing while reporting success.
     Observed live: `advisory_review` was removed from one user, the page saved it,
     and a later global save put the group back, so the specialist kept answering.
     """
     import index
 
-    users = {"Username": "78d153c0-uuid",
+    users = {"Username": "AWS-B_zihangh",
              "Attributes": [{"Name": "email", "Value": "zihangh@amazon.com"},
                             {"Name": "sub", "Value": "78d153c0-uuid"}]}
     with patch.object(index, "COGNITO_USER_POOL_ID", "pool"), \
@@ -428,18 +499,24 @@ def test_a_global_save_honours_an_email_keyed_per_user_override():
         cog.list_users.return_value = {"Users": [users]}
         affected = index._affected_users("__global__")
 
-    assert affected == [("78d153c0-uuid", "zihangh@amazon.com")], (
+    assert affected == [("AWS-B_zihangh", "78d153c0-uuid")], (
         "the Cognito username and the DynamoDB intent key must be carried "
         "separately; one string means a global save cannot see an override")
 
 
 def test_a_per_user_save_resolves_to_the_key_the_write_path_used():
     import index
+    import user_keys
 
-    with patch.object(index, "_resolve_ddb_user_key",
-                      side_effect=lambda v: "zihangh@amazon.com"):
-        assert index._affected_users("78d153c0-uuid") == [
-            ("78d153c0-uuid", "zihangh@amazon.com")]
+    with patch.object(index, "_resolve_user", side_effect=lambda v: user_keys.ResolvedUser(
+            key="78d153c0-uuid", username="AWS-B_zihangh")):
+        assert index._affected_users("zihangh@amazon.com") == [
+            ("AWS-B_zihangh", "78d153c0-uuid")]
+
+
+def test_a_brand_scope_touches_no_memberships():
+    import index
+    assert index._affected_users("__brand_aws-b__") == []
 
 
 def test_a_user_with_no_email_falls_back_to_the_username():
@@ -591,7 +668,7 @@ def _skills_event(method, user_id, body=None):
 def test_get_skill_policy_with_no_row_disables_nothing():
     import index
     _mock_table.get_item.return_value = {}
-    resp = index.get_user_skill_policy(_skills_event("GET", "alice@example.com"))
+    resp = index.get_user_skill_policy(_skills_event("GET", "alice-sub"))
     assert resp["statusCode"] == 200
     assert json.loads(resp["body"])["disabledSkills"] == []
 
@@ -600,19 +677,23 @@ def test_get_skill_policy_returns_the_stored_list_sorted():
     import index
     _mock_table.get_item.return_value = {"Item": {
         "disabledSkills": ["weather-lookup", "browser-use"], "updatedAt": "t"}}
-    resp = index.get_user_skill_policy(_skills_event("GET", "alice@example.com"))
+    resp = index.get_user_skill_policy(_skills_event("GET", "alice-sub"))
     body = json.loads(resp["body"])
     assert body["disabledSkills"] == ["browser-use", "weather-lookup"]
     assert body["updatedAt"] == "t"
 
 
 def test_put_skill_policy_writes_the_row_under_the_agent_key():
+    """The agent reads `__skill_policy__` by the caller's sub; so is it written."""
     import index
-    resp = index.update_user_skill_policy(_skills_event(
-        "PUT", "alice@example.com", {"disabledSkills": ["browser-use", "browser-use", " "]}))
+    _cognito_users(("alice", "alice-sub", "alice@example.com"))
+    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+        resp = index.update_user_skill_policy(_skills_event(
+            "PUT", "alice@example.com",
+            {"disabledSkills": ["browser-use", "browser-use", " "]}))
     assert resp["statusCode"] == 200, resp["body"]
     item = _mock_table.put_item.call_args.kwargs["Item"]
-    assert item["userId"] == "alice@example.com"
+    assert item["userId"] == "alice-sub"
     assert item["skillName"] == "__skill_policy__"
     assert item["disabledSkills"] == ["browser-use"]
     assert json.loads(resp["body"])["disabledSkills"] == ["browser-use"]
@@ -621,10 +702,10 @@ def test_put_skill_policy_writes_the_row_under_the_agent_key():
 def test_put_skill_policy_with_an_empty_list_deletes_the_row():
     import index
     resp = index.update_user_skill_policy(_skills_event(
-        "PUT", "alice@example.com", {"disabledSkills": []}))
+        "PUT", "alice-sub", {"disabledSkills": []}))
     assert resp["statusCode"] == 200
     _mock_table.delete_item.assert_called_once_with(
-        Key={"userId": "alice@example.com", "skillName": "__skill_policy__"})
+        Key={"userId": "alice-sub", "skillName": "__skill_policy__"})
     _mock_table.put_item.assert_not_called()
 
 
@@ -640,6 +721,6 @@ def test_put_skill_policy_rejects_non_list_and_global_scope():
 def test_skills_action_is_dispatched_from_the_permissions_route():
     import index
     _mock_table.get_item.return_value = {}
-    resp = index.handler(_skills_event("GET", "alice@example.com"), None)
+    resp = index.handler(_skills_event("GET", "alice-sub"), None)
     assert resp["statusCode"] == 200, resp["body"]
     assert "disabledSkills" in json.loads(resp["body"])

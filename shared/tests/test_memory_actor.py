@@ -40,16 +40,24 @@ def test_an_id_that_would_not_start_alphanumeric_is_prefixed():
     assert VALID.match(ma.sanitize_actor_id("_leading@example.com"))
 
 
-def test_email_wins_over_sub():
-    """Both identifiers are verified off the same idToken, so this is a choice
-    rather than a trust question — and it has to be the same choice everywhere."""
-    actor = ma.memory_actor_id(email="user@example.com", sub="88c1a3e0-b041")
-    assert actor == "user_example_com"
+def test_the_actor_is_brand_scoped_and_keyed_by_sub():
+    """Two brands can hold the same email; the sub cannot collide."""
+    actor = ma.memory_actor_id(email="user@example.com", sub="88c1a3e0-b041", brand="aws-a")
+    assert actor == "aws-a_88c1a3e0-b041"
+    other = ma.memory_actor_id(email="user@example.com", sub="d831e3d0-3041", brand="aws-b")
+    assert other != actor and other.startswith("aws-b_")
+    assert VALID.match(actor) and VALID.match(other)
 
 
-def test_sub_is_the_fallback_when_a_token_carries_no_email():
-    assert ma.memory_actor_id(email="", sub="88c1a3e0-b041") == "88c1a3e0-b041"
-    assert ma.memory_actor_id(sub="88c1a3e0-b041") == "88c1a3e0-b041"
+def test_no_brand_means_no_memory():
+    """A token without a brand claim gets least privilege, here as everywhere."""
+    assert ma.memory_actor_id(email="user@example.com", sub="88c1a3e0-b041") == ""
+    assert ma.memory_actor_id(sub="88c1a3e0-b041", brand="") == ""
+
+
+def test_the_legacy_rule_is_kept_for_migration_only():
+    assert ma.legacy_actor_id(email="user@example.com", sub="s") == "user_example_com"
+    assert ma.legacy_actor_id(sub="88c1a3e0-b041") == "88c1a3e0-b041"
 
 
 def test_no_identity_yields_no_actor_rather_than_a_shared_default():
@@ -57,7 +65,7 @@ def test_no_identity_yields_no_actor_rather_than_a_shared_default():
     "default" or "anonymous" would pool unrelated users into one namespace, which
     is a cross-user leak that reads as a working feature."""
     assert ma.memory_actor_id() == ""
-    assert ma.memory_actor_id(email="", sub="") == ""
+    assert ma.memory_actor_id(email="", sub="", brand="aws-a") == ""
     assert ma.memory_actor_id(email="   ", sub="  ") == ""
 
 

@@ -32,15 +32,17 @@ HERE = REPO / "a2a-agent-registry"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "shared"))
 from device_brief import delegation_context
+from admin_credentials import admin_login  # scripts/, this file's own directory
 
 state = json.loads((HERE / "deployed-state.json").read_text())
 entry = next(a for a in state["agents"] if a["agent"] == "light-effect")
 region = entry["runtimeArn"].split(":")[3]
 out = json.loads((REPO / "cdk-outputs.json").read_text())
 o = out[next(iter(out))]
+_admin_user, _admin_password = admin_login(o, region)
 idtok = boto3.client("cognito-idp", region_name=region).initiate_auth(
     ClientId=o["UserPoolClientId"], AuthFlow="USER_PASSWORD_AUTH",
-    AuthParameters={"USERNAME": o["AdminUsername"], "PASSWORD": o["AdminPassword"]}
+    AuthParameters={"USERNAME": _admin_user, "PASSWORD": _admin_password}
 )["AuthenticationResult"]["IdToken"]
 
 BASE = "Compose a calm twilight lighting effect for the living room light strip."

@@ -195,7 +195,7 @@ print('status:', r['status'], '| recordId:', e['recordId'])"
 ### Step 4 —— 在 Admin Console 给用户授权
 
 1. 打开 **Admin Console** (URL 见 `cdk-outputs.json.SmartHomeAssistantStack.AdminConsoleUrl`)
-2. 用 admin 账号登录 (`cdk-outputs.json.SmartHomeAssistantStack.AdminUsername` / `AdminPassword`)
+2. 用 admin 账号登录 (`cdk-outputs.json.SmartHomeAssistantStack.AdminUsername`; 密码由 Secrets Manager 生成, 见 `AdminPasswordSecretArn`, key `password`)
 3. **Build → Users** → 选择演示用户 → **Manage Permissions**
 4. 滚到 **A2A Agents** → 展开 `energy-optimization-agent` → 勾选 `estimate_savings` → **Save Permissions**
 

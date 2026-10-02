@@ -42,11 +42,9 @@ export class MqttClient {
   /**
    * idToken — optional Cognito User Pool idToken. When supplied, Identity Pool
    * credentials are federated from the User Pool login (authenticated role),
-   * so the MQTT client subscribes/publishes as the signed-in user. When
-   * omitted the client falls back to the unauthenticated Identity Pool role
-   * (pre-auth visitors). After this change the device simulator always signs
-   * in first, so the token path is the only one exercised in practice; the
-   * unauth path is left as a defensive fallback.
+   * so the MQTT client subscribes/publishes as the signed-in user. It is
+   * required: the Identity Pool no longer issues unauthenticated identities,
+   * and IAM scopes every MQTT action to `smarthome/<the token's sub>/...`.
    */
   async connect(idToken?: string): Promise<void> {
     const config = getConfig();
@@ -89,8 +87,16 @@ export class MqttClient {
         }
       );
 
+    // The client id starts with the user's own sub because the IAM policy only
+    // lets a session connect as `client/<its sub>-*` (cdk: CognitoAuthRole). A
+    // shared prefix let any user take over — and disconnect — another user's
+    // simulator by reusing its client id.
+    const userSub = idToken ? subOf(idToken) : "";
+    if (!userSub) {
+      throw new Error("Sign in before connecting the device simulator to MQTT.");
+    }
     builder.withConnectProperties({
-      clientId: "device-sim-" + Math.floor(Math.random() * 100000000),
+      clientId: `${userSub}-sim-${Math.floor(Math.random() * 100000000)}`,
       keepAliveIntervalSeconds: 30,
     });
 
@@ -206,3 +212,14 @@ export class MqttClient {
 }
 
 export default MqttClient;
+
+
+/** The `sub` claim of an idToken, read without verification (IoT verifies). */
+function subOf(idToken: string): string {
+  try {
+    const part = idToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return String(JSON.parse(atob(part)).sub || "");
+  } catch {
+    return "";
+  }
+}

@@ -26,6 +26,15 @@
 `a2a-agent-registry/common/tests/test_agents_roster.py` 用 `ast` 解析每个 `tools.py`，
 只要有 `@strands_tool` 声明了它就失败。**模型能填的参数，prompt injection 就能填。**
 
+但对模型藏起这个参数，不等于把它绑定住。它挡住了模型（也就挡住了 prompt injection）去填别人，
+却没挡住**用户**：用户池里任何持有有效 idToken 和工具授权的人，都能绕过 Agent 直接调 Gateway 的
+MCP 端点、填上别人的 `sub` —— 因为 Cedar 的 permit 只点名工具，不管参数。`scripts/tool_binding.py`
+给每个按用户分区的工具加一条 forbid（`unless { context.input has user_id && context.input.user_id == principal.id }`），
+而它依赖的事实恰好推翻了原来的设计：**Cedar 只能读到 schema 里声明过的参数。** 原先的 schema
+故意不声明 `user_id`，好让模型看不到可填的字段；不声明时这条 forbid 照样 ACTIVE，却拒掉所有调用，
+连本人的也拒。所以字段为策略引擎声明，同时仍从模型能看到的一切里删掉。实测：本人 `sub` 放行，
+别人的 `sub` 或缺 `user_id` 被拒，每次调用约多 45 ms。**要绑定参数，不只是授权工具。**
+
 ### 1.2 授权必须在服务端，即使客户端已经过滤过
 
 授权以前是 `X-A2A-Allowed-Skills` —— 一个由**客户端**自己设置的 header，而且有一段时间
@@ -167,13 +176,19 @@ Cedar 策略提供一个按 Agent 的紧急开关；接着子 Agent Runtime 的 
 打开工具 Gateway，让 Cedar 评估真实用户。**runtime 自己不持有任何设备权限。** 编排器的
 session id 不是凭证，单独走 A2A 消息的 metadata（`shared/a2a_session.py`）。
 
+第一跳也守同样的规矩。编排器的 Runtime 验 Chatbot 发来的 bearer，`agent/caller.py` 再验一次，
+并且**只**从它取用户身份；以前决定一轮读谁的记忆、skill 和设置的是请求体里的 `userId`，写上别人的
+邮箱就能读到别人的。session id 也不是身份：AgentCore 不把 `runtimeSessionId` 和用户绑定（实测：
+一个用户的有效 token 能调用、在里面执行命令、停掉另一个用户的会话），所以 `agent/session_guard.py`
+把每个会话绑定到第一个验证通过的 `sub`，Chatbot 的 session id 也改成了随机值。
+
 **Header 白名单（仍然适用，每一跳 Runtime 都一样）。** Runtime 没在
 `requestHeaderConfiguration.requestHeaderAllowlist` 里声明的 header 会在进入容器前被
 **静默丢弃**。在子 Agent Runtime 上实测：白名单里缺 `Authorization` 时，一个完全有授权的
 用户请求被 authorizer 放行，到容器时却根本没有 bearer，于是容器拒绝 —— 平台说行、容器说
-不行，读起来像容器的 bug。编排器自己的 Runtime 是 `AWS_IAM`，不能把 `Authorization` 加进
-白名单，它对 Chatbot 转发 idToken 用的 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`
-有同样的要求。
+不行，读起来像容器的 bug。编排器自己的 Runtime 从 2026-10-02 起也是 `CUSTOM_JWT`，同样需要把
+`Authorization` 加进白名单；之前它是 `AWS_IAM`，不能把 `Authorization` 加进白名单，这个要求就落在
+Chatbot 当时用来转发 idToken 的 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` 上。
 
 ### 1.12 定时执行的动作，授权方式要和手打的一样
 
@@ -229,6 +244,20 @@ tool。runner Lambda 到点后**以 owner 身份、经由 Gateway** 执行。所
 **让失败在人真正会看到的地方说出它是哪一种失败。** 修法不是加日志 —— 本来就有一条
 warning。修法是把 `catalogError` 跟空列表一起返回，让控制台渲染原因，而不是那个中性的
 空状态。**当两种原因产生同样的输出时，最省事的长期修法通常是让输出不再一样。**
+
+### 1.14 一次部署如果改变了「信任谁」，这次部署就必须失败
+
+`UpdateAgentRuntime` 是整体覆盖（没传的字段会被清空），`agentcore deploy` 会按 `agentcore.json`
+重写 runtime。两者都可能悄悄把 CUSTOM_JWT 的 runtime 打回 AWS_IAM，或者把 `Authorization` 从
+header 白名单里拿掉。当时有三个脚本在改这几个面向终端用户的 runtime，各自列各自的字段 —— 已经有
+runtime 就这样在与之无关的改动里丢过 header 白名单和 `/mnt/workspace` 挂载。丢掉 authorizer 是同一个
+bug，只是症状更糟：部署成功，边缘就此不再检查调用方是谁。
+
+所以入站鉴权只有一个写入方，并且写完要回读。`scripts/runtime_inbound.py` 把 `GetAgentRuntime`
+返回的、更新接口接受的字段原样带回（按 SDK service model 判断，不按文档），`verify_inbound` 回读时
+只要不是 CUSTOM_JWT、或白名单里没有 `Authorization`，就让部署失败。容器无论如何还会再验一次 token
+（`agent/caller.py`），所以就算有 runtime 漏过了这两道，它也只会拒绝请求，而不是轻信。
+**「信任谁」绝不能作为副作用被改变：在设置它的地方检查它，在使用它的地方默认拒绝。**
 
 ---
 

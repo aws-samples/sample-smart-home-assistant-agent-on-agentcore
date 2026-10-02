@@ -22,11 +22,16 @@ import pytest
 
 
 class _Caller:
-    """The fields common/memory.py reads off a CallerIdentity."""
+    """The fields common/memory.py reads off a CallerIdentity.
 
-    def __init__(self, email="", sub=""):
+    A caller given only an email stands for a verified AWS-A user with sub
+    `88c1a3e0-b041`, so the retrieval tests below read under that user's actor.
+    """
+
+    def __init__(self, email="", sub=None, brand="aws-a"):
         self.email = email
-        self.sub = sub
+        self.sub = sub if sub is not None else ("88c1a3e0-b041" if email else "")
+        self.brand = brand
 
 
 def _load(memory_id="smarthome_SmartHomeMemory-TEST"):
@@ -57,16 +62,16 @@ class _FakeMemoryClient:
 # Actor id: must agree with the orchestrator
 # ---------------------------------------------------------------------------
 
-def test_actor_is_the_sanitized_email():
-    # The orchestrator has keyed memory by email since before the sub-agents
-    # existed, and there are live records under those ids.
+def test_actor_is_brand_scoped_and_matches_the_orchestrator():
+    """`{brand}_{sub}` — the same rule the orchestrator writes under
+    (shared/memory_actor.py). Two brands can share an email; the sub cannot."""
     assert _load().memory_actor_for(
-        _Caller(email="admin@smarthome.local", sub="88c1a3e0-b041")
-    ) == "admin_smarthome_local"
+        _Caller(email="admin@smarthome.local", sub="88c1a3e0-b041", brand="aws-a")
+    ) == "aws-a_88c1a3e0-b041"
 
 
-def test_sub_is_only_a_fallback():
-    assert _load().memory_actor_for(_Caller(sub="88c1a3e0-b041")) == "88c1a3e0-b041"
+def test_no_brand_means_no_memory():
+    assert _load().memory_actor_for(_Caller(sub="88c1a3e0-b041", brand="")) == ""
 
 
 def test_no_identity_yields_no_actor():
@@ -92,18 +97,18 @@ def test_the_session_summary_is_keyed_on_the_memory_session_not_a_runtime_one():
     the `user-session-...` variant is empty.
     """
     mod = _load()
-    assert mod.namespaces_for("admin_smarthome_local") == [
-        "/users/admin_smarthome_local/facts",
-        "/users/admin_smarthome_local/preferences",
-        "/summaries/admin_smarthome_local/mem-admin_smarthome_local",
+    assert mod.namespaces_for("aws-a_88c1a3e0-b041") == [
+        "/users/aws-a_88c1a3e0-b041/facts",
+        "/users/aws-a_88c1a3e0-b041/preferences",
+        "/summaries/aws-a_88c1a3e0-b041/mem-aws-a_88c1a3e0-b041",
     ]
 
 
 def test_the_memory_session_matches_what_the_orchestrator_computes():
     """Both sides must produce the same string from what each of them holds.
 
-    The orchestrator has the raw email; a sub-agent has the sanitised actor. The
-    shared rule is idempotent so the two agree — if they ever stopped agreeing, the
+    Both derive the actor from the same verified (brand, sub), and the session
+    rule is idempotent on an actor — if they ever stopped agreeing, the
     specialist would read an empty namespace and look like it had no memory.
     """
     import sys, os
@@ -112,8 +117,8 @@ def test_the_memory_session_matches_what_the_orchestrator_computes():
     sys.path.insert(0, os.path.join(repo, "shared"))
     import memory_actor
 
-    actor = memory_actor.memory_actor_id(email="admin@smarthome.local")
-    orchestrator_side = memory_actor.memory_session_id("admin@smarthome.local")
+    actor = memory_actor.memory_actor_id(sub="88c1a3e0-b041", brand="aws-a")
+    orchestrator_side = memory_actor.memory_session_id(actor)
     assert f"/summaries/{actor}/{orchestrator_side}" in _load().namespaces_for(actor)
 
 
@@ -134,9 +139,9 @@ def test_an_unresolvable_memory_session_degrades_to_the_two_actor_namespaces():
     original = mod._memory_actor_module
     mod._memory_actor_module = _boom
     try:
-        assert mod.namespaces_for("admin_smarthome_local") == [
-            "/users/admin_smarthome_local/facts",
-            "/users/admin_smarthome_local/preferences",
+        assert mod.namespaces_for("aws-a_88c1a3e0-b041") == [
+            "/users/aws-a_88c1a3e0-b041/facts",
+            "/users/aws-a_88c1a3e0-b041/preferences",
         ]
     finally:
         mod._memory_actor_module = original
@@ -204,8 +209,8 @@ def test_a_missing_or_odd_content_shape_is_empty_not_an_error():
 def test_retrieves_from_every_namespace_with_the_request_as_the_query():
     mod = _load()
     client = _FakeMemoryClient({
-        "/users/admin_smarthome_local/facts": ["Has a 30-segment light strip"],
-        "/users/admin_smarthome_local/preferences": ["Prefers warm light at night"],
+        "/users/aws-a_88c1a3e0-b041/facts": ["Has a 30-segment light strip"],
+        "/users/aws-a_88c1a3e0-b041/preferences": ["Prefers warm light at night"],
     })
     out = mod.retrieve_memory(_Caller(email="admin@smarthome.local"),
                               "make the living room cosy", client=client)
@@ -238,9 +243,9 @@ def test_lines_keep_namespace_order_despite_concurrency():
             return super().retrieve_memory_records(**kwargs)
 
     client = _SlowFirstNamespace({
-        "/users/admin_smarthome_local/facts": ["FACT"],
-        "/users/admin_smarthome_local/preferences": ["PREFERENCE"],
-        "/summaries/admin_smarthome_local/mem-admin_smarthome_local": ["SUMMARY"],
+        "/users/aws-a_88c1a3e0-b041/facts": ["FACT"],
+        "/users/aws-a_88c1a3e0-b041/preferences": ["PREFERENCE"],
+        "/summaries/aws-a_88c1a3e0-b041/mem-aws-a_88c1a3e0-b041": ["SUMMARY"],
     })
     out = mod.retrieve_memory(_Caller(email="admin@smarthome.local"), "q",
                               client=client)
@@ -251,8 +256,8 @@ def test_a_missing_summary_namespace_is_not_an_error():
     """A user with no summary yet is the normal case on their first conversation."""
     mod = _load()
     client = _FakeMemoryClient(
-        {"/users/admin_smarthome_local/facts": ["Has a light strip"]},
-        fail={"/summaries/admin_smarthome_local/mem-admin_smarthome_local"},
+        {"/users/aws-a_88c1a3e0-b041/facts": ["Has a light strip"]},
+        fail={"/summaries/aws-a_88c1a3e0-b041/mem-aws-a_88c1a3e0-b041"},
     )
     out = mod.retrieve_memory(_Caller(email="admin@smarthome.local"), "q",
                               client=client)
@@ -262,8 +267,8 @@ def test_a_missing_summary_namespace_is_not_an_error():
 def test_one_failing_namespace_does_not_cost_the_other():
     mod = _load()
     client = _FakeMemoryClient(
-        {"/users/admin_smarthome_local/preferences": ["Prefers warm light"]},
-        fail={"/users/admin_smarthome_local/facts"},
+        {"/users/aws-a_88c1a3e0-b041/preferences": ["Prefers warm light"]},
+        fail={"/users/aws-a_88c1a3e0-b041/facts"},
     )
     out = mod.retrieve_memory(_Caller(email="admin@smarthome.local"), "cosy",
                               client=client)
@@ -274,8 +279,8 @@ def test_duplicate_records_are_not_repeated():
     mod = _load()
     same = "Prefers warm light"
     client = _FakeMemoryClient({
-        "/users/admin_smarthome_local/facts": [same],
-        "/users/admin_smarthome_local/preferences": [same],
+        "/users/aws-a_88c1a3e0-b041/facts": [same],
+        "/users/aws-a_88c1a3e0-b041/preferences": [same],
     })
     out = mod.retrieve_memory(_Caller(email="admin@smarthome.local"), "cosy",
                               client=client)
@@ -290,7 +295,7 @@ def test_no_memory_id_configured_means_no_call_at_all():
     the thing S1 is measured on.
     """
     mod = _load(memory_id="")
-    client = _FakeMemoryClient({"/users/admin_smarthome_local/facts": ["x"]})
+    client = _FakeMemoryClient({"/users/aws-a_88c1a3e0-b041/facts": ["x"]})
     assert mod.retrieve_memory(_Caller(email="admin@smarthome.local"), "cosy",
                                client=client) == ""
     assert client.calls == []
@@ -298,7 +303,7 @@ def test_no_memory_id_configured_means_no_call_at_all():
 
 def test_an_empty_query_retrieves_nothing():
     mod = _load()
-    client = _FakeMemoryClient({"/users/admin_smarthome_local/facts": ["x"]})
+    client = _FakeMemoryClient({"/users/aws-a_88c1a3e0-b041/facts": ["x"]})
     assert mod.retrieve_memory(_Caller(email="admin@smarthome.local"), "  ",
                                client=client) == ""
     assert client.calls == []
@@ -359,7 +364,7 @@ def test_the_section_labels_memory_as_context_not_instruction():
     """
     mod = _load()
     client = _FakeMemoryClient(
-        {"/users/admin_smarthome_local/preferences": ["Likes ocean mode"]})
+        {"/users/aws-a_88c1a3e0-b041/preferences": ["Likes ocean mode"]})
     section = mod.memory_prompt_section(
         _Caller(email="admin@smarthome.local"), "dim the bedroom", client=client)
     assert "Likes ocean mode" in section

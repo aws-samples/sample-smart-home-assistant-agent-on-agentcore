@@ -20,6 +20,13 @@ from datetime import datetime, timezone
 
 import boto3
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# The inbound auth of the end-user-facing runtimes; one definition, read back.
+import runtime_inbound  # noqa: E402
+# Binds each per-user tool's `user_id` argument to the verified caller (Cedar).
+import tool_binding  # noqa: E402
+import admin_credentials  # noqa: E402
+
 STACK_NAME = "SmartHomeAssistantStack"
 REGION = os.environ.get("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-west-2"))
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -393,22 +400,16 @@ def _ensure_lambda_gateway_target(ac_control, gateway_id: str, name: str,
     return resp["targetId"]
 
 
-def _iot_query_tool_schema() -> list:
+def _iot_query_tool_schema_base() -> list:
     """Tool schema for the read half of the device link (iot-query Lambda).
 
-    `user_id` is deliberately ABSENT from the schema even though the Lambda
-    requires it. The Gateway does not forward JWT claims, so the agent injects
-    the sub it decoded from the runtime-validated idToken — and measurement shows
-    the Gateway passes arguments through to the Lambda whether or not the schema
-    declares them. Leaving it out therefore costs nothing and means no model ever
-    sees a `user_id` field to fill in.
-
-    That matters because the schema is the model's whole view of the tool, and not
-    every client wraps tools the way the text agent does: the voice path hands
-    the gateway's tool list to Nova Sonic directly. A declared `user_id` — even
-    one described as "do not set this" — is an invitation to name another user's
-    partition key. Keeping it out of the schema removes the option rather than
-    discouraging it.
+    `user_id` is added by `_iot_query_tool_schema` (tool_binding.with_user_id),
+    not here. It used to be deliberately absent, so no model would see a field to
+    fill in. But Cedar can only bind an argument the schema declares, and binding
+    it is what stops a USER with a valid token from passing another user's sub
+    straight to the Gateway. The model still never sees it: the text path wraps
+    these tools and the voice path strips it from the specs
+    (voice_session._strip_user_id_from_spec).
     """
     metric_hint = _catalog_metric_hint()
     return [
@@ -491,7 +492,7 @@ def _iot_query_tool_schema() -> list:
     ]
 
 
-def _control_device_tool_schema() -> list:
+def _control_device_tool_schema_base() -> list:
     """Tool schema for the write half of the device link (iot-control Lambda).
 
     Two things were wrong with the schema this replaces, both dating from when the
@@ -566,6 +567,50 @@ def _control_device_tool_schema() -> list:
             },
         },
     ]
+
+
+def _iot_query_tool_schema() -> list:
+    """The device-read schema with `user_id` declared for the Cedar binding."""
+    return tool_binding.with_user_id(_iot_query_tool_schema_base())
+
+
+def _control_device_tool_schema() -> list:
+    """The device-control schema with `user_id` declared for the Cedar binding."""
+    return tool_binding.with_user_id(_control_device_tool_schema_base())
+
+
+def _discover_devices_tool_schema() -> list:
+    return tool_binding.with_user_id([{
+        "name": "discover_devices",
+        "description": (
+            "Discover all smart home devices available to the current user. "
+            "Returns a list of devices with their type, display name, and supported actions."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    }])
+
+
+def _kb_tool_schema() -> list:
+    """The KB schema. Its `user_id` is the caller's EMAIL, bound to the token's
+    email tag rather than to principal.id (see tool_binding)."""
+    return tool_binding.with_user_id([{
+        "name": "query_knowledge_base",
+        "description": (
+            "Query the enterprise knowledge base to retrieve relevant documents. "
+            "Use this when users ask about company documents, product manuals, "
+            "troubleshooting guides, or internal knowledge."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query to find relevant documents",
+                },
+            },
+            "required": ["query"],
+        },
+    }])
 
 
 def _catalog_device_hint() -> str:
@@ -950,7 +995,8 @@ def _ensure_role(iam, name: str, trust_service: str, inline_policy: dict, descri
     return arn
 
 
-def _ensure_gateway(ac_control, name: str, role_arn: str, authorizer_type: str = "AWS_IAM"):
+def _ensure_gateway(ac_control, name: str, role_arn: str, authorizer_type: str = "AWS_IAM",
+                    authorizer: dict | None = None):
     """Create-or-look-up a gateway by name. Returns (gateway_id, gateway_arn).
     Blocks until status leaves CREATING so subsequent CreateGatewayTarget
     calls don't ValidationException."""
@@ -964,9 +1010,13 @@ def _ensure_gateway(ac_control, name: str, role_arn: str, authorizer_type: str =
         if found_id:
             break
     if found_id is None:
+        kwargs = {}
+        if authorizer:
+            kwargs["authorizerConfiguration"] = authorizer
         resp = ac_control.create_gateway(
             name=name, roleArn=role_arn, authorizerType=authorizer_type,
             description="AgentCore Optimization gateway (target-based A/B routing)",
+            **kwargs,
         )
         found_id = resp["gatewayId"]
         print(f"  [opt-infra] Created gateway {name} = {found_id}")
@@ -994,10 +1044,11 @@ def _ensure_gateway_target(ac_control, gateway_id: str, name: str,
         targetConfiguration={"http": {"agentcoreRuntime": {
             "arn": runtime_arn, "qualifier": qualifier,
         }}},
-        # Same pattern as the tools-gateway Lambda targets: gateway uses
-        # its own IAM role to invoke the runtime endpoint.
+        # The user's own bearer goes through to the runtime, which validates it
+        # and hands it to the container as `Authorization`. GATEWAY_IAM_ROLE is
+        # refused by a CUSTOM_JWT runtime.
         credentialProviderConfigurations=[
-            {"credentialProviderType": "GATEWAY_IAM_ROLE"},
+            {"credentialProviderType": "JWT_PASSTHROUGH"},
         ],
     )
     print(f"  [opt-infra] Created gateway target {name} → {qualifier}")
@@ -1035,6 +1086,14 @@ def _ensure_online_eval_config(ac_control, name: str, log_group: str,
     return resp["onlineEvaluationConfigArn"]
 
 
+# The A/B gateway. CUSTOM_JWT with JWT_PASSTHROUGH targets, because the runtimes
+# behind it are CUSTOM_JWT and refuse the gateway's own IAM role ("Authorization
+# method mismatch"). A gateway's authorizer type cannot be changed in place, so this
+# is a NEW gateway; the old AWS_IAM `smarthome-optimization-gateway` is left as it
+# was (past A/B test records still name it) and is no longer routed to.
+OPTIMIZATION_GATEWAY_NAME = "smarthome-optimization-gw-jwt"
+
+
 def _lookup_optimization_infra(runtime_id: str, account: str,
                                region: str) -> dict:
     """Read-only recovery path for the optimization env vars.
@@ -1054,7 +1113,7 @@ def _lookup_optimization_infra(runtime_id: str, account: str,
         paginator = ac.get_paginator("list_gateways")
         for page in paginator.paginate():
             for g in page.get("items", []):
-                if g.get("name") == "smarthome-optimization-gateway":
+                if g.get("name") == OPTIMIZATION_GATEWAY_NAME:
                     gw_id = g["gatewayId"]
                     found["OPTIMIZATION_GATEWAY_ID"] = gw_id
                     found["OPTIMIZATION_GATEWAY_ARN"] = (
@@ -1089,7 +1148,8 @@ def _lookup_optimization_infra(runtime_id: str, account: str,
 
 
 def _ensure_optimization_infra(runtime_id: str, runtime_arn: str,
-                               account: str, region: str) -> dict:
+                               account: str, region: str,
+                               authorizer: dict | None = None) -> dict:
     """Provision the dedicated optimization gateway + runtime endpoints +
     online-eval configs + supporting IAM roles. Idempotent."""
     print("Provisioning AgentCore Optimization infrastructure…")
@@ -1168,8 +1228,8 @@ def _ensure_optimization_infra(runtime_id: str, runtime_arn: str,
 
     # 5. Optimization gateway.
     opt_gw_id, opt_gw_arn = _ensure_gateway(
-        ac_control, name="smarthome-optimization-gateway",
-        role_arn=gw_role_arn, authorizer_type="AWS_IAM",
+        ac_control, name=OPTIMIZATION_GATEWAY_NAME,
+        role_arn=gw_role_arn, authorizer_type="CUSTOM_JWT", authorizer=authorizer,
     )
 
     # 6. Two AgentCore-runtime gateway targets.
@@ -1447,11 +1507,74 @@ def _ensure_bundles_runtime(primary_runtime_id: str, primary_runtime_arn: str,
         print(f"  [bundles-runtime] Created {bundles_name} runtimeId={rt_id}")
     else:
         rt_id = found_id
-        ac.update_agent_runtime(agentRuntimeId=rt_id, **base_kwargs)
+        # Full-PUT safe: every field the bundles runtime has and the primary does
+        # not dictate (metadata, lifecycle) is passed back rather than cleared.
+        runtime_inbound.update_runtime(
+            ac, rt_id, authorizer=auth, env_updates=bundles_env,
+            # environmentVariables REPLACED, not merged: the two A/B arms must
+            # differ only in ENABLE_BUNDLE_HOOK, so nothing of the bundles
+            # runtime's own past env may survive.
+            overrides={k: base_kwargs[k] for k in (
+                "agentRuntimeArtifact", "networkConfiguration", "roleArn",
+                "environmentVariables", "protocolConfiguration",
+                "filesystemConfigurations")
+                if k in base_kwargs})
         rt_arn = ac.get_agent_runtime(agentRuntimeId=rt_id)["agentRuntimeArn"]
         print(f"  [bundles-runtime] Updated {bundles_name} runtimeId={rt_id}")
+    if auth:
+        runtime_inbound.verify_inbound(ac, rt_id, auth, "bundles runtime")
 
     return {"runtimeId": rt_id, "runtimeArn": rt_arn}
+
+
+def _stop_recorded_sessions(kind: str, runtime_arn: str, table_name: str,
+                            outputs: dict) -> None:
+    """Stop every recorded `kind` session so the fresh CodeZip takes effect.
+
+    Without this, existing sessions keep serving stale code until they idle out
+    (observed up to several minutes after a redeploy). The runtimes are
+    CUSTOM_JWT, which refuses SigV4 for StopRuntimeSession too, so this signs in
+    as the admin and stops each session with that bearer.
+    """
+    try:
+        bearer = admin_credentials.admin_id_token(outputs, REGION)
+        table = boto3.resource("dynamodb", region_name=REGION).Table(table_name)
+        # `kind` is a DynamoDB reserved word — alias it.
+        items = table.scan(
+            FilterExpression="#k = :k",
+            ExpressionAttributeNames={"#k": "kind"},
+            ExpressionAttributeValues={":k": kind},
+            ProjectionExpression="sessionId",
+        ).get("Items", [])
+        stopped = 0
+        for item in items:
+            sid = item.get("sessionId")
+            if not sid:
+                continue
+            try:
+                if runtime_inbound.stop_session(bearer, runtime_arn, sid, REGION):
+                    stopped += 1
+            except Exception as e:  # noqa: BLE001
+                print(f"    Warning: could not stop {kind} session {sid}: {e}")
+        print(f"  Stopped {stopped} active {kind} runtime session(s) so the fresh "
+              f"CodeZip takes effect")
+    except Exception as e:  # noqa: BLE001
+        print(f"  Warning: {kind} session invalidation skipped: {e}")
+
+
+def _declare_jwt_in_agentcore_json(rt: dict, authorizer: dict) -> None:
+    """Write the CUSTOM_JWT inbound into an agentcore.json runtime entry.
+
+    The CLI's schema spells it `customJwtAuthorizer` and keeps the header allowlist
+    at the runtime level; CLI 0.26 preserves both through `agentcore deploy`.
+    """
+    jwt = authorizer["customJWTAuthorizer"]
+    rt["authorizerType"] = "CUSTOM_JWT"
+    rt["authorizerConfiguration"] = {"customJwtAuthorizer": {
+        "discoveryUrl": jwt["discoveryUrl"],
+        "allowedAudience": list(jwt["allowedAudience"]),
+    }}
+    rt["requestHeaderAllowlist"] = list(runtime_inbound.HEADER_ALLOWLIST)
 
 
 def main():
@@ -1464,6 +1587,16 @@ def main():
     account_id = get_account_id()
     user_pool_id = outputs["UserPoolId"]
     client_id = outputs["UserPoolClientId"]
+    # Every app client whose users may call the runtimes: the platform client
+    # plus one per brand that signs in through its own client.
+    runtime_client_ids = runtime_inbound.client_ids_from_outputs(outputs)
+    runtime_authorizer = runtime_inbound.jwt_authorizer(
+        REGION, user_pool_id, runtime_client_ids)
+    # Read by agent/user_identity.py, which verifies the token a second time.
+    runtime_identity_env = {
+        "COGNITO_USER_POOL_ID": user_pool_id,
+        "COGNITO_APP_CLIENT_IDS": ",".join(runtime_client_ids),
+    }
     lambda_arn = outputs["IoTControlLambdaArn"]
     discovery_lambda_arn = outputs["IoTDiscoveryLambdaArn"]
     # Read half of the device link and the navigation lookup. Both are registered
@@ -1539,13 +1672,11 @@ def main():
     if config.get("runtimes"):
         rt = config["runtimes"][0]
         rt["entrypoint"] = "agent.py"
-        # Runtime uses AWS_IAM (SigV4) — browser signs with Identity Pool
-        # credentials. See plan.log for the CUSTOM_JWT-on-/ws regression that
-        # forced this choice. The gateway still uses CUSTOM_JWT for per-user
-        # Cedar policy; the chatbot passes its idToken in a custom header and
-        # the agent forwards it to the gateway MCP client.
-        rt.pop("authorizerType", None)
-        rt.pop("authorizerConfiguration", None)
+        # CUSTOM_JWT: AgentCore Identity validates the user's idToken at the edge
+        # and the container reads it as `Authorization` (agent/caller.py). Declared
+        # here as well as patched after deploy, because `agentcore deploy` rewrites
+        # the runtime from this file and would otherwise put it back on AWS_IAM.
+        _declare_jwt_in_agentcore_json(rt, runtime_authorizer)
         rt["environmentVariables"] = {
             "MODEL_ID": DEFAULT_MODEL_ID,
             "AWS_REGION": REGION,
@@ -1647,17 +1778,7 @@ def main():
 
     # Write discovery tool schema
     with open(os.path.join(project_dir, "discovery-tools.json"), "w") as f:
-        json.dump([{
-            "name": "discover_devices",
-            "description": (
-                "Discover all smart home devices available to the current user. "
-                "Returns a list of devices with their type, display name, and supported actions."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-            },
-        }], f, indent=2)
+        json.dump(_discover_devices_tool_schema(), f, indent=2)
 
     r = run(
         f'agentcore add gateway-target --name SmartHomeDeviceDiscovery '
@@ -1674,29 +1795,7 @@ def main():
     if kb_query_lambda_arn:
         print("  Adding KB query Lambda target to gateway...")
         with open(os.path.join(project_dir, "kb-query-tools.json"), "w") as f:
-            json.dump([{
-                "name": "query_knowledge_base",
-                "description": (
-                    "Query the enterprise knowledge base to retrieve relevant documents. "
-                    "Use this when users ask about company documents, product manuals, "
-                    "troubleshooting guides, or internal knowledge."
-                ),
-                # `user_id` is intentionally not declared. The agent injects the
-                # caller's email and the Gateway forwards arguments the schema
-                # does not mention, so declaring it would only put a scoping
-                # field in front of every model — including Nova Sonic, which
-                # receives this schema verbatim on the voice path.
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "The search query to find relevant documents",
-                        },
-                    },
-                    "required": ["query"],
-                },
-            }], f, indent=2)
+            json.dump(_kb_tool_schema(), f, indent=2)
 
         r = run(
             f'agentcore add gateway-target --name SmartHomeKnowledgeBase '
@@ -2075,44 +2174,31 @@ def main():
         else:
             print("  Warning: no EPISODIC strategy found on the memory — episodic "
                   "recall will be inactive (the other three strategies still work)")
-        # Runtime auth mode: AWS_IAM (SigV4). The CUSTOM_JWT path on the
-        # runtime's /ws endpoint is broken upstream — the edge rejects WebSocket
-        # upgrades with HTTP 424. SigV4 works, so the browser signs with
-        # temporary credentials from the Cognito Identity Pool (authenticated
-        # role). Per-user Cedar gateway policies still work because the chatbot
-        # passes the idToken in a custom allowlisted header
-        # (X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken), which the
-        # agent forwards as Bearer to the gateway MCP client.
-        update_kwargs = dict(
-            agentRuntimeId=runtime_id,
-            agentRuntimeArtifact=rt_info["agentRuntimeArtifact"],
-            roleArn=rt_info["roleArn"],
-            networkConfiguration=rt_info["networkConfiguration"],
-            environmentVariables=existing_env,
-            # Explicit HTTP protocol — required for the runtime's edge to route
-            # WebSocket upgrades on /ws through to the container. Without this,
-            # upgrade requests are rejected at the runtime proxy with a 424.
-            protocolConfiguration={"serverProtocol": "HTTP"},
-            # Under AWS_IAM auth the `Authorization` header can't be allowlisted
-            # (API validation rejects it). The chatbot instead passes the user's
-            # Cognito idToken in a custom `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`
-            # header/query-param; the agent forwards it as Bearer to the gateway MCP client.
-            requestHeaderConfiguration={
-                "requestHeaderAllowlist": [
-                    "X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken",
-                ],
-            },
-            # Per-session persistent filesystem at /mnt/workspace — the text
-            # agent's vision path (agent/session_storage.py) saves raw
-            # uploaded images there so follow-up turns and future tools can
-            # recover originals without a second upload.
-            filesystemConfigurations=[{
-                "sessionStorage": {"mountPath": "/mnt/workspace"},
-            }],
-        )
-        ac.update_agent_runtime(**update_kwargs)
+        # Runtime auth: CUSTOM_JWT. The browser sends the user's idToken as a
+        # Bearer (WebSocket: as the `base64UrlBearerAuthorization` subprotocol),
+        # AgentCore Identity validates it, and the container reads the verified
+        # token from `Authorization` (agent/caller.py) and forwards it to the
+        # gateways. This replaced AWS_IAM, which was chosen when CUSTOM_JWT on /ws
+        # failed with 424; re-measured 2026-10-02 on platform V2, JWT works for
+        # /invocations and /ws alike, including from a real browser.
+        existing_env.update(runtime_identity_env)
+        runtime_inbound.update_runtime(
+            ac, runtime_id, authorizer=runtime_authorizer,
+            env_updates=existing_env, info=rt_info,
+            overrides={
+                # Required for the edge to route WebSocket upgrades on /ws.
+                "protocolConfiguration": {"serverProtocol": "HTTP"},
+                # Per-session persistent filesystem at /mnt/workspace — the
+                # vision path (agent/session_storage.py) and the browser/code
+                # tabs keep their artifacts there. Named explicitly because a
+                # bare `agentcore deploy` drops it, so it may not read back.
+                "filesystemConfigurations": [{
+                    "sessionStorage": {"mountPath": "/mnt/workspace"},
+                }],
+            })
+        runtime_inbound.verify_inbound(ac, runtime_id, runtime_authorizer, "text runtime")
         print(f"  Patched MODEL_ID, AWS_REGION, SKILLS_TABLE_NAME={skills_table}, RUNTIME_SESSIONS_TABLE_NAME={runtime_sessions_table}")
-        print(f"  Runtime set to AWS_IAM auth (SigV4) for /invocations + /ws")
+        print(f"  Runtime set to CUSTOM_JWT (audience {runtime_client_ids}) for /invocations + /ws, read back OK")
         print(f"  Session storage enabled at /mnt/workspace")
 
         # Stop all known user runtime sessions so the fresh CodeZip takes
@@ -2122,35 +2208,7 @@ def main():
         # Runtime sessions live in a dedicated table (one row per login, not
         # overwritten) with kind=text|voice + sessionId. Agent writes via
         # agent.py:_record_session; voice writes via voice_session._record_voice_session.
-        try:
-            dataplane = boto3.client("bedrock-agentcore", region_name=REGION)
-            ddb = boto3.resource("dynamodb", region_name=REGION)
-            table = ddb.Table(runtime_sessions_table)
-            # `kind` is a DynamoDB reserved word — alias it.
-            session_items = table.scan(
-                FilterExpression="#k = :k",
-                ExpressionAttributeNames={"#k": "kind"},
-                ExpressionAttributeValues={":k": "text"},
-                ProjectionExpression="sessionId",
-            ).get("Items", [])
-            stopped = 0
-            for item in session_items:
-                sid = item.get("sessionId")
-                if not sid:
-                    continue
-                try:
-                    dataplane.stop_runtime_session(
-                        agentRuntimeArn=runtime_arn,
-                        runtimeSessionId=sid,
-                    )
-                    stopped += 1
-                except dataplane.exceptions.ResourceNotFoundException:
-                    pass  # already terminated / idle-expired
-                except Exception as e:
-                    print(f"    Warning: could not stop session {sid}: {e}")
-            print(f"  Stopped {stopped} active runtime session(s) so the fresh CodeZip takes effect")
-        except Exception as e:
-            print(f"  Warning: session invalidation skipped: {e}")
+        _stop_recorded_sessions("text", runtime_arn, runtime_sessions_table, outputs)
 
         # Grant runtime role DynamoDB read access for skills table
         role_arn = rt_info.get("roleArn", "")
@@ -2297,8 +2355,9 @@ def main():
         if voice_config.get("runtimes"):
             vrt = voice_config["runtimes"][0]
             vrt["entrypoint"] = "voice_agent.py"
-            vrt.pop("authorizerType", None)
-            vrt.pop("authorizerConfiguration", None)
+            # CUSTOM_JWT, as on the text runtime; the browser sends the idToken
+            # as the WebSocket subprotocol (chatbot/src/voice/VoiceClient.ts).
+            _declare_jwt_in_agentcore_json(vrt, runtime_authorizer)
             vrt["environmentVariables"] = {
                 "AWS_REGION": REGION,
                 "DISABLE_ADOT": "1",
@@ -2360,50 +2419,18 @@ def main():
                 if k.startswith("AGENTCORE_GATEWAY_") and k.endswith("_URL"):
                     voice_env[k] = v
 
-            ac.update_agent_runtime(
-                agentRuntimeId=voice_runtime_id,
-                agentRuntimeArtifact=v_rt_info["agentRuntimeArtifact"],
-                roleArn=v_rt_info["roleArn"],
-                networkConfiguration=v_rt_info["networkConfiguration"],
-                environmentVariables=voice_env,
-                protocolConfiguration={"serverProtocol": "HTTP"},
-                requestHeaderConfiguration={
-                    "requestHeaderAllowlist": [
-                        "X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken",
-                    ],
-                },
-            )
-            print("  Voice runtime set to AWS_IAM + HTTP protocol + custom auth header allowlist")
+            voice_env.update(runtime_identity_env)
+            runtime_inbound.update_runtime(
+                ac, voice_runtime_id, authorizer=runtime_authorizer,
+                env_updates=voice_env, info=v_rt_info,
+                overrides={"protocolConfiguration": {"serverProtocol": "HTTP"}})
+            runtime_inbound.verify_inbound(ac, voice_runtime_id, runtime_authorizer,
+                                           "voice runtime")
+            print("  Voice runtime set to CUSTOM_JWT + HTTP protocol, read back OK")
 
             # Stop any active voice sessions so the fresh CodeZip takes effect.
             # Voice sessions are tracked in the runtime-sessions table with kind='voice'.
-            try:
-                v_dataplane = boto3.client("bedrock-agentcore", region_name=REGION)
-                v_table = boto3.resource("dynamodb", region_name=REGION).Table(runtime_sessions_table)
-                v_sessions = v_table.scan(
-                    FilterExpression="#k = :k",
-                    ExpressionAttributeNames={"#k": "kind"},
-                    ExpressionAttributeValues={":k": "voice"},
-                    ProjectionExpression="sessionId",
-                ).get("Items", [])
-                v_stopped = 0
-                for item in v_sessions:
-                    sid = item.get("sessionId")
-                    if not sid:
-                        continue
-                    try:
-                        v_dataplane.stop_runtime_session(
-                            agentRuntimeArn=voice_runtime_arn,
-                            runtimeSessionId=sid,
-                        )
-                        v_stopped += 1
-                    except v_dataplane.exceptions.ResourceNotFoundException:
-                        pass
-                    except Exception as e:
-                        print(f"    Warning: could not stop voice session {sid}: {e}")
-                print(f"  Stopped {v_stopped} active voice runtime session(s)")
-            except Exception as e:
-                print(f"  Warning: voice session invalidation skipped: {e}")
+            _stop_recorded_sessions("voice", voice_runtime_arn, runtime_sessions_table, outputs)
 
             # Voice runtime role: DynamoDB read + Nova Sonic bidi invoke
             v_role_arn = v_rt_info.get("roleArn", "")
@@ -2523,36 +2550,20 @@ def main():
         try:
             opt_infra = _ensure_optimization_infra(
                 runtime_id=runtime_id, runtime_arn=runtime_arn,
-                account=account_id, region=REGION,
+                account=account_id, region=REGION, authorizer=runtime_authorizer,
             )
             print(f"  [opt-infra] Optimization gateway: {opt_infra['OPTIMIZATION_GATEWAY_ID']}")
-
-            # Extend Cognito auth-role IAM grant so chatbot can SigV4-invoke
-            # the optimization gateway. AgentCore Gateway's runtime
-            # invocation maps to the dedicated `InvokeGateway` action
-            # (separate from `InvokeAgentRuntime`).
+            # No IAM grant for the chatbot any more: the gateway is CUSTOM_JWT and
+            # the browser calls it with the user's own bearer. The inline policy
+            # the AWS_IAM gateway needed is removed so it cannot outlive it.
             if cognito_auth_role_arn:
                 try:
-                    iam_client = boto3.client("iam", region_name=REGION)
-                    opt_gw_arn = opt_infra["OPTIMIZATION_GATEWAY_ARN"]
-                    iam_client.put_role_policy(
+                    boto3.client("iam", region_name=REGION).delete_role_policy(
                         RoleName=cognito_auth_role_arn.split("/")[-1],
-                        PolicyName="AgentCoreOptimizationGatewayInvoke",
-                        PolicyDocument=json.dumps({
-                            "Version": "2012-10-17",
-                            "Statement": [{
-                                "Effect": "Allow",
-                                "Action": [
-                                    "bedrock-agentcore:InvokeGateway",
-                                    "bedrock-agentcore:InvokeAgentRuntime",
-                                ],
-                                "Resource": [opt_gw_arn, f"{opt_gw_arn}/*"],
-                            }],
-                        }),
-                    )
-                    print(f"  [opt-infra] Granted optimization-gateway invoke to Cognito auth role")
-                except Exception as e:
-                    print(f"  [opt-infra] Warning: failed to grant gateway invoke to auth role: {e}")
+                        PolicyName="AgentCoreOptimizationGatewayInvoke")
+                    print("  [opt-infra] Removed the AWS_IAM-era gateway invoke grant")
+                except Exception:
+                    pass
         except Exception as e:
             print(f"  [opt-infra] Warning: provisioning failed: {e}")
             # Fall back to looking up whatever already exists. A partial
@@ -2761,32 +2772,7 @@ def main():
                                 "lambda": {
                                     "lambdaArn": kb_query_lambda_arn,
                                     "toolSchema": {
-                                        "inlinePayload": [{
-                                            "name": "query_knowledge_base",
-                                            "description": (
-                                                "Query the enterprise knowledge base to retrieve "
-                                                "relevant documents. Use this when users ask about "
-                                                "company documents, product manuals, troubleshooting "
-                                                "guides, or internal knowledge."
-                                            ),
-                                            # No `user_id` property — see the
-                                            # note on the file-based copy of this
-                                            # schema above. The agent injects it
-                                            # and the Gateway forwards undeclared
-                                            # arguments, so declaring it would
-                                            # only expose a scoping field to the
-                                            # model.
-                                            "inputSchema": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "query": {
-                                                        "type": "string",
-                                                        "description": "The search query to find relevant documents",
-                                                    },
-                                                },
-                                                "required": ["query"],
-                                            },
-                                        }],
+                                        "inlinePayload": _kb_tool_schema(),
                                     },
                                 },
                             },
@@ -2794,7 +2780,7 @@ def main():
                         credentialProviderConfigurations=creds,
                     )
                     print(f"  Updated target {t['name']} with inline schema "
-                          f"(user_id withheld from the model-facing schema)")
+                          f"(user_id declared for the Cedar binding)")
                     break
         except Exception as e:
             print(f"  Warning: Failed to patch KB Gateway target: {e}")
@@ -2810,6 +2796,18 @@ def main():
         skills_table_name=outputs.get("SkillsTableName", "smarthome-skills"),
         control_lambda_arn=lambda_arn,
     )
+
+    # Bind each per-user tool's `user_id` to the verified caller. Needs the policy
+    # engine on the gateway, which the first tool grant attaches (user-init /
+    # admin API); on a brand-new deployment with no users yet it is not there, and
+    # the binding must then be applied once a user exists — loudly, because a
+    # missing binding is a cross-user hole that nothing else reports.
+    try:
+        ensure_user_id_binding(gateway_id, outputs, mode="ACTIVE")
+    except Exception as e:  # noqa: BLE001
+        print("\n  !!! user_id binding NOT applied: "
+              f"{e}\n  !!! Run `python scripts/setup-agentcore.py --only-tool-binding` "
+              "after the first user has signed up.\n")
 
     # --------------------------------------------------------
     # Create AgentCore Registry for Skill ERP + admin Import feature
@@ -3131,7 +3129,10 @@ def main():
     if registry_id:
         print(f"  Registry ID:   {registry_id}")
     if outputs.get("AdminUsername"):
-        print(f"\n  Admin Login:   {outputs['AdminUsername']} / {outputs.get('AdminPassword', '')}")
+        # The password is generated and lives in Secrets Manager; it is never
+        # printed. Fetch it with the id below when signing in for the first time.
+        print(f"\n  Admin Login:   {outputs['AdminUsername']} "
+              f"(password: Secrets Manager {outputs.get('AdminPasswordSecretArn', 'smarthome/admin-password')})")
 
 
 def only_tool_targets():
@@ -3166,10 +3167,97 @@ def only_tool_targets():
     print(f"\n  Registered: {registered}")
 
 
+# The four Lambda targets that partition on `user_id`, and the stack output naming
+# each one's Lambda. Their schemas are re-registered INLINE with `user_id`
+# declared, because Cedar cannot see an undeclared argument.
+SCOPED_TARGETS = {
+    "SmartHomeDeviceControl": ("IoTControlLambdaArn", "_control_device_tool_schema"),
+    "SmartHomeDeviceDiscovery": ("IoTDiscoveryLambdaArn", "_discover_devices_tool_schema"),
+    "SmartHomeDeviceQuery": ("IoTQueryLambdaArn", "_iot_query_tool_schema"),
+    "SmartHomeKnowledgeBase": ("KBQueryLambdaArn", "_kb_tool_schema"),
+}
+
+
+def ensure_user_id_binding(gateway_id: str, outputs: dict, mode: str = "ACTIVE") -> None:
+    """Declare `user_id` on every per-user tool and bind it to the caller in Cedar.
+
+    Order matters and is enforced here: schemas FIRST, then the forbids. A forbid
+    on a tool whose schema does not yet declare `user_id` is ACTIVE and denies
+    every call (see tool_binding). `mode` is the per-policy enforcementMode:
+    LOG_ONLY to observe the decisions before they bite, ACTIVE to enforce.
+    """
+    ac_control = boto3.client("bedrock-agentcore-control", region_name=REGION)
+    gw = ac_control.get_gateway(gatewayIdentifier=gateway_id)
+    gateway_arn = gw["gatewayArn"]
+    engine_arn = (gw.get("policyEngineConfiguration") or {}).get("arn", "")
+    if not engine_arn:
+        raise RuntimeError(f"gateway {gateway_id} has no policy engine attached; "
+                           f"the tool permits are not in place either")
+    engine_id = engine_arn.rsplit("/", 1)[-1]
+
+    names = {}
+    paginator = ac_control.get_paginator("list_gateway_targets")
+    for page in paginator.paginate(gatewayIdentifier=gateway_id):
+        for t in page.get("items", []):
+            names[t["name"]] = t["targetId"]
+
+    action_names = {}
+    for target, (output_key, schema_fn) in SCOPED_TARGETS.items():
+        if target not in names:
+            print(f"  [binding] {target}: not on this gateway, skipped")
+            continue
+        lambda_arn = outputs.get(output_key, "")
+        if not lambda_arn:
+            raise RuntimeError(f"{target}: stack output {output_key} is missing")
+        schema = globals()[schema_fn]()
+        _ensure_lambda_gateway_target(ac_control, gateway_id, target, lambda_arn, schema)
+        for tool in schema:
+            suffix = tool_binding.is_scoped(tool["name"])
+            if suffix:
+                action_names[suffix] = f"{target}___{tool['name']}"
+
+    # The schema update must have landed before a forbid that reads `user_id`
+    # can evaluate it; wait for each target to settle.
+    for target in SCOPED_TARGETS:
+        if target in names:
+            for _ in range(60):
+                status = ac_control.get_gateway_target(
+                    gatewayIdentifier=gateway_id, targetId=names[target]).get("status", "")
+                if status not in ("CREATING", "UPDATING", "SYNCHRONIZING"):
+                    break
+                time.sleep(2)
+
+    def _wait(engine, pid):
+        status = ""
+        for _ in range(60):
+            status = ac_control.get_policy(policyEngineId=engine, policyId=pid).get("status", "")
+            if status not in ("CREATING", "UPDATING"):
+                return status
+            time.sleep(2)
+        return status
+
+    for line in tool_binding.ensure_binding_policies(
+            ac_control, engine_id, gateway_arn, action_names, mode, wait=_wait):
+        print(f"  [binding] {line}")
+
+
+def only_tool_binding():
+    """`--only-tool-binding [--log-only]`: apply the user_id binding and nothing else."""
+    outputs = get_stack_outputs()
+    with open(os.path.join(PROJECT_ROOT, "agentcore-state.json")) as f:
+        gateway_id = json.load(f).get("gatewayId", "")
+    if not gateway_id:
+        raise RuntimeError("no gatewayId in agentcore-state.json — run the full setup first")
+    mode = "LOG_ONLY" if "--log-only" in sys.argv else "ACTIVE"
+    ensure_user_id_binding(gateway_id, outputs, mode)
+
+
 if __name__ == "__main__":
     try:
         if "--only-tool-targets" in sys.argv:
             only_tool_targets()
+        elif "--only-tool-binding" in sys.argv:
+            only_tool_binding()
         else:
             main()
     except Exception as e:

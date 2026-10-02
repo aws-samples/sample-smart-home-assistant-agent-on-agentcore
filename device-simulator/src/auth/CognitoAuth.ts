@@ -9,12 +9,22 @@ import { jwtDecode } from 'jwt-decode';
 import { fromCognitoIdentityPool } from '@aws-sdk/credential-providers';
 import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from '@aws-sdk/types';
 import { getConfig } from '../config';
+import { currentBrand } from './brand';
+import { hostedLogoutUrl } from './HostedLogin';
 
+/**
+ * The platform pool, on the CURRENT BRAND's app client. Every brand shares the
+ * pool; the client decides how the user signs in and which storage keys
+ * amazon-cognito-identity-js keeps the session under, so it is the brand's
+ * everywhere (sign in, getSession, refresh, sign out) and never
+ * config.cognitoClientId directly. The Identity Pool login below stays keyed
+ * on the pool, so only the idToken's source changes per brand.
+ */
 function getUserPool(): CognitoUserPool {
   const config = getConfig();
   return new CognitoUserPool({
     UserPoolId: config.cognitoUserPoolId,
-    ClientId: config.cognitoClientId,
+    ClientId: currentBrand().clientId,
   });
 }
 
@@ -68,10 +78,18 @@ export function confirmSignUp(username: string, code: string): Promise<void> {
   });
 }
 
+/**
+ * Clears the local session. For an `oidc` brand it then also navigates to
+ * managed login's /logout, which drops its cookie and returns to this origin —
+ * otherwise the next "Sign in with ..." would silently sign the same person
+ * back in.
+ */
 export function signOut(): void {
   const userPool = getUserPool();
   const currentUser = userPool.getCurrentUser();
   if (currentUser) currentUser.signOut();
+  const logoutUrl = hostedLogoutUrl();
+  if (logoutUrl) window.location.assign(logoutUrl);
 }
 
 export function getCurrentSession(): Promise<AuthTokens> {

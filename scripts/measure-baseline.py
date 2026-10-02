@@ -59,11 +59,11 @@ stranger's traffic out of the numbers.
 
 Traps this script exists to avoid re-learning
 ---------------------------------------------
-  - `userId` must be present and must be the EMAIL. It becomes `actor_id`, which
-    scopes skills, prompts and memory. A2A grants no longer come from it — they are
-    read from the caller's `cognito:groups` claim — so a run whose token carries no
-    grant registers NOT ONE `a2a_*` tool and every delegation "fails" for a reason
-    unrelated to the prompt.
+  - Identity is the bearer idToken and nothing else. The runtime ignores a
+    `userId` in the body; skills and prompts are scoped by the token's `sub`,
+    memory by its EMAIL claim, and A2A grants are read from its `cognito:groups`
+    claim — so a run whose token carries no grant registers NOT ONE `a2a_*` tool
+    and every delegation "fails" for a reason unrelated to the prompt.
   - One fresh session id per invocation. A shared session lets an earlier answer
     bias the next routing decision, and it also makes the spans of two prompts
     indistinguishable — the session id is the only join key. It also costs the
@@ -88,6 +88,7 @@ import os
 import statistics
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -95,8 +96,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
-from botocore.auth import SigV4Auth
-from botocore.awsrequest import AWSRequest
+
+from admin_credentials import admin_login
 
 REGION = os.environ.get("AWS_REGION", "us-west-2")
 REPO = Path(__file__).resolve().parent.parent
@@ -133,6 +134,12 @@ HTTP_SCOPE = "opentelemetry.instrumentation.starlette"
 # at ~30s for the last turn of a run; 60 leaves margin without being a long wait.
 SPAN_SETTLE_SECONDS = 60
 
+# A fresh session's first call can lose the race to create it and come back
+# `409 RetryableConflictException: Session operation in progress`. It is refused
+# before the container is entered, so it is safe to repeat; same budget as
+# chatbot/src/api/sessionConflict.ts.
+SESSION_CONFLICT_RETRY_DELAYS = (0.5, 1, 2, 4, 8)
+
 
 # ---------------------------------------------------------------------------
 # Invocation
@@ -147,51 +154,61 @@ def _load_state() -> tuple[dict, dict]:
 def _id_token(outputs: dict) -> tuple[str, str]:
     """Sign in as the admin and return (idToken, actor id).
 
-    The actor id is the EMAIL claim. A2A grants are keyed on it; sending the sub
-    reads a row that does not exist, registers no `a2a_*` tool, and makes every
-    delegating prompt look like a routing bug.
+    The actor id is the EMAIL claim, which the runtime takes as `actor_id` from
+    the token itself. Returned only to print who the run is measured as.
     """
+    username, password = admin_login(outputs, REGION)
     cog = boto3.client("cognito-idp", region_name=REGION)
     tok = cog.initiate_auth(
         ClientId=outputs["UserPoolClientId"],
         AuthFlow="USER_PASSWORD_AUTH",
-        AuthParameters={
-            "USERNAME": outputs["AdminUsername"],
-            "PASSWORD": outputs["AdminPassword"],
-        },
+        AuthParameters={"USERNAME": username, "PASSWORD": password},
     )["AuthenticationResult"]["IdToken"]
     payload = tok.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     return tok, claims.get("email") or claims["sub"]
 
 
-def _invoke(runtime_arn: str, token: str, actor: str, prompt: str,
-            session_id: str) -> tuple[float, str]:
-    """One turn over HTTPS with SigV4. Returns (wall seconds, reply text).
+def _is_session_conflict(exc: urllib.error.HTTPError) -> bool:
+    """True for the one 409 that means "this session is still being created"."""
+    return exc.code == 409 and (exc.headers.get("x-amzn-errortype") or "").startswith(
+        "RetryableConflictException")
 
-    SigV4 over HTTPS rather than boto3 because the user's idToken travels in
-    X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken and InvokeAgentRuntime
-    models no parameter for it. Without that header the agent has no identity to
-    open the Gateway with, every tool call 401s and the runtime returns a bare
-    500.
+
+def _invoke(runtime_arn: str, token: str, prompt: str,
+            session_id: str) -> tuple[float, str]:
+    """One turn over HTTPS with the user's bearer. Returns (wall seconds, reply text).
+
+    Plain HTTPS rather than boto3 because the runtime is CUSTOM_JWT: it takes the
+    idToken as `Authorization: Bearer` and refuses SigV4, the only auth
+    InvokeAgentRuntime speaks. The token is also the agent's only source of
+    identity; without it there is no user to open the Gateway as.
+
+    A session-creation conflict is retried, and announced, because the retry
+    waits are inside `wall` and so inside `platform`.
     """
     url = (f"https://bedrock-agentcore.{REGION}.amazonaws.com/runtimes/"
            f"{urllib.parse.quote(runtime_arn, safe='')}/invocations?qualifier=DEFAULT")
-    body = json.dumps({"prompt": prompt, "userId": actor}).encode()
+    body = json.dumps({"prompt": prompt}).encode()
     headers = {
         "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
         "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": session_id,
-        "X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken": token,
     }
-    req = AWSRequest(method="POST", url=url, data=body, headers=headers)
-    creds = boto3.Session().get_credentials().get_frozen_credentials()
-    SigV4Auth(creds, "bedrock-agentcore", REGION).add_auth(req)
     t0 = time.time()
-    with urllib.request.urlopen(
-        urllib.request.Request(url, data=body, headers=dict(req.headers)),
-        timeout=300,
-    ) as resp:
-        raw = resp.read().decode("utf-8", "replace")
+    for delay in (*SESSION_CONFLICT_RETRY_DELAYS, None):
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, data=body, headers=headers),
+                timeout=300,
+            ) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if delay is None or not _is_session_conflict(exc):
+                raise
+            print(f"    409 session conflict; retrying in {delay}s", flush=True)
+            time.sleep(delay)
     wall = time.time() - t0
     try:
         reply = json.loads(raw).get("response", raw)
@@ -526,7 +543,7 @@ def main() -> int:
             sid = shared_session or _session_id()
             turn_start = time.time()
             try:
-                wall, reply = _invoke(runtime_arn, token, actor, prompt, sid)
+                wall, reply = _invoke(runtime_arn, token, prompt, sid)
             except Exception as exc:  # noqa: BLE001
                 detail = (exc.read().decode()[:160] if hasattr(exc, "read")
                           else str(exc)[:160])

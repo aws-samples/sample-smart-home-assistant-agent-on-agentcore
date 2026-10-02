@@ -8,16 +8,43 @@
  * Normalises the SDK's union-typed event stream into a flat ShellChunk
  * async-iterable so the React component never sees AWS SDK types directly.
  */
-import type { AwsCredentialIdentity } from '@aws-sdk/types';
-
 export interface RunCommandOptions {
   agentRuntimeArn: string;
   runtimeSessionId: string;
   command: string;
   timeoutSeconds: number;
-  credentials: AwsCredentialIdentity;
+  // The admin's own idToken. The runtimes are CUSTOM_JWT and refuse SigV4 on
+  // every operation, InvokeAgentRuntimeCommand included.
+  getIdToken: () => Promise<string>;
   region: string;
   signal?: AbortSignal;
+}
+
+/**
+ * A bedrock-agentcore SDK client that authenticates with a bearer token.
+ *
+ * The SDK has no bearer mode for runtime operations, so it signs as usual and a
+ * finalize-step middleware swaps the SigV4 headers for `Authorization: Bearer`.
+ * Same helper as chatbot/src/api/runtimeAuth.ts#bearerAgentCoreClient.
+ */
+async function bearerAgentCoreClient(region: string, getToken: () => Promise<string>) {
+  const sdk = await import('@aws-sdk/client-bedrock-agentcore');
+  const client = new sdk.BedrockAgentCoreClient({
+    region,
+    // Never used to authenticate: the middleware below replaces the signature.
+    credentials: { accessKeyId: 'BEARER', secretAccessKey: 'BEARER' },
+  });
+  client.middlewareStack.add((next: any) => async (args: any) => {
+    const headers = args.request.headers as Record<string, string>;
+    for (const k of Object.keys(headers)) {
+      if (/^(authorization|x-amz-date|x-amz-security-token|x-amz-content-sha256)$/i.test(k)) {
+        delete headers[k];
+      }
+    }
+    headers.authorization = `Bearer ${await getToken()}`;
+    return next(args);
+  }, { step: 'finalizeRequest', name: 'bearerAuth', priority: 'low' });
+  return { sdk, client };
 }
 
 export type ShellChunk =
@@ -47,11 +74,7 @@ export async function* runCommand(
 ): AsyncGenerator<ShellChunk> {
   // Lazy-load the SDK so the admin bundle stays small for users who never
   // open the Shell modal.
-  const sdk = await import('@aws-sdk/client-bedrock-agentcore');
-  const client = new sdk.BedrockAgentCoreClient({
-    region: opts.region,
-    credentials: opts.credentials,
-  });
+  const { sdk, client } = await bearerAgentCoreClient(opts.region, opts.getIdToken);
   const command = new sdk.InvokeAgentRuntimeCommandCommand({
     agentRuntimeArn: opts.agentRuntimeArn,
     runtimeSessionId: opts.runtimeSessionId,

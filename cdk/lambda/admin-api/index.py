@@ -36,6 +36,9 @@ import a2a_conformance  # does a sub-agent's authorizer match its card? see that
 import skill_scan  # is this Skill safe enough to approve? see that module
 import a2a_manifest  # the contract we publish to third-party agent teams
 import a2a_runtimes  # a card's url -> the AgentCore Runtime behind it
+# Any user identifier -> the Cognito sub every per-user row is keyed by. See that
+# module for why it is never the email.
+import user_keys
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -59,6 +62,21 @@ COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
 # different client — which refuses a fully granted user with a message about
 # `client_id`. See shared/a2a_conformance.py.
 COGNITO_APP_CLIENT_ID = os.environ.get("COGNITO_APP_CLIENT_ID", "")
+
+
+def _all_app_client_ids() -> list:
+    """Every app client whose users sign in to the agent: the platform client plus
+    each active brand's (brands.py registry). Read from the brand registry rather
+    than an env var, because a CDK-declared env var change rewrites this Lambda's
+    whole environment and drops the script-patched values."""
+    ids = [COGNITO_APP_CLIENT_ID] if COGNITO_APP_CLIENT_ID else []
+    try:
+        import brands
+        for row in brands.registry(table).values():
+            ids.extend(row.get("appClientIds") or [])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("brand registry unreadable; using the platform client only: %s", exc)
+    return list(dict.fromkeys(i for i in ids if i))
 GATEWAY_ID = os.environ.get("GATEWAY_ID", "")
 REGISTRY_ID = os.environ.get("REGISTRY_ID", "")
 KB_DOCS_BUCKET = os.environ.get("KB_DOCS_BUCKET", "")
@@ -126,30 +144,60 @@ def response(status_code, body):
     }
 
 
-def check_admin(event):
-    """Return True if the caller belongs to the 'admin' Cognito group."""
+def caller_groups(event) -> set:
+    """The caller's Cognito groups, as a set of exact names.
+
+    API Gateway's Cognito authorizer flattens the `cognito:groups` array into one
+    string, and its shape varies ("admin", "[admin a2a-x]", a JSON array, comma
+    separated). So it is split into names rather than searched: the previous
+    `"admin" in groups` was a SUBSTRING test, which any group whose name merely
+    contains "admin" passes — `brand-admin-aws-b` would have been a platform admin.
+    """
     claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
-    groups = claims.get("cognito:groups", "")
-    return "admin" in groups
+    raw = claims.get("cognito:groups", "")
+    if isinstance(raw, (list, tuple, set)):
+        return {str(g) for g in raw if g}
+    return {g for g in re.split(r'[\s,\[\]"]+', str(raw or "")) if g}
+
+
+def check_admin(event):
+    """Return True if the caller belongs to the 'admin' Cognito group, exactly."""
+    return "admin" in caller_groups(event)
 
 
 def _caller_id(event) -> str:
-    """Return the caller's stable identifier used as DDB userId.
+    """The caller as a human-readable label — `updatedBy`, feedback attribution.
 
-    The agent and the chatbot both key DDB rows by email (falling back to the
-    Cognito username / sub when email is absent). This helper mirrors that
-    resolution so self-access checks on user-facing routes agree with how
-    rows were written.
+    Email first. A DISPLAY value only: per-user rows are keyed by the caller's sub
+    (`_caller_sub`), because two users of different brands can share an email.
     """
     claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
     return claims.get("email") or claims.get("cognito:username") or claims.get("sub") or ""
+
+
+def _caller_sub(event) -> str:
+    """The caller's verified Cognito sub — the key of their own per-user rows."""
+    claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
+    return claims.get("sub") or ""
+
+
+def _is_self(event, target_user_id: str) -> bool:
+    """Whether `target_user_id` names the caller, by any of their own identifiers.
+
+    Matching the email here is not a key decision — whoever passes the check is
+    then served by their verified sub (see `_live_session_owner`), never by the
+    email they named.
+    """
+    claims = event.get("requestContext", {}).get("authorizer", {}).get("claims", {})
+    own = {claims.get("email"), claims.get("cognito:username"), claims.get("sub")}
+    return bool(target_user_id) and target_user_id in own - {None, ""}
 
 
 def _require_self_or_admin(event, target_user_id: str):
     """Return None if caller may act as `target_user_id`, else an error response."""
     if check_admin(event):
         return None
-    if _caller_id(event) == target_user_id:
+    if _is_self(event, target_user_id):
         return None
     return response(403, {"error": "Forbidden: caller is not target user or admin"})
 
@@ -171,18 +219,20 @@ def list_skills(event):
     (the admin Lambda's resource-policy is at the 20 KB cap).
     """
     params = event.get("queryStringParameters") or {}
-    user_id = params.get("userId", "__global__")
+    user_id = unquote(params.get("userId", "__global__"))
+    user_key = _resolve_ddb_user_key(user_id)
 
     if params.get("promptBundle") == "1":
         # The bundle is the two built-in runtimes only. A sub-agent's prompt is
         # read one at a time from the agent detail page, because bundling all
         # eight would make the Prompt tab pay for six reads it does not render.
-        out = {agent_type: _read_prompt_record(user_id, agent_type)
+        out = {agent_type: _read_prompt_record(user_key, agent_type)
                for agent_type in BUILTIN_AGENT_TYPES}
         out["userId"] = user_id
+        out["userKey"] = user_key
         return response(200, out)
 
-    resp = table.query(KeyConditionExpression=Key("userId").eq(user_id))
+    resp = table.query(KeyConditionExpression=Key("userId").eq(user_key))
     items = resp.get("Items", [])
     # Filter out internal records (settings, sessions, permissions, etc.)
     items = [i for i in items if not i.get("skillName", "").startswith("__")]
@@ -196,7 +246,8 @@ def list_skills(event):
 def create_skill(event):
     """POST /skills  body: {userId, skillName, description, instructions, allowedTools, license, compatibility, metadata}"""
     body = json.loads(event.get("body") or "{}")
-    user_id = body.get("userId", "__global__")
+    # Keyed by sub (or a scope) whatever identifier the console sent.
+    user_id = _resolve_ddb_user_key(body.get("userId", "__global__"))
     skill_name = body.get("skillName", "")
     description = body.get("description", "")
     instructions = body.get("instructions", "")
@@ -247,7 +298,7 @@ def create_skill(event):
 def get_skill(event):
     """GET /skills/{userId}/{skillName}"""
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
 
     resp = table.get_item(Key={"userId": user_id, "skillName": skill_name})
@@ -262,7 +313,7 @@ def get_skill(event):
 def update_skill(event):
     """PUT /skills/{userId}/{skillName}  body: {description, instructions, allowedTools, license, compatibility, metadata}"""
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
     body = json.loads(event.get("body") or "{}")
 
@@ -305,7 +356,7 @@ def update_skill(event):
 def delete_skill(event):
     """DELETE /skills/{userId}/{skillName}"""
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
 
     table.delete_item(Key={"userId": user_id, "skillName": skill_name})
@@ -328,11 +379,16 @@ def delete_skill(event):
 
 
 def list_users(_event):
-    """GET /skills/users — return distinct userIds in the table."""
-    resp = table.scan(ProjectionExpression="userId")
+    """GET /skills/users — return distinct userIds in the table.
+
+    Rows the key migration copied to their sub carry `migratedTo` and are left out:
+    the copy is what everything reads, so listing the email-keyed original would
+    offer the admin a scope nothing uses.
+    """
+    resp = table.scan(ProjectionExpression="userId, migratedTo")
     user_ids = sorted(set(
         item["userId"] for item in resp.get("Items", [])
-        if not item["userId"].startswith("__")
+        if not item["userId"].startswith("__") and not item.get("migratedTo")
     ))
     return response(200, {"userIds": user_ids})
 
@@ -352,16 +408,20 @@ def get_settings(event):
     # the console wrote and read the same escaped key; the coordinates broke the
     # symmetry, since the agent is the one that reads them.
     user_id = unquote(path_params.get("userId", ""))
+    # The row is keyed by sub; the console may pass an email. `userId` in the
+    # reply stays what was asked for, `userKey` is what was read.
+    user_key = _resolve_ddb_user_key(user_id)
 
-    resp = table.get_item(Key={"userId": user_id, "skillName": "__settings__"})
+    resp = table.get_item(Key={"userId": user_key, "skillName": "__settings__"})
     item = resp.get("Item")
     if not item:
-        return response(200, {"userId": user_id, "modelId": "",
+        return response(200, {"userId": user_id, "userKey": user_key, "modelId": "",
                               "modelEndpoint": "",
                               "visionModelId": "", "timezone": "",
                               "latitude": None, "longitude": None})
     return response(200, {
-        "userId": item["userId"],
+        "userId": user_id,
+        "userKey": user_key,
         "modelId": item.get("modelId", ""),
         # Which Bedrock endpoint serves modelId — "runtime" or "mantle". Stored
         # rather than derived because the AGENT is the consumer and it cannot call
@@ -476,9 +536,10 @@ def update_settings(event):
     """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))  # see get_settings
+    user_key = _resolve_ddb_user_key(user_id)
     body = json.loads(event.get("body") or "{}")
 
-    existing = table.get_item(Key={"userId": user_id, "skillName": "__settings__"}).get("Item") or {}
+    existing = table.get_item(Key={"userId": user_key, "skillName": "__settings__"}).get("Item") or {}
     model_id = body.get("modelId", existing.get("modelId", ""))
     vision_model_id = body.get("visionModelId", existing.get("visionModelId", ""))
     location, err = _validate_location(body, existing)
@@ -503,7 +564,7 @@ def update_settings(event):
                 model_endpoint = ""
 
     item = {
-        "userId": user_id,
+        "userId": user_key,
         "skillName": "__settings__",
         "modelId": model_id,
         "modelEndpoint": model_endpoint,
@@ -679,8 +740,10 @@ def get_prompt_record(event):
     agent_type = _agent_type_from_sk(skill_name)
     if not _valid_agent_type(agent_type):
         return _agent_type_error(agent_type)
-    rec = _read_prompt_record(user_id, agent_type)
+    user_key = _resolve_ddb_user_key(user_id)
+    rec = _read_prompt_record(user_key, agent_type)
     rec["userId"] = user_id
+    rec["userKey"] = user_key
     rec["agentType"] = agent_type
     return response(200, rec)
 
@@ -715,7 +778,7 @@ def save_prompt_record(event):
 
     ts = now_iso()
     table.put_item(Item={
-        "userId": user_id,
+        "userId": _resolve_ddb_user_key(user_id),
         "skillName": _prompt_sk(agent_type),
         "promptBody": prompt_body,
         "updatedAt": ts,
@@ -741,7 +804,8 @@ def delete_prompt_record(event):
     agent_type = _agent_type_from_sk(skill_name)
     if not _valid_agent_type(agent_type):
         return _agent_type_error(agent_type)
-    table.delete_item(Key={"userId": user_id, "skillName": _prompt_sk(agent_type)})
+    table.delete_item(Key={"userId": _resolve_ddb_user_key(user_id),
+                           "skillName": _prompt_sk(agent_type)})
     return response(200, {"message": f"{agent_type} prompt override removed for '{user_id}'"})
 
 
@@ -888,7 +952,10 @@ def list_sessions(_event):
         resp = runtime_sessions_table.scan(**scan_kwargs)
         for item in resp.get("Items", []):
             sessions.append({
+                # The sub for rows the agent writes now; an email for older ones.
                 "userId": item.get("userId", ""),
+                # Display only — recorded alongside the sub by the agent.
+                "email": item.get("email", ""),
                 "sessionId": item.get("sessionId", ""),
                 "lastActiveAt": item.get("lastActiveAt", ""),
                 "kind": item.get("kind", "text"),
@@ -934,17 +1001,16 @@ def stop_session(event):
         env_key = "VOICE_AGENT_RUNTIME_ARN" if kind == "voice" else "AGENT_RUNTIME_ARN"
         return response(500, {"error": f"{env_key} not configured"})
 
+    # As the admin, not as this Lambda: the runtimes are CUSTOM_JWT and refuse
+    # SigV4 on every operation. See runtime_bearer.py.
+    import runtime_bearer
+    bearer = runtime_bearer.caller_bearer(event)
+    if not bearer:
+        return response(401, {"error": "no Authorization header to act with"})
     stopped_ok = False
-    not_found = False
     err_msg = ""
     try:
-        agentcore_client.stop_runtime_session(
-            runtimeSessionId=session_id,
-            agentRuntimeArn=target_arn,
-        )
-        stopped_ok = True
-    except agentcore_client.exceptions.ResourceNotFoundException:
-        not_found = True
+        stopped_ok = runtime_bearer.stop_runtime_session(target_arn, session_id, bearer)
     except Exception as e:
         err_msg = str(e)
 
@@ -1229,8 +1295,10 @@ def get_user_permissions(event):
     user_id = unquote(path_params.get("userId", ""))
     if not user_id:
         return response(400, {"error": "userId is required"})
+    # By sub: it is also what Cedar's `principal.id` carries (build_cedar_statement).
+    user_key = _resolve_ddb_user_key(user_id)
 
-    resp = table.get_item(Key={"userId": user_id, "skillName": "__permissions__"})
+    resp = table.get_item(Key={"userId": user_key, "skillName": "__permissions__"})
     item = resp.get("Item")
     if not item:
         return response(200, {"userId": user_id, "allowedTools": []})
@@ -1255,9 +1323,12 @@ def update_user_permissions(event):
     new_tools = body.get("allowedTools", [])
     if not isinstance(new_tools, list):
         return response(400, {"error": "allowedTools must be a list"})
+    # By sub — `principal.id` in the Cedar permit is the token's sub, so a row
+    # keyed by email would be a grant that matches nobody.
+    user_key = _resolve_ddb_user_key(user_id)
 
     # Read old permissions to determine which tools changed
-    old_resp = table.get_item(Key={"userId": user_id, "skillName": "__permissions__"})
+    old_resp = table.get_item(Key={"userId": user_key, "skillName": "__permissions__"})
     old_item = old_resp.get("Item")
     old_tools = list(old_item.get("allowedTools", [])) if old_item else []
 
@@ -1265,14 +1336,14 @@ def update_user_permissions(event):
     ts = now_iso()
     if new_tools:
         table.put_item(Item={
-            "userId": user_id,
+            "userId": user_key,
             "skillName": "__permissions__",
             "allowedTools": new_tools,
             "updatedAt": ts,
         })
     else:
         # Remove permissions entry if no tools selected
-        table.delete_item(Key={"userId": user_id, "skillName": "__permissions__"})
+        table.delete_item(Key={"userId": user_key, "skillName": "__permissions__"})
 
     # Determine which tools need policy rebuild.
     #
@@ -1322,7 +1393,7 @@ def update_user_permissions(event):
 # A2A Permissions (per-user grants keyed by Registry recordId → [skillId,…])
 #
 # Stored as a single row in the skills table:
-#   userId     = <sub> | "__global__"
+#   userId     = <sub> | "__global__"      (never an email — see user_keys.py)
 #   skillName  = "__a2a_permissions__"
 #   a2aGrants  = Map<String, List<String>>
 #
@@ -1441,43 +1512,29 @@ def _fetch_grantable_a2a_cards() -> list[dict]:
 
 
 
+def _resolve_user(identifier: str) -> "user_keys.ResolvedUser":
+    """A UI-supplied identifier (sub, username or email) -> (row key, username).
+
+    Raises `user_keys.UserKeyError` — an ambiguous email is refused (409) rather
+    than guessed. `handler` turns the error into its HTTP status.
+    """
+    return user_keys.resolve(cognito_client, COGNITO_USER_POOL_ID, identifier)
+
+
 def _resolve_ddb_user_key(user_id: str) -> str:
     """Convert a UI-supplied identifier (Cognito sub, username, or email) into
-    the DDB row key the text agent uses at runtime.
+    the key every per-user row is stored under: the user's Cognito SUB.
 
-    agent.py reads per-user rows keyed by the value of payload["userId"], which
-    the chatbot derives as `email or cognito:username or sub` (first present).
-    Cognito users created via the default flow always have both an email and a
-    sub; the chatbot sends the email. Admin Console, though, works by sub (so
-    it can disambiguate users with the same email across pools). This helper
-    resolves sub → email so grants written here match what the agent reads.
-
-    ``__global__`` bypasses the lookup. Values that are already emails flow
-    through unchanged. Unknown subs fall back to the literal value so the
-    write still lands in a valid row even if Cognito is unreachable.
+    Not the email. Brands share this pool, and a federated brand can bring a user
+    whose email equals another brand's user's — keyed by email those two would
+    share skills, settings, prompts and grants. So an email resolves to its one
+    user's sub, and an email held by several users is REFUSED (`AmbiguousEmail`,
+    409) instead of guessed. ``__global__`` and ``__brand_<id>__`` pass through
+    unchanged. See user_keys.py for the full rule.
     """
-    if not user_id or user_id == "__global__":
+    if not user_id:
         return user_id
-    if "@" in user_id:
-        return user_id  # already an email
-    # Try to resolve by sub via a narrow filter.
-    try:
-        resp = cognito_client.list_users(
-            UserPoolId=COGNITO_USER_POOL_ID,
-            Filter=f'sub = "{user_id}"',
-            Limit=1,
-        )
-        for u in resp.get("Users", []):
-            email = next(
-                (a["Value"] for a in u.get("Attributes", []) if a["Name"] == "email"),
-                "",
-            )
-            if email:
-                return email
-            return u.get("Username", user_id)
-    except Exception as e:
-        logger.warning("could not resolve sub %s to email: %s", user_id, e)
-    return user_id
+    return _resolve_user(user_id).key
 
 
 # ---------------------------------------------------------------------------
@@ -1487,7 +1544,7 @@ def _resolve_ddb_user_key(user_id: str) -> str:
 # no way to take a global skill away from one user. Two global skills are not
 # prose: `browser-use` registers browse_web and `code-interpreter` registers
 # execute_python, so every user held both with no admin lever. Stored as one row:
-#   userId = <email> | skillName = "__skill_policy__" | disabledSkills = [name, ...]
+#   userId = <sub> | skillName = "__skill_policy__" | disabledSkills = [name, ...]
 # and read by the agent AFTER the merge (agent/skill_policy.py). Same route and
 # `?action=` dispatch as the A2A grants, for the same 20 KB resource-policy reason.
 # ---------------------------------------------------------------------------
@@ -1518,7 +1575,7 @@ def update_user_skill_policy(event):
 
     An empty list deletes the row. Refused for `__global__`: the global scope IS the
     baseline, so a global disable list would only be a slower way to delete the
-    skill. Keyed the way the agent reads per-user rows (email), like A2A grants.
+    skill. Keyed the way the agent reads per-user rows (sub), like A2A grants.
     """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))
@@ -1642,7 +1699,10 @@ def update_user_a2a_permissions(event):
     user_id = unquote(path_params.get("userId", ""))
     if not user_id:
         return response(400, {"error": "userId is required"})
-    ddb_key = _resolve_ddb_user_key(user_id)
+    # Resolved ONCE: the sub keys the intent row, the username is what Cognito's
+    # admin APIs take, and for a federated user the two differ.
+    resolved = _resolve_user(user_id)
+    ddb_key = resolved.key
 
     body = json.loads(event.get("body") or "{}")
     grants_in = body.get("a2aGrants", {})
@@ -1696,18 +1756,19 @@ def update_user_a2a_permissions(event):
     # Materialise the new intent into Cognito group membership. This is what the
     # sub-agents actually authorize on, so a save that skipped it would look
     # successful and change nothing the platform can see.
-    sync = _materialise_a2a_grants(user_id, ddb_key, catalog)
+    sync = _materialise_a2a_grants(user_id, ddb_key, catalog, resolved=resolved)
 
     # The materialiser signs a user out only when it REMOVED a membership. A grant
     # inherited from global was never a membership — it is injected into the claim
     # at token issue — so blocking it here removes nothing, and without this the
     # user keeps the specialist until their token expires. That is the revocation
     # that silently does nothing for an hour, which this page promises not to have.
-    if (lost_access and ddb_key != GLOBAL_SCOPE and COGNITO_USER_POOL_ID
-            and user_id not in (sync.get("signedOut") or [])):
+    username = resolved.username or user_id
+    if (lost_access and not user_keys.is_scope(ddb_key) and COGNITO_USER_POOL_ID
+            and username not in (sync.get("signedOut") or [])):
         if subagent_policy.force_token_refresh(
-                cognito_client, COGNITO_USER_POOL_ID, user_id):
-            sync.setdefault("signedOut", []).append(user_id)
+                cognito_client, COGNITO_USER_POOL_ID, username):
+            sync.setdefault("signedOut", []).append(username)
 
     return response(200, {
         "userId": user_id,
@@ -1726,7 +1787,7 @@ def _effective_access_lost(ddb_key: str, new_intent: dict) -> bool:
     sees it. Global scope always answers False: narrowing the global default has
     never signed everyone out, and that fan-out is not this function's to add.
     """
-    if ddb_key == GLOBAL_SCOPE:
+    if user_keys.is_scope(ddb_key):
         return False
     global_intent = subagent_policy.read_intent(table, GLOBAL_SCOPE)
     before = subagent_policy.effective_grants(
@@ -1746,33 +1807,40 @@ def _record_card_names(catalog: dict) -> dict[str, str]:
     return {rid: (card.get("name") or "") for rid, card in catalog.items()}
 
 
-def _affected_users(user_id: str) -> list[tuple[str, str]]:
+def _affected_users(user_id: str,
+                    resolved: "user_keys.ResolvedUser | None" = None
+                    ) -> list[tuple[str, str]]:
     """(cognito_username, intent_key) for every user a change to `user_id` affects.
 
     A per-user change affects one user. A change to `__global__` affects **every**
     user, because global grants are inherited by anyone without an override — which
-    is also why narrowing the global default can sign everyone out.
+    is also why narrowing the global default can sign everyone out. A brand scope
+    (`__brand_<id>__`) affects nobody's memberships yet: brand-level grants are a
+    later phase, and nothing materialises them.
 
-    **Two identifiers, and they are not interchangeable.** This pool has
-    `UsernameAttributes: ['email']`, so a user has a generated UUID `Username` AND
-    an email, and Cognito's admin APIs accept either. But grant INTENT is stored
-    under the email (`_resolve_ddb_user_key` normalises to it, because that is the
-    key the agent reads per-user rows by at runtime). So the two have to be carried
-    separately: the UUID for the Cognito calls, the email for the DynamoDB read.
+    **Two identifiers, and they are not interchangeable.** Cognito's admin APIs take
+    the `Username` — a generated UUID for a native user, `<provider>_<id>` for a
+    federated one. Grant INTENT is stored under the user's SUB, the key the agent,
+    the pre-token trigger and every other per-user row use (never the email, which
+    users of different brands can share). So the two are carried separately: the
+    username for the Cognito calls, the sub for the DynamoDB read.
 
     Returning one string was a silent authorization bug. `list_users` yields the
-    UUID `Username`, so a change to `__global__` read each user's override under the
-    UUID, found nothing, fell back to global and re-granted everything — discarding
-    every per-user narrowing while reporting a successful save. Observed live: an
-    admin removed `advisory_review` from one user, the page saved it, and a later
-    global save silently put the group back. The reconcile could not see it either,
-    because it computed `wanted` the same wrong way — so the safety net shared the
-    blind spot with the thing it was meant to catch.
+    `Username`, so a change to `__global__` once read each user's override under the
+    wrong key, found nothing, fell back to global and re-granted everything —
+    discarding every per-user narrowing while reporting a successful save. Observed
+    live: an admin removed `advisory_review` from one user, the page saved it, and a
+    later global save silently put the group back. The reconcile could not see it
+    either, because it computed `wanted` the same wrong way — so the safety net
+    shared the blind spot with the thing it was meant to catch.
     """
     if user_id != "__global__":
-        # The caller's identifier may be an email or a sub; Cognito accepts both
-        # here, while the intent row is keyed the way the write path keyed it.
-        return [(user_id, _resolve_ddb_user_key(user_id))]
+        if user_keys.is_scope(user_id):
+            return []
+        # The caller's identifier may be an email, a username or a sub; resolve it
+        # to both halves (see above) unless the caller already did.
+        r = resolved or _resolve_user(user_id)
+        return [(r.username or r.key, r.key)]
     users: list[tuple[str, str]] = []
     params = {"UserPoolId": COGNITO_USER_POOL_ID, "Limit": 60}
     while True:
@@ -1781,12 +1849,12 @@ def _affected_users(user_id: str) -> list[tuple[str, str]]:
             username = user.get("Username")
             if not username:
                 continue
-            email = next(
+            sub = next(
                 (a["Value"] for a in user.get("Attributes", [])
-                 if a["Name"] == "email"), "")
-            # Falls back to the username when a user somehow has no email, so an
-            # override written under that literal value is still honoured.
-            users.append((username, email or username))
+                 if a["Name"] == "sub"), "")
+            # Falls back to the username when a listing somehow lacks the sub
+            # (for a native user in this pool the two are the same value).
+            users.append((username, sub or username))
         token = resp.get("PaginationToken")
         if not token:
             return users
@@ -1794,7 +1862,8 @@ def _affected_users(user_id: str) -> list[tuple[str, str]]:
 
 
 def _materialise_a2a_grants(user_id: str, ddb_key: str, catalog: dict,
-                            fan_out_global: bool = False) -> dict:
+                            fan_out_global: bool = False,
+                            resolved: "user_keys.ResolvedUser | None" = None) -> dict:
     """Push grant intent into Cognito groups, signing out anyone who lost access.
 
     Never raises: the DDB write has already happened and returning 500 here would
@@ -1809,9 +1878,9 @@ def _materialise_a2a_grants(user_id: str, ddb_key: str, catalog: dict,
     results, signed_out, errors = [], [], []
 
     def _one(username: str, intent_key: str) -> dict:
-        # `intent_key` (the email) reads the override; `username` (the UUID) is what
-        # Cognito is called with. Using one for both re-grants what an admin just
-        # revoked — see `_affected_users`.
+        # `intent_key` (the sub) reads the override; `username` is what Cognito is
+        # called with. Using one for both re-grants what an admin just revoked —
+        # see `_affected_users`.
         #
         # PER-USER intent only. Global grants are no longer materialised: they are
         # injected into the `cognito:groups` claim at token issue by
@@ -1849,7 +1918,7 @@ def _materialise_a2a_grants(user_id: str, ddb_key: str, catalog: dict,
         # dropped. An admin action, not a migration script — and deliberately not
         # something a routine save does.
         affected = ([] if user_id == GLOBAL_SCOPE and not fan_out_global
-                    else _affected_users(user_id))
+                    else _affected_users(user_id, resolved=resolved))
 
         # Create every group ONCE before touching memberships. Groups are shared, so
         # doing this per user was pure waste and it throttled: measured on 39 users
@@ -1944,7 +2013,7 @@ def check_a2a_conformance(_event=None):
 
     discovery_url = (f"https://cognito-idp.{REGION}.amazonaws.com/"
                      f"{COGNITO_USER_POOL_ID}/.well-known/openid-configuration")
-    app_client = COGNITO_APP_CLIENT_ID
+    app_client = _all_app_client_ids()
 
     try:
         records = _fetch_a2a_records()
@@ -2069,7 +2138,7 @@ def get_a2a_manifest(_event=None):
         region=REGION,
         registry_id=REGISTRY_ID,
         user_pool_id=COGNITO_USER_POOL_ID,
-        app_client_id=COGNITO_APP_CLIENT_ID,
+        app_client_id=_all_app_client_ids(),
         discovery_url=_discovery_url(),
         gateway_url=_a2a_gateway_url(records),
         grant_grace_seconds=registry_ns.grant_grace_seconds(),
@@ -2340,6 +2409,9 @@ def reconcile_a2a_grants(event):
 
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", "")) or "__global__"
+    # Resolved before anything else, so an ambiguous email is a 409 here rather
+    # than a per-user error buried in the result list.
+    resolved = None if user_id == GLOBAL_SCOPE else _resolve_user(user_id)
 
     try:
         catalog = {c["recordId"]: c for c in _fetch_grantable_a2a_cards()}
@@ -2361,7 +2433,7 @@ def reconcile_a2a_grants(event):
     # the override under the Cognito UUID it reported every user as in sync while
     # their saved intent said otherwise — a reconcile that cannot see the drift the
     # sync creates is worse than no reconcile, because it certifies the drift.
-    for username, intent_key in _affected_users(user_id):
+    for username, intent_key in _affected_users(user_id, resolved=resolved):
         # PER-USER intent only, matching what materialisation now writes. Comparing
         # against the merged set would report every user as missing every global
         # group forever, and the repair would then write back the million
@@ -2392,6 +2464,8 @@ def repair_a2a_grants(event):
     """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", "")) or "__global__"
+    resolved = (user_keys.ResolvedUser(key=GLOBAL_SCOPE) if user_id == GLOBAL_SCOPE
+                else _resolve_user(user_id))
     try:
         catalog = {c["recordId"]: c for c in _fetch_grantable_a2a_cards()}
     except Exception as exc:  # noqa: BLE001
@@ -2402,7 +2476,8 @@ def repair_a2a_grants(event):
     # At a million users this is an hours-long job against a 25 RPS quota — see the
     # scaling note in shared/subagent_policy.py — so it stays an explicit action.
     return response(200, _materialise_a2a_grants(
-        user_id, _resolve_ddb_user_key(user_id), catalog, fan_out_global=True))
+        user_id, resolved.key, catalog, fan_out_global=True,
+        resolved=None if user_id == GLOBAL_SCOPE else resolved))
 
 
 def list_a2a_grants_for_record(event):
@@ -2871,7 +2946,8 @@ def list_skill_files(event):
         return response(500, {"error": "Skill files bucket not configured"})
 
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    # The S3 prefix follows the skill row's key: the sub, not an email.
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
     prefix = f"{user_id}/{skill_name}/"
 
@@ -2896,7 +2972,8 @@ def get_upload_url(event):
         return response(500, {"error": "Skill files bucket not configured"})
 
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    # The S3 prefix follows the skill row's key: the sub, not an email.
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
     body = json.loads(event.get("body") or "{}")
     directory = body.get("directory", "")
@@ -2924,7 +3001,8 @@ def get_download_url(event):
         return response(500, {"error": "Skill files bucket not configured"})
 
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    # The S3 prefix follows the skill row's key: the sub, not an email.
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
     body = json.loads(event.get("body") or "{}")
     file_path = body.get("path", "")
@@ -2947,7 +3025,8 @@ def delete_skill_file(event):
         return response(500, {"error": "Skill files bucket not configured"})
 
     path_params = event.get("pathParameters") or {}
-    user_id = path_params.get("userId", "")
+    # The S3 prefix follows the skill row's key: the sub, not an email.
+    user_id = _resolve_ddb_user_key(unquote(path_params.get("userId", "")))
     skill_name = path_params.get("skillName", "")
     params = event.get("queryStringParameters") or {}
     file_path = params.get("path", "")
@@ -3488,7 +3567,7 @@ def _conformance_gate(record_id: str, detail: dict) -> dict | None:
             via = f"{via}; GetAgentRuntime failed: {exc}"
 
     findings = a2a_conformance.check(
-        card, authorizer, _discovery_url(), COGNITO_APP_CLIENT_ID)
+        card, authorizer, _discovery_url(), _all_app_client_ids())
     severity = a2a_conformance.worst_severity(findings)
     return {
         "runtimeId": runtime_id,
@@ -3540,8 +3619,8 @@ def _record_publisher(record_id: str, record_type: str, detail: dict | None) -> 
     for agents — and that row carries only the Cognito `sub` (measured against every
     row in the deployment: no email, no recordType, which is also why the
     `_scan_*_ownership_map` helpers match nothing). So: read the row directly, use
-    an email if one is ever stored, otherwise resolve the sub through Cognito the
-    way `_resolve_ddb_user_key` does, and show the bare sub if that fails. Built-in
+    an email if one is ever stored, otherwise look the sub's email up in Cognito
+    for display, and show the bare sub if that fails. Built-in
     skills have no ownership row at all; they say who published them in the
     definition's `_meta`, the same field `skill-list` falls back to.
 
@@ -3565,7 +3644,8 @@ def _record_publisher(record_id: str, record_type: str, detail: dict | None) -> 
         return email
     sub = row.get("ownerSub") or ""
     if sub:
-        return _resolve_ddb_user_key(sub)
+        # Display only, so an email is fine here — it keys nothing.
+        return user_keys.email_for_sub(cognito_client, COGNITO_USER_POOL_ID, sub) or sub
     if record_type == registry_ns.RECORD_TYPE_SKILL and detail:
         try:
             definition_raw, _ = registry_ns.read_skill_definition(detail)
@@ -3913,7 +3993,8 @@ def import_registry_records(event):
 
     body = json.loads(event.get("body") or "{}")
     record_ids = body.get("recordIds", []) or []
-    target_user = body.get("userId", "__global__")
+    # A per-user import is keyed by the user's sub, like every per-user skill row.
+    target_user = _resolve_ddb_user_key(body.get("userId", "__global__") or "__global__")
     if not isinstance(record_ids, list) or not record_ids:
         return response(400, {"error": "recordIds must be a non-empty list"})
 
@@ -4516,14 +4597,16 @@ def _scenario_owner_keys(user_id: str) -> list[str]:
     """Every key a user's scene rows might be stored under, most likely first.
 
     Scenes are keyed by Cognito **sub**, not email — the A2A agent stores them from
-    the verified token's `sub`, and the runner reads them back the same way. But
-    every other admin surface (settings, prompts, A2A grants) is keyed by EMAIL,
-    and the Scenarios page passes whatever it has.
+    the verified token's `sub`, and the runner reads them back the same way, as
+    does every other per-user row now. The Scenarios page still passes whatever it
+    has, so an email is resolved to its one user's sub (an email several users
+    share is refused, not guessed — see user_keys.py).
 
-    So both are tried. This is the same two-key-space trap that once wrote a
-    settings row under `admin%40smarthome.local`: the failure mode is an empty
-    result for a user who plainly has data, which reads as "the feature does not
-    work" rather than "you asked about a different key".
+    The literal value is tried first so a caller that already passed a sub is not
+    second-guessed. This is the same two-key-space trap that once wrote a settings
+    row under `admin%40smarthome.local`: the failure mode is an empty result for a
+    user who plainly has data, which reads as "the feature does not work" rather
+    than "you asked about a different key".
     """
     keys = [user_id]
     if "@" in user_id:
@@ -4534,25 +4617,16 @@ def _scenario_owner_keys(user_id: str) -> list[str]:
 
 
 def _resolve_sub_for_email(email: str) -> str:
-    """The Cognito sub for an email, or "" if it cannot be resolved.
+    """The Cognito sub for an email, or "" if no user has it / Cognito is down.
 
-    The inverse of `_resolve_ddb_user_key`, which goes sub -> email for the rows
-    keyed that way. Scenes are the one table keyed by sub, hence both directions
-    existing in the same file.
+    RAISES `user_keys.AmbiguousEmail` (409) when several users share the email —
+    possible across brands — rather than picking one of them.
     """
-    if not COGNITO_USER_POOL_ID:
-        return ""
     try:
-        resp = boto3.client("cognito-idp", region_name=REGION).list_users(
-            UserPoolId=COGNITO_USER_POOL_ID, Filter=f'email = "{email}"', Limit=1)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("could not resolve sub for %s: %s", email, e)
+        return _resolve_user(email).key
+    except (user_keys.UnknownUser, user_keys.DirectoryUnavailable) as exc:
+        logger.warning("could not resolve sub for %s: %s", email, exc)
         return ""
-    for user in resp.get("Users", []):
-        for attr in user.get("Attributes", []):
-            if attr.get("Name") == "sub":
-                return attr.get("Value", "")
-    return ""
 
 
 def export_scenarios(event):
@@ -4771,9 +4845,15 @@ def handle_chat_history(event):
     """
     claims = (event.get("requestContext", {}).get("authorizer", {})
               .get("claims", {}) or {})
-    actor = claims.get("email") or claims.get("cognito:username") or claims.get("sub")
-    if not actor:
+    # The brand-scoped actor the agent writes under (memory_actor.memory_actor_id).
+    if not claims.get("sub"):
         return response(401, {"error": "no verified identity on the request"})
+    actor = memory_actor.memory_actor_id(sub=claims.get("sub", ""),
+                                         brand=claims.get("brand", ""))
+    if not actor:
+        # A token without a brand claim reads and writes no memory anywhere.
+        return response(200, {"turns": [], "sessionsRead": 0,
+                              "note": "no brand on this sign-in, so no memory"})
     if not MEMORY_ID:
         return response(200, {"turns": [], "sessionsRead": 0,
                               "note": "MEMORY_ID is not configured"})
@@ -4892,6 +4972,22 @@ def handle_submit_feedback(event):
     return response(200, {"ok": True, "feedbackKey": item["feedbackKey"]})
 
 
+def _live_session_owner(event, user_id: str) -> str:
+    """The key whose live browser / code-interpreter rows this request reads.
+
+    The agent writes those rows under the caller's Cognito SUB, and they carry a
+    live-view URL — so for the caller's own rows the key is the VERIFIED sub from
+    the token, whatever identifier the client named (the chatbot sends its email,
+    which two users of different brands can share). An admin naming someone else
+    gets that user's sub through the usual resolution.
+
+    Call only after `_require_self_or_admin` has passed.
+    """
+    if _is_self(event, user_id):
+        return _caller_sub(event)
+    return _resolve_ddb_user_key(user_id)
+
+
 def handle_browser_sessions_active(event):
     params = event.get("queryStringParameters") or {}
     user_id = params.get("userId", "")
@@ -4900,6 +4996,9 @@ def handle_browser_sessions_active(event):
     guard = _require_self_or_admin(event, user_id)
     if guard:
         return guard
+    owner = _live_session_owner(event, user_id)
+    if not owner:
+        return response(401, {"error": "no verified identity on the request"})
 
     t = _browser_sessions_table()
     # Return the row with the most recent startedAt (any status). The sort
@@ -4909,7 +5008,7 @@ def handle_browser_sessions_active(event):
     # `running` → `completed` within ~30s and eventually-consistent reads
     # were missing the brief running window entirely.
     resp = t.query(
-        KeyConditionExpression=Key("userId").eq(user_id),
+        KeyConditionExpression=Key("userId").eq(owner),
         Limit=20,
         ConsistentRead=True,
     )
@@ -4931,10 +5030,13 @@ def handle_code_sessions_active(event):
     guard = _require_self_or_admin(event, user_id)
     if guard:
         return guard
+    owner = _live_session_owner(event, user_id)
+    if not owner:
+        return response(401, {"error": "no verified identity on the request"})
 
     t = _code_sessions_table()
     resp = t.query(
-        KeyConditionExpression=Key("userId").eq(user_id),
+        KeyConditionExpression=Key("userId").eq(owner),
         Limit=20,
         ConsistentRead=True,
     )
@@ -4963,6 +5065,13 @@ def handler(event, context):
     """
     try:
         return _dispatch(event, context)
+    except user_keys.UserKeyError as exc:
+        # The identifier named no single user: an email several users share (409),
+        # no such user (404), or the directory could not be asked (503). Refused
+        # rather than guessed — see user_keys.py.
+        logger.warning("user identifier refused in %s %s: %s",
+                       event.get("httpMethod", ""), event.get("resource", ""), exc)
+        return response(exc.status, {"error": type(exc).__name__, "message": str(exc)})
     except Exception as exc:  # noqa: BLE001
         logger.exception("unhandled error in %s %s",
                          event.get("httpMethod", ""), event.get("resource", ""))
@@ -5006,6 +5115,12 @@ def _dispatch(event, context):
         # difference between "show me my history" and "show me anyone's".
         if action == "history":
             return handle_chat_history(event)
+        # The caller's own entry environment (A/B routing mode), for the chatbot.
+        # Keyed by the verified sub from the token; any client-supplied id is
+        # ignored, so this can only ever answer "what is MY mode".
+        if action == "tenant-env":
+            import tenant_env
+            return tenant_env.get_own_tenant_env(event)
         # Fall through to the admin-gated list_sessions below if no action=.
 
     # User feedback (thumbs up/down). Also before the gate, and for the same
@@ -5270,6 +5385,8 @@ def _dispatch(event, context):
                 return optimization.get_ab_test(event)
             if resource == "/optimization/ab-tests/{testId}/stop" and method == "POST":
                 return optimization.stop_ab_test(event)
+        except user_keys.UserKeyError:
+            raise  # answered with its own status by `handler`
         except Exception as e:  # noqa: BLE001 — surface error with CORS so browser shows it
             logger.exception("Optimization handler error")
             return optimization._resp(500, {"error": type(e).__name__, "message": str(e)})

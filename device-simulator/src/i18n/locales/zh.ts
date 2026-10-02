@@ -26,6 +26,8 @@ const zh: Record<string, string> = {
   'login.noAccount': '还没有账号？',
   'login.hasAccount': '已有账号？',
   'login.verificationSent': '验证码已发送到您的邮箱。',
+  'login.oidc.signIn': '使用 {brand} 账号登录',
+  'login.oidc.failed': '登录未完成',
 
   // LED Matrix
   'led.title': 'LED 矩阵',

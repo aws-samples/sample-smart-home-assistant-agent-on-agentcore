@@ -79,7 +79,6 @@ def test_without_the_flag_the_reply_is_still_a_json_dict(agent_mod, monkeypatch)
     monkeypatch.setattr(agent_mod, "invoke_agent",
                         lambda *a, **kw: "the bedroom light is off")
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
 
     out = agent_mod.handle_invocation({"prompt": "hi", "userId": "u@e.com"}, _Ctx())
     assert isinstance(out, dict)
@@ -91,7 +90,6 @@ def test_with_the_flag_the_reply_is_a_generator(agent_mod, monkeypatch):
 
     monkeypatch.setattr(agent_mod, "invoke_agent", lambda *a, **kw: "ok")
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
 
     out = agent_mod.handle_invocation(
         {"prompt": "hi", "userId": "u@e.com", "stream": True}, _Ctx())
@@ -105,14 +103,13 @@ def test_with_the_flag_the_reply_is_a_generator(agent_mod, monkeypatch):
 def test_each_tool_is_reported_then_the_answer(agent_mod, monkeypatch):
 
     def _fake_invoke(prompt, session_id=None, actor_id=None, auth_header=None,
-                     headers=None, on_event=None, json_output=False):
+                     headers=None, on_event=None, json_output=False, user_key=None):
         on_event("tool", "a2a_home_security_agent_risk_assessment")
         on_event("tool", "query_device_state")
         return "here is your answer"
 
     monkeypatch.setattr(agent_mod, "invoke_agent", _fake_invoke)
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
 
     events = _frames(agent_mod.handle_invocation(
         {"prompt": "hi", "userId": "u@e.com", "stream": True}, _Ctx()))
@@ -133,7 +130,6 @@ def test_a_failure_still_sends_an_answer_frame(agent_mod, monkeypatch):
 
     monkeypatch.setattr(agent_mod, "invoke_agent", _boom)
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
 
     events = _frames(agent_mod.handle_invocation(
         {"prompt": "hi", "userId": "u@e.com", "stream": True}, _Ctx()))
@@ -148,7 +144,6 @@ def test_a_turn_with_no_tools_yields_only_the_answer(agent_mod, monkeypatch):
     monkeypatch.setattr(agent_mod, "invoke_agent",
                         lambda *a, on_event=None, **kw: "quick reply")
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
 
     events = _frames(agent_mod.handle_invocation(
         {"prompt": "hi", "userId": "u@e.com", "stream": True}, _Ctx()))

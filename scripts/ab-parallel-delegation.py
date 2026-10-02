@@ -26,6 +26,7 @@ from pathlib import Path
 import boto3, httpx
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.types import Message, Part, Role, TextPart
+from admin_credentials import admin_login  # scripts/, this file's own directory
 
 REPO = Path(__file__).resolve().parent.parent
 HERE = REPO / "a2a-agent-registry"
@@ -37,9 +38,10 @@ region = state["agents"][0]["runtimeArn"].split(":")[3]
 # grant on each agent below (its `cognito:groups` claim), or that agent refuses.
 _out = json.loads((REPO / "cdk-outputs.json").read_text())
 _o = _out[next(iter(_out))]
+_admin_user, _admin_password = admin_login(_o, region)
 idtok = boto3.client("cognito-idp", region_name=region).initiate_auth(
     ClientId=_o["UserPoolClientId"], AuthFlow="USER_PASSWORD_AUTH",
-    AuthParameters={"USERNAME": _o["AdminUsername"], "PASSWORD": _o["AdminPassword"]}
+    AuthParameters={"USERNAME": _admin_user, "PASSWORD": _admin_password}
 )["AuthenticationResult"]["IdToken"]
 
 WORK = [

@@ -107,3 +107,49 @@ def test_handle_browser_sessions_active_rejects_cross_user():
     ev = _event(user_id="someone@else.com")
     resp = m.handle_browser_sessions_active(ev)
     assert resp["statusCode"] == 403
+
+
+# ---------------------------------------------------------------------------
+# The rows are read by the caller's VERIFIED sub, whatever id the client named
+#
+# The agent writes them under the sub, and they carry a live-view URL. The chatbot
+# names its email, which two users of different brands can share — so the email
+# only passes the self check; it never becomes the key.
+# ---------------------------------------------------------------------------
+
+class _KeyedTable:
+    def __init__(self):
+        self.keys = []
+
+    def query(self, KeyConditionExpression=None, **_):  # noqa: N803
+        self.keys.append(KeyConditionExpression._values[1])
+        return {"Items": []}
+
+
+def test_own_rows_are_read_by_the_verified_sub_not_the_named_email(monkeypatch):
+    m = _index()
+    table = _KeyedTable()
+    monkeypatch.setattr(m, "_browser_sessions_table", lambda: table)
+    assert m.handle_browser_sessions_active(
+        _event(user_id="caller@example.com"))["statusCode"] == 200
+    assert table.keys == ["caller-sub"]
+
+
+def test_naming_ones_own_sub_also_works(monkeypatch):
+    m = _index()
+    table = _KeyedTable()
+    monkeypatch.setattr(m, "_browser_sessions_table", lambda: table)
+    assert m.handle_browser_sessions_active(
+        _event(user_id="caller-sub"))["statusCode"] == 200
+    assert table.keys == ["caller-sub"]
+
+
+def test_an_admin_naming_another_user_reads_that_users_sub(monkeypatch):
+    m = _index()
+    table = _KeyedTable()
+    monkeypatch.setattr(m, "_browser_sessions_table", lambda: table)
+    monkeypatch.setattr(m, "_resolve_ddb_user_key",
+                        lambda ident: "other-sub" if ident == "other@example.com" else ident)
+    assert m.handle_browser_sessions_active(
+        _event(user_id="other@example.com", groups="admin"))["statusCode"] == 200
+    assert table.keys == ["other-sub"]

@@ -3,12 +3,11 @@
 Everything here is idempotent and scoped to the `simuser+` prefix — the live
 pool holds real users and this module must never be able to touch them.
 
-Two different keys are in play, which is easy to get wrong:
-  * tool permissions -> keyed by Cognito **sub**   (PUT /users/{sub}/permissions)
-  * model settings   -> keyed by **email**        (PUT /settings/{email})
-  * tenant env       -> keyed by **email**        (PUT /skills/{email}/__tenant_env__)
-The agent resolves settings/skills by actor_id (the email), while the Gateway's
-Cedar policies match on principal.id (the sub).
+Every per-user row is keyed by the Cognito **sub** — tool permissions, model
+settings, tenant env, skills. The admin API accepts the email in the path and
+resolves it to the sub (refusing an email several users share), so the PUTs below
+may pass either; direct DynamoDB reads in `describe` must use the sub. Only
+AgentCore Memory is still keyed by the email.
 """
 from __future__ import annotations
 
@@ -19,13 +18,16 @@ import time
 import boto3
 import requests
 
+# scripts/admin_credentials.py. scripts/ is on sys.path wherever `sim` imports at
+# all: simulate-users.py and sim/tests both put it there to import this package.
+from admin_credentials import admin_login
+
 SIM_PREFIX = "simuser+"
 POLICY_WAIT_SECONDS = 180
 
 
 class Provisioner:
-    def __init__(self, cfg: dict, admin_email: str, admin_password: str,
-                 sim_password: str):
+    def __init__(self, cfg: dict, sim_password: str):
         self.cfg = cfg
         self.region = cfg["region"]
         self.pool_id = cfg["userPoolId"]
@@ -34,19 +36,21 @@ class Provisioner:
         self.sim_password = sim_password
         self._idp = boto3.client("cognito-idp", region_name=self.region)
         self._ctl = boto3.client("bedrock-agentcore-control", region_name=self.region)
-        self._admin_email = admin_email
-        self._admin_password = admin_password
         self._admin_token: str | None = None
 
     # -- helpers ------------------------------------------------------------
 
     def _admin_headers(self) -> dict:
         if self._admin_token is None:
+            # Resolved on first use and never kept: `status` makes no admin
+            # call, so it should not need the secret at all.
+            admin_email, admin_password = admin_login(self.cfg["adminOutputs"],
+                                                      self.region)
             r = self._idp.initiate_auth(
                 ClientId=self.client_id,
                 AuthFlow="USER_PASSWORD_AUTH",
-                AuthParameters={"USERNAME": self._admin_email,
-                                "PASSWORD": self._admin_password},
+                AuthParameters={"USERNAME": admin_email,
+                                "PASSWORD": admin_password},
             )
             self._admin_token = r["AuthenticationResult"]["IdToken"]
         return {"Authorization": f"Bearer {self._admin_token}",
@@ -215,13 +219,13 @@ class Provisioner:
         except self._idp.exceptions.UserNotFoundException:
             info["missing"] = True
             return info
-        settings = ddb.get_item(Key={"userId": email, "skillName": "__settings__"}).get("Item")
+        settings = ddb.get_item(Key={"userId": sub, "skillName": "__settings__"}).get("Item")
         info["model"] = (settings or {}).get("modelId") or "(global default)"
         tenant = ddb.get_item(
-            Key={"userId": "__global__", "skillName": f"__tenant_env_{email}__"}).get("Item")
+            Key={"userId": "__global__", "skillName": f"__tenant_env_{sub}__"}).get("Item")
         info["tenantEnv"] = (tenant or {}).get("mode", "default")
         sessions = ddb.query(
-            KeyConditionExpression=boto3.dynamodb.conditions.Key("userId").eq(email))
+            KeyConditionExpression=boto3.dynamodb.conditions.Key("userId").eq(sub))
         info["ddbRows"] = len(sessions.get("Items", []))
         return info
 
@@ -251,12 +255,13 @@ def load_config(repo_root: str) -> dict:
         "region": region,
         "userPoolId": out["UserPoolId"],
         "userPoolClientId": out["UserPoolClientId"],
-        "identityPoolId": out["IdentityPoolId"],
         "adminApiUrl": out["AdminApiUrl"],
         "skillsTableName": out["SkillsTableName"],
         "agentRuntimeArn": runtime_arn,
-        "adminUsername": out["AdminUsername"],
-        "adminPassword": out["AdminPassword"],
+        # Only the outputs admin_login() reads to find the admin's sign-in. The
+        # password itself is not a stack output and is never kept in here.
+        "adminOutputs": {k: out[k] for k in ("AdminUsername", "AdminPasswordSecretArn")
+                         if k in out},
     }
 
 

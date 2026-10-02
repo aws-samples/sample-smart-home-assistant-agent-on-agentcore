@@ -73,8 +73,9 @@ agentcore deploy -y --verbose                            # 构建 CFN stack 并�
 
 - **boto3 版本**: Registry 等新 API 需要较新的 boto3,`01-install-deps.sh` 按其中的 `BOTO3_MIN`(当前 `1.43.67`)自动升级 venv。
 - **环境变量被 deploy 覆盖**: `agentcore deploy` 会丢弃 `agentcore.json` 里自定义 env,必须 deploy 之后用 `update_agent_runtime` 再打补丁。
-- **`requestHeaderAllowlist` 嵌套坑**: `get_agent_runtime` 返回顶层字段,`update_agent_runtime` 需要嵌入 `requestHeaderConfiguration`,round-trip 时若不改写会静默丢失自定义头,导致 Gateway 401。
-- **部署后 Session 仍跑旧代码**: `setup-agentcore.py` 会扫描 DynamoDB 里 `__session_text__` / `__session_voice__` 记录并调用 `StopRuntimeSession`,让新部署立即生效。
+- **`requestHeaderAllowlist` 嵌套坑**: `get_agent_runtime` 返回顶层字段,`update_agent_runtime` 需要嵌入 `requestHeaderConfiguration`,round-trip 时若不改写会静默丢掉 `Authorization` 白名单,容器拿不到 token,每轮都被拒。
+- **`UpdateAgentRuntime` 是整体覆盖(full PUT)**: 没传的字段会被清空。所以入站鉴权统一由 `scripts/runtime_inbound.py` 施加:把 `GetAgentRuntime` 返回的、`UpdateAgentRuntime` 接受的字段原样带回(按 SDK service model 判断),只改指定的部分;`verify_inbound` 再回读一遍,Runtime 不是 CUSTOM_JWT 或白名单里没有 `Authorization` 就让部署**失败** —— 「悄悄换回 AWS_IAM、改变了信任谁」必须是部署失败,而不是一次静默变更。
+- **部署后 Session 仍跑旧代码**: `setup-agentcore.py` 会扫描 `smarthome-runtime-sessions` 表里记录的会话并调用 `StopRuntimeSession`,让新部署立即生效。Runtime 是 CUSTOM_JWT,连这个操作也拒绝 SigV4,所以脚本以管理员身份登录(密码运行时从 Secrets Manager 读,见 `scripts/admin_credentials.py`),用管理员的 bearer 去停。
 
 ### 2.4 重新部署的最小闭环
 
@@ -86,10 +87,10 @@ bash scripts/06-deploy-agentcore.sh
 
 它只重新走 `agentcore deploy` + env patch + session invalidate,不会动 Cognito/IoT/CDK。
 
-### 2.5 ⚠️ 手动跑 `agentcore deploy` 时,三条命令缺一不可
+### 2.5 ⚠️ 手动跑 `agentcore deploy` 时,前后这几条命令缺一不可
 
 如果你绕过 `06-deploy-agentcore.sh`、自己进 `.agentcore-project/smarthome` 跑
-`agentcore deploy`(改一行代码时很自然的做法),**必须**是这三步:
+`agentcore deploy`(改一行代码时很自然的做法),**必须**是这几步:
 
 ```bash
 # 1. 必须先做 —— 否则部署的是旧代码,而且会报告成功
@@ -98,9 +99,24 @@ bash scripts/06-deploy-agentcore.sh
 # 2. 部署
 cd .agentcore-project/smarthome && agentcore deploy -y && cd -
 
-# 3. 把 CLI 抹掉的配置补回去
+# 3. 把 CLI 抹掉的配置补回去(env、CUSTOM_JWT、Authorization 白名单、/mnt/workspace),并回读校验
 ./venv/bin/python scripts/restore-text-runtime-config.py
+
+# 4. A/B bundles 分支镜像主 runtime:同一份 CodeZip、同样的入站鉴权、env 只差 ENABLE_BUNDLE_HOOK
+./venv/bin/python scripts/restore-text-runtime-config.py --bundles
+
+# 5. 语音 runtime 指向刚部署的文本 CodeZip(入口 voice_agent.py),恢复 env 与入站鉴权
+./venv/bin/python scripts/restore-text-runtime-config.py --voice
 ```
+
+> ⚠️ **绝不要在语音项目(`.agentcore-project/voice-workdir/smarthomevoice/`)里跑 `agentcore deploy`。**
+> 语音 runtime 现在跑的就是**文本** runtime 的 CodeZip,入口
+> `["opentelemetry-instrument", "voice_agent.py"]`,由第 5 步设置。以前它从自己的 CLI 项目部署,
+> 两件事都静默地坏了:`sync-agent-code.py --voice` 写的是一个不存在的目录
+> (`.agentcore-project/smarthomevoice/`,实际在 `voice-workdir/` 下),所以语音那份拷贝好几个月没
+> 更新过,缺 `a2a_groups`、`memory_actor`、`skill_policy`、`model_provider` 等模块;新版 CLI 又把
+> 那个项目的 `agentcore.json` 改写成 `runtimes: []` 加一个 `harnesses` 条目,在那里 deploy 不会更新
+> runtime,还可能把它删掉。只有完整 provision(`setup-agentcore.py`)会新建语音项目来创建 runtime。
 
 **第 1 步为什么必须:** `.agentcore-project/smarthome/app/smarthome/` 是 `agent/` 的一份
 **拷贝**,不是链接;只有 `setup-agentcore.py` 会刷新它,而 `agentcore deploy` 打包的就是
@@ -119,12 +135,19 @@ diff -rq --exclude=tests --exclude=__pycache__ agent .agentcore-project/smarthom
 ```
 
 **第 3 步为什么必须:** `agentcore deploy` 会抹掉 CLI 不认识的环境变量、`protocolConfiguration`、
-header allowlist 和 `/mnt/workspace` 挂载。脚本写回的变量是 7 个固定项(`AWS_REGION`、`MODEL_ID`、
-`NOVA_SONIC_MODEL_ID`、`BYPASS_TOOL_CONSENT` 和三张表名)加上按状态文件解析出的
+header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 JWT authorizer,还会把 runtime
+打回 AWS_IAM(`setup-agentcore.py` 现在会在 `agentcore.json` 里声明它,CLI 0.26 部署时会保留)。白名单
+里没有 `Authorization` 时,边缘会吃掉这个头,容器看不到身份,每一轮都被拒。脚本写回的变量是 7 个固定项(`AWS_REGION`、`MODEL_ID`、
+`NOVA_SONIC_MODEL_ID`、`BYPASS_TOOL_CONSENT` 和三张表名)加上容器自验 token 用的
+`COGNITO_USER_POOL_ID`、`COGNITO_APP_CLIENT_IDS`,以及按状态文件解析出的
 `REGISTRY_ID`、`WEBSEARCH_GATEWAY_URL`、`MEMORY_STRATEGY_EPISODIC_ID`、`AGENTCORE_GATEWAY_ARN`
 (以 `scripts/restore-text-runtime-config.py` 里的 `env_wanted` 为准;以前的 `A2A_COGNITO_*` / `A2A_M2M_*`
 已随 m2m 模型删除)。**没有 `REGISTRY_ID` 时,编排器不会注册任何 `a2a_*` tool,而是自己回答所有专家
-问题 —— 静默地。** 脚本结束时会打印本次补回了哪些变量,对一下即可。
+问题 —— 静默地。** 脚本结束时会打印本次补回了哪些变量,对一下即可;入站鉴权回读不符时脚本以非零退出。
+
+**第 4、5 步为什么必须:** bundles 分支和语音 runtime 都不随文本 deploy 更新。以前 bundles 分支跑的是
+和主 runtime 不同的 CodeZip,A/B 两臂差的就不只是提示词来源;语音 runtime 则一直停在那份过期拷贝上。
+两条都会回读入站鉴权。
 
 > ⚠️ **还有一个独立的坑:热容器会继续跑旧代码。** runtime 在 06:36 更新完,06:38 的一轮
 > 请求仍然执行的是上一个版本。所以部署后测试前,先换一个**全新的**
@@ -142,18 +165,21 @@ header allowlist 和 `/mnt/workspace` 挂载。脚本写回的变量是 7 个固
 ```
 ① Cognito User Pool (email+password)
        │ idToken
+       │ HTTP: Authorization: Bearer <idToken>
+       │ WebSocket(语音): 子协议 ["base64UrlBearerAuthorization.<b64url token>", "base64UrlBearerAuthorization"]
        ▼
-② Cognito Identity Pool (exchange → 临时 AWS 凭证)
-       │ SigV4
+② AgentCore Runtime (AUTH=CUSTOM_JWT)
+       │ 边缘验签: discoveryUrl = User Pool, allowedAudience = app client id
+       │ requestHeaderAllowlist = ["Authorization"] → token 进入容器
        ▼
-③ AgentCore Runtime (AUTH=AWS_IAM)
-       │ 把 idToken 放在自定义 header
-       │ X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken
+③ Agent 代码 (agent/caller.py) 再验一次 token (JWKS / iss / aud / token_use=id / exp)
+       │ 身份只取自 token (email,否则 sub);请求体里的 userId 被忽略
+       │ 会话绑定到第一个验证通过的 sub (agent/session_guard.py)
        ▼
-④ Agent 代码 (context.request_headers 读取) → 重新包装成 Bearer
+④ 同一个 token 作为 Bearer 发给 Gateway
        ▼
-⑤ AgentCore Gateway (AUTH=CUSTOM_JWT) → Cedar 按 principal.id 评估
-       │
+⑤ AgentCore Gateway (AUTH=CUSTOM_JWT) → Cedar 按 principal.id 评估;
+       │ 按用户分区的工具另有 forbid: user_id 必须等于 token 的 sub (KB: email)
        ▼
 ⑥ Lambda Target / Knowledge Base (JWT email 用于 scope 过滤)
 ```
@@ -162,24 +188,37 @@ header allowlist 和 `/mnt/workspace` 挂载。脚本写回的变量是 7 个固
 
 | 位置 | 字段 | 示例 |
 |------|------|------|
-| Cognito Identity Pool / SigV4 签名 | 临时 AK/SK/Token (匿名化) | — |
-| Runtime `/invocations` body | `userId` (email) | `alice@example.com` |
-| Runtime Session Header | `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` | `user-session-{cognito-sub}` |
+| Runtime `Authorization` | Cognito idToken (Bearer) | `eyJraWQi...` |
+| Agent actor_id | token 的 `email`(没有则 `sub`) | `alice@example.com` |
+| Runtime Session Header | `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` | `user-session-<随机 UUID>`,每次登录一个 |
 | Memory actor_id (sanitize 后) | 替换 `@`/`.` → `_` | `alice_example_com` |
 | Cedar principal.id | Cognito `sub` UUID | `78d153c0-7011-...` |
 | KB metadata filter | email | `scope = alice@example.com` OR `scope = __shared__` |
 
-**为什么 Runtime 用 AWS_IAM 而 Gateway 用 CUSTOM_JWT?**
-`/ws` 对 CUSTOM_JWT 支持不稳定 (HTTP 424),故 Runtime 统一 SigV4;但 Cedar 要基于 JWT `sub` 做 per-user 策略,所以 idToken 通过 **自定义 allowlist header** 透传进 Agent,再由 Agent 当 Bearer 递给 Gateway。
+**为什么 Runtime 和 Gateway 都用 CUSTOM_JWT?**
+2026-10-02 之前 Runtime 是 AWS_IAM:当时 `/ws` 上的 CUSTOM_JWT 握手在边缘报 HTTP 424,于是浏览器用 Identity Pool 凭证做 SigV4,idToken 走自定义 header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`。那种模式下边缘只检查调用方有没有 Identity Pool 凭证,而身份取自请求体的 `userId` —— 任何登录用户写上别人的邮箱,就能读到别人的记忆和设置。在 platform V2 上重测:`/invocations` 和 `/ws` 都能用 JWT(浏览器 WebSocket 用上面的子协议传 token),424 没有复现,新会话握手延迟与 SigV4 相同(约 2.1–2.6s)。
 
-> [官方约束](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-header-allowlist.html): `requestHeaderAllowlist` 仅接受名称匹配正则 `(Authorization|X-Amzn-Bedrock-AgentCore-Runtime-Custom-[a-zA-Z0-9-]+)` 的头,最多 20 个,每个 header 总大小 ≤ 4 KB。本方案使用的 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` 正符合此规则。
+几条容易配错的细节:
+- 用 `allowedAudience`,**不要**用 `allowedClients`:idToken 只在 `aud` 里带 app client id,没有 `client_id`;两个都配时每个 token 都过不去。
+- `requestHeaderAllowlist` 必须是 `["Authorization"]`,否则边缘会吃掉这个头,容器拿不到身份。
+- Runtime 是 CUSTOM_JWT 之后,**所有** runtime 操作都拒绝 SigV4(`Authorization method mismatch`),包括 `InvokeAgentRuntimeCommand` 和 `StopRuntimeSession`。所以 Remote Shell、Admin API 的 Stop、部署脚本停会话都用 bearer。浏览器里只有 Browser 工具的接管控制(`UpdateBrowserStream`)还用 Identity Pool 的 SigV4 —— 它不是 runtime。
+- 容器仍会读旧的自定义 header 作为兜底(万一回滚到 AWS_IAM),并且同样验签。
+
+> [官方约束](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-header-allowlist.html): `requestHeaderAllowlist` 仅接受名称匹配正则 `(Authorization|X-Amzn-Bedrock-AgentCore-Runtime-Custom-[a-zA-Z0-9-]+)` 的头,最多 20 个,每个 header 总大小 ≤ 4 KB。
+
+> **会话 id 为什么是随机的。** AgentCore 不把 `runtimeSessionId` 和用户绑定 —— 实测用户 B 的有效 token
+> 可以调用、在里面执行命令、停掉用户 A 的会话。`agent/session_guard.py` 把会话绑定到第一个验证通过的
+> `sub`(内存 + `/mnt/workspace/.session-owner` 标记文件,stop/resume 后仍在),第二个用户会被拒;但它
+> 保护不了 `InvokeAgentRuntimeCommand`(直接在 microVM 里起 shell,不进我们的进程),所以 Chatbot
+> 的会话 id 改成了随机的 `user-session-<crypto.randomUUID()>`,不再是可猜的 `user-session-{sub}-{时间戳}`。
 
 ### 3.3 管理员动作
 
 用户管理集中在 **Admin Console → Build → Identity** 页(2026-07-29 从 Overview 收敛过来):
 
 - **新增用户**: 终端用户可在 Chatbot 自助注册(`AllowAdminCreateUserOnly=false`,邮箱验证);管理员也可在 Identity 页点 `+ Add User`,系统生成一次性显示的永久密码(不发邀请邮件)。
-- **授予 / 撤销 admin 权限**: Identity 页每行的 `Make Admin` / `Remove Admin` 按钮,或在 Cognito 控制台改 `admin` 组。Admin Console 登录时校验 `cognito:groups` 声明。
+- **平台管理员账号**: `admin@smarthome.local`,密码由 Secrets Manager 生成(`smarthome/admin-password`,JSON `{username, password}`,专用 KMS 密钥并开启轮换),不再是栈里的常量,也不再是 CloudFormation 输出(输出 `AdminPasswordSecretArn` 取代了 `AdminPassword`)。首次登录在 Secrets Manager 控制台查看,或 `aws secretsmanager get-secret-value --secret-id smarthome/admin-password --query SecretString --output text` 取 `password` 字段。bootstrap 自定义资源(`cdk/lambda/admin-bootstrap`)在 Create 和 Update 时都会把这个密码设为永久密码,所以老部署在下一次 `cdk deploy` 后旧的固定密码即失效。需要以管理员身份登录的脚本经 `scripts/admin_credentials.py` 在运行时读取(先看 `SMARTHOME_ADMIN_PASSWORD`,否则读 secret),从不打印。
+- **授予 / 撤销 admin 权限**: Identity 页每行的 `Make Admin` / `Remove Admin` 按钮,或在 Cognito 控制台改 `admin` 组。Admin Console 登录时校验 `cognito:groups` 声明;Admin API 在服务端按**精确组名**判断(`caller_groups`)。以前是对整串 claim 做子串匹配(`"admin" in groups`),名字里含 "admin" 的任何组都会被当成平台管理员。
 - **删除用户**: Identity 页 `Delete`(带确认弹窗)。用户相关数据(技能、记忆、KB 文档)会被遗留但不删除。
 - **自我保护**: 不能对自己降权或删除自己,这两个按钮会置灰。
 
@@ -203,6 +242,30 @@ permit(
   ((principal.id) == "sub-uuid-alice" || (principal.id) == "sub-uuid-bob")
 };
 ```
+
+**permit 只管「谁能调这个工具」,不管「调谁的设备」。** 设备和 KB 的 Lambda 按 `user_id` 参数分区;
+Agent 会从已验证的 token 注入它、不让模型看见,但这只挡住了模型 —— 持有工具授权和有效 token 的用户
+可以绕过 Agent 直接调 Gateway 的 MCP 端点,填别人的 `sub`。所以每个按用户分区的工具
+(`control_device`、`discover_devices`、`query_device_state`、`query_sensor_history`、
+`query_knowledge_base`)还各有一条 forbid(策略名 `UserIdBinding_<工具>`,`scripts/tool_binding.py`),
+forbid 优先于任何 permit,所以不用动上面的 permit:
+
+```cedar
+forbid(principal is AgentCore::OAuthUser, action == <工具>, resource == <gateway>)
+unless { context.input has user_id && context.input.user_id == principal.id };
+```
+
+KB 按 email 分区,条件换成 `principal.hasTag("email") && context.input has user_id && context.input.user_id == principal.getTag("email")`。
+
+- **`user_id` 必须在工具的 Gateway `inputSchema` 里声明。** 不声明 Cedar 就看不见这个参数,策略照样
+  ACTIVE,却会拒掉所有调用(包括本人的)—— 实测如此。模型仍然看不到它:文本侧包了 wrapper,语音侧从
+  spec 里删掉,子 Agent 的 `tools.py` 签名有 AST 测试把关。
+- **`has` 判断必须写**,否则 `CreatePolicy` 直接失败。
+- 实测:本人 `sub` 放行;别人的 `sub`、缺 `user_id`、别人的 email 都被拒,报
+  `Policy evaluation denied due to UserIdBinding_...`;每次调用约多 45 ms。先 LOG_ONLY 观察、再切 ACTIVE。
+- 重新施加:`python scripts/setup-agentcore.py --only-tool-binding [--log-only]`(先改 schema 再建 forbid)。
+  它依赖 policy engine,而 engine 是第一次授权工具时才挂上的;全新部署还没有用户时,完整 setup 只会大声
+  告警,要等第一个用户注册后再跑一次。
 
 ### 4.2 C 端用户权限配置(运维管理员操作路径)
 
@@ -257,7 +320,7 @@ permit(
 
 ### 4.4 生产落地建议
 
-- **组权限 vs 用户权限**: 当前 Cedar 策略只写 `principal.id`。生产环境可引入 Cognito 组 → `principal in Group::"family"`,减少单条策略里的用户数 (单策略上限 153KB / ~3800 用户)。
+- **组权限 vs 用户权限**: 当前工具 permit 只写 `principal.id`,单策略上限 153KB / ~3800 用户。要按组授权,Cedar 能以**字符串 tag** 的形式读 JWT claim(2026-10-02 实测):`principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"family\"*"`。tag 的值是紧凑 JSON 文本,所以组名两边要带引号,才能区分 `family` 和 `family.x`;`email`、`token_use` 同理。属性写法(`principal.groups`)不可用 —— 2026-08-15 那次只测了这种写法,于是得出了「Cedar 读不到 `cognito:groups`」的错误结论。
 - **变更审计**: DynamoDB 更新时应开启 Stream + 写 CloudTrail,避免单点修改无迹可寻。
 
 ### 4.5 全局授权与按用户收回(Skill / 工具 / 子 Agent)
@@ -509,13 +572,13 @@ CDK 中的规则 `smarthome-registry-record-events` 把它们送进 admin Lambda
 
 ### 9.1 Stop Session
 
-点击 `Stop` → Admin API 带 `?kind=text|voice` 调用对应 Runtime 的 `StopRuntimeSession`,DynamoDB 行随即删除(前端 UI 立刻移除)。典型场景:
+点击 `Stop` → Admin API 带 `?kind=text|voice` 调用对应 Runtime 的 `StopRuntimeSession`,DynamoDB 行随即删除(前端 UI 立刻移除)。Runtime 是 CUSTOM_JWT,拒绝 Lambda 自己的 SigV4,所以 Admin API 转发的是**管理员自己的 bearer**(已由 API Gateway 的 Cognito authorizer 验过,`cdk/lambda/admin-api/runtime_bearer.py`)。典型场景:
 - 给用户强制刷新 Memory 上下文;
 - 热修 Skill 后希望立即让该用户生效(避免等 container 空闲回收)。
 
 ### 9.2 Remote Shell 示例
 
-浏览器直接通过 [`InvokeAgentRuntimeCommand`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-execute-command.html)(SigV4) 把 shell 指令流入目标容器,stdout/stderr 通过 HTTP/2 事件流(`contentStart` → `contentDelta` → `contentStop`)实时回流。Non-blocking: 与活跃 agent 调用在同一容器中并发执行,不占用 `/invocations` 通道。**官方要求 agent 创建于 2026-03-17 之后才支持此 API**。
+浏览器直接通过 [`InvokeAgentRuntimeCommand`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-execute-command.html)(以管理员自己的 idToken 作 bearer;Runtime 是 CUSTOM_JWT,这个操作也拒绝 SigV4,SDK 发请求前由中间件把 SigV4 头换成 `Authorization: Bearer`)把 shell 指令流入目标容器,stdout/stderr 通过 HTTP/2 事件流(`contentStart` → `contentDelta` → `contentStop`)实时回流。Non-blocking: 与活跃 agent 调用在同一容器中并发执行,不占用 `/invocations` 通道。**官方要求 agent 创建于 2026-03-17 之后才支持此 API**。
 
 **常用排查命令**:
 
@@ -537,9 +600,9 @@ tail -n 50 /tmp/strands-*.log 2>/dev/null || journalctl -n 50 --no-pager
 curl -s -o /dev/null -w "%{http_code}\n" "$AGENTCORE_GATEWAY_SMARTHOMEDEVICECONTROL_URL"
 ```
 
-**输入约束**(官方): `timeout` 1-3600s,默认 300s;`runtimeSessionId` ≥ 33 字符(本方案用 Cognito sub UUID = 36 字符);单条 `command` 上限依 AWS SDK 限制(此方案前端限 ≤ 64 KB 以匹配容器 stdin buffer)。
+**输入约束**(官方): `timeout` 1-3600s,默认 300s;`runtimeSessionId` ≥ 33 字符(Chatbot 的 `user-session-<uuid>` 是 49 字符);单条 `command` 上限依 AWS SDK 限制(此方案前端限 ≤ 64 KB 以匹配容器 stdin buffer)。
 
-> ⚠️ 当前 `InvokeAgentRuntimeCommand` 权限挂在共享 Cognito 认证角色上,Admin-only 保护**仅在前端**;生产环境建议分拆 Identity Pool 为 `admin` / `user` 两组 role,已在 roadmap。
+> ⚠️ Admin-only 保护**仅在前端**。在 AWS 一侧,这个操作由 Runtime 的 JWT authorizer 放行,而它接受用户池里**任何**有效 token —— 实测用户 B 的 token 能在用户 A 的会话里执行命令。AgentCore 不把会话和用户绑定,而这个操作不进我们的进程,`session_guard` 也管不到;真正挡住它的是会话 id 随机(`user-session-<uuid>`)且不展示给其他用户。Cognito 角色上的 `InvokeAgentRuntimeCommand` 授权现在已不起作用(Runtime 不接受 SigV4)。
 
 ---
 
@@ -826,7 +889,7 @@ Chatbot 输入框左侧有一个图标按钮,打开右侧的**示例提示词抽
 
 刚部署完、或者环境闲置几天后,大屏和 AgentCore Evaluation 都是空的 —— 它们只反映**真实流量**。演示前用模拟用户脚本跑一遍,大屏就会有完整数据。
 
-`scripts/simulate-users.py` 会创建几个测试用户,让它们像真实用户一样和 Agent 对话,覆盖 Agent 的全部功能。测试用户通过 Cognito 登录、走与聊天机器人**完全相同**的 SigV4 `/invocations` 路径,所以产生的 span、Token、会话和评估分与真实流量**无法区分** —— 不是往数据库里塞假数据。
+`scripts/simulate-users.py` 会创建几个测试用户,让它们像真实用户一样和 Agent 对话,覆盖 Agent 的全部功能。测试用户通过 Cognito 登录、走与聊天机器人**完全相同**的 bearer token(idToken)`/invocations` 路径(请求体不带 `userId`,身份只取自 token),所以产生的 span、Token、会话和评估分与真实流量**无法区分** —— 不是往数据库里塞假数据。
 
 对话内容来自 `shared/prompt-examples.json`,和 Chatbot 里的「示例提示词」抽屉是**同一份文件**(见 [§9.6.10](#9610-示例提示词库chatbot))。所以「演示能覆盖什么」和「Chatbot 里能点到什么」永远一致,新增能力写一条示例即可同时进入两边。
 
@@ -837,6 +900,7 @@ Chatbot 输入框左侧有一个图标按钮,打开右侧的**示例提示词抽
 | 已完成 `./deploy.sh` | 脚本从 `cdk-outputs.json` 和 admin Lambda 的环境变量读取配置 |
 | venv 已激活 | 只依赖 `boto3` + `requests`,均已在 venv 中 |
 | `SIM_USER_PASSWORD` | 必须设置,不硬编码在仓库里。需满足 Cognito 密码策略:≥8 位,含大写、小写、数字、符号 |
+| 管理员密码可读 | `setup` 要以平台管理员身份调 Admin API。密码不再是栈输出:`scripts/admin_credentials.py` 先看 `SMARTHOME_ADMIN_PASSWORD`,否则用你自己的 AWS 凭证读 Secrets Manager 的 `smarthome/admin-password`(需要该 secret 的读权限),从不打印。`status` 不需要它 |
 
 #### 标准演示前流程
 
@@ -957,7 +1021,7 @@ python3 scripts/simulate-users.py run --days-back 45
 
 - **文档隔离**: `__shared__/` 对所有人可见,`{email}/` 仅该用户可见。上传时 Admin API 会同步写 `*.metadata.json` sidecar 作为元数据源。
 - **每次上传/删除后必须点 Sync**,触发 Bedrock `StartIngestionJob` 才会把新文档向量化(查 **Knowledge Base → Sync Status**)。
-- **`user_id` 防篡改**: Agent 用本地 wrapper 替换 MCP 的 `query_knowledge_base`,从 JWT 注入 `actor_id`,LLM 无法伪造他人身份。
+- **`user_id` 防篡改**: Agent 用本地 wrapper 替换 MCP 的 `query_knowledge_base`,从已验证的 token 注入 `actor_id`(email),LLM 无法伪造他人身份;Gateway 上还有一条 Cedar forbid,要求 `user_id` 等于 token 的 `email` tag,所以绕过 Agent 直接调 Gateway 的用户也伪造不了(§4.1)。
 
 ### 11.2 Agent Prompt 编辑的两个层级
 
@@ -1028,7 +1092,7 @@ AgentCore Memory 内置 5 种策略(`SEMANTIC` / `SUMMARIZATION` / `USER_PREFERE
 
 - 改 Prompt / Skill → DynamoDB 即时生效,不需 `agentcore deploy`。
 - 改 Agent Python 代码 → 必须 `bash scripts/06-deploy-agentcore.sh`;若手动跑
-  `agentcore deploy`,**必须**按 [§2.5](#2-agent-代码快速部署) 的三条命令来。
+  `agentcore deploy`,**必须**按 [§2.5](#2-agent-代码快速部署) 的几条命令来(含 `--bundles` / `--voice`)。
 - 改 CDK (Lambda / IAM / API GW) → `bash scripts/04-cdk-deploy.sh`,**然后必须再跑
   `python scripts/setup-agentcore.py`** —— 见下条。
 - 改 Cognito 用户组 / 添加 admin → Cognito 控制台直接操作,不走 CDK。

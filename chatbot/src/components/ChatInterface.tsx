@@ -11,10 +11,12 @@ import SpaceBetween from '@cloudscape-design/components/space-between';
 import StatusIndicator from '@cloudscape-design/components/status-indicator';
 import Textarea from '@cloudscape-design/components/textarea';
 import { getConfig } from '../config';
-import { getIdToken, getAwsCredentials } from '../auth/CognitoAuth';
+import { getIdToken, refreshSession } from '../auth/CognitoAuth';
 import { useI18n } from '../i18n';
 import { VoiceClient } from '../voice/VoiceClient';
-import { signedInvocationsFetch, signedGatewayInvocationsFetch, presignWsUrl } from '../voice/sigv4';
+import {
+  runtimeInvocationsFetch, gatewayInvocationsFetch, voiceSocketTarget, tokenExpiresSoon,
+} from '../api/runtimeAuth';
 import BrowserPanel, { PanelTab } from './BrowserPanel';
 import { fetchActiveBrowserSession, BrowserSessionInfo } from '../api/browserSessions';
 import { fetchActiveCodeSession, CodeSessionInfo } from '../api/codeSessions';
@@ -23,7 +25,6 @@ import { submitFeedback } from '../api/feedback';
 import PromptExamples, { welcomeChips } from './PromptExamples';
 import { fetchChatHistory } from '../api/chatHistory';
 
-const CUSTOM_AUTH_HEADER = 'X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken';
 
 const IMAGE_MIME_ALLOWLIST = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 // How many prior turns to restore on login. 20 is the requirement; it is also
@@ -246,22 +247,24 @@ const ChatInterface: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const voiceClientRef = useRef<VoiceClient | null>(null);
   const warmupRef = useRef(false);
-  // Pre-signed voice WS URL cached from the post-login warmup. Saves the
-  // SigV4 presign + Identity Pool creds fetch (~200-400ms) on the first
-  // voice button tap. AgentCore presigned URLs are valid for 5 min; we
-  // expire ours at 4 min to be safe.
-  const presignedWsRef = useRef<{ url: string; expiresAt: number } | null>(null);
 
   // Per-login runtimeSessionId. Reused by warmup, text chat, voice, and
   // browser-use so they all land on the same microVM (no cold start after
-  // warmup). The `${Date.now()}` suffix gives each page load a fresh
-  // session window, which keeps AgentCore Online Evaluation's trace
-  // batches short and prevents historical traces from poisoning new
+  // warmup). Fresh per page load, which keeps AgentCore Online Evaluation's
+  // trace batches short and prevents historical traces from poisoning new
   // evaluations.
+  //
+  // RANDOM, not derived from the user. The platform does not tie a session to
+  // a user — any valid token may run commands in, invoke or stop any session of
+  // the runtime — so the id itself is the secret that keeps another user out of
+  // this session's microVM and /mnt/workspace. It used to be
+  // `user-session-{sub}-{Date.now()}`, guessable from a sub and a timestamp.
+  // The agent additionally binds the session to the first verified user
+  // (agent/session_guard.py). `sub` stays a parameter for the callers' sake.
   const loginSessionIdRef = useRef<string | null>(null);
-  const loginSessionIdFor = useCallback((sub: string) => {
+  const loginSessionIdFor = useCallback((_sub: string) => {
     if (!loginSessionIdRef.current) {
-      loginSessionIdRef.current = `user-session-${sub}-${Date.now()}`;
+      loginSessionIdRef.current = `user-session-${crypto.randomUUID()}`;
     }
     return loginSessionIdRef.current;
   }, []);
@@ -340,8 +343,7 @@ const ChatInterface: React.FC = () => {
   }, []);
 
   // Warm up BOTH AgentCore Runtimes (text + voice) immediately after login.
-  // Share one idToken + creds fetch across both requests, then fire them in
-  // parallel. Each runtime's agent short-circuits "__warmup__" without invoking
+  // One idToken for both requests, fired in parallel. Each runtime's agent short-circuits "__warmup__" without invoking
   // the LLM, so the cost is ~50ms per request but it heats the Python process
   // (imports, boto3 clients, DynamoDB connection pool).
   useEffect(() => {
@@ -350,9 +352,8 @@ const ChatInterface: React.FC = () => {
     (async () => {
       try {
         const config = getConfig();
-        const [token, creds] = await Promise.all([getIdToken(), getAwsCredentials()]);
-        const decoded = jwtDecode<{ sub: string; email?: string; 'cognito:username'?: string }>(token);
-        const userId = decoded.email || decoded['cognito:username'] || decoded.sub;
+        const token = await getIdToken();
+        const decoded = jwtDecode<{ sub: string }>(token);
         // Share session.id with real chat turns so warmup heats the same
         // microVM that serves them (AgentCore Runtime isolates microVMs
         // per runtimeSessionId).
@@ -377,40 +378,16 @@ const ChatInterface: React.FC = () => {
         })();
 
         await Promise.allSettled(targets.map((arn) =>
-          signedInvocationsFetch({
+          runtimeInvocationsFetch({
             agentRuntimeArn: arn,
             region: config.region,
-            credentials: creds,
+            idToken: token,
             sessionId,
-            body: { prompt: '__warmup__', userId },
-            extraHeaders: {
-              [CUSTOM_AUTH_HEADER]: token,
-              'X-Amzn-Trace-Id': warmupTraceId,
-            },
+            body: { prompt: '__warmup__' },
+            extraHeaders: { 'X-Amzn-Trace-Id': warmupTraceId },
           })
         ));
 
-        // Pre-presign the voice WS URL with the same session id so the
-        // first voice tap skips the 200-400ms presign roundtrip.
-        const voiceArn = config.voiceAgentRuntimeArn || config.agentRuntimeArn;
-        if (voiceArn) {
-          try {
-            const wsUrl = await presignWsUrl({
-              agentRuntimeArn: voiceArn,
-              region: config.region,
-              credentials: creds,
-              sessionId,
-              expiresSeconds: 300,
-              extraQueryParams: { [CUSTOM_AUTH_HEADER]: token },
-            });
-            presignedWsRef.current = {
-              url: wsUrl,
-              expiresAt: Date.now() + 4 * 60 * 1000,
-            };
-          } catch {
-            // Presign prefetch is best-effort; startVoice will retry.
-          }
-        }
       } catch {
         // Warmup is best-effort; ignore failures.
       }
@@ -632,7 +609,6 @@ const ChatInterface: React.FC = () => {
     try {
       const config = getConfig();
       const token = await getIdToken();
-      const creds = await getAwsCredentials();
       const decoded = jwtDecode<{ sub: string; email?: string; 'cognito:username'?: string }>(token);
       const userId = decoded.email || decoded['cognito:username'] || decoded.sub;
       const sessionId = loginSessionIdFor(decoded.sub);
@@ -648,16 +624,17 @@ const ChatInterface: React.FC = () => {
       }
 
       // Per-tenant entry environment (§8.13). Each tenant is in one of:
-      //   default      → direct SigV4 to primary runtime, DDB additive prompts
-      //   ab-bundles   → direct SigV4 to bundles runtime (BeforeModelCallEvent
+      //   default      → bearer to primary runtime, DDB additive prompts
+      //   ab-bundles   → bearer to bundles runtime (BeforeModelCallEvent
       //                  hook overrides system_prompt from baggage)
       //   ab-targets   → optimization gateway (target-based runtime-version A/B)
       // Cache miss / fetch failure falls back to 'default' (see api/tenantEnv).
       // Resolved before the body is built because whether we ask for a streaming
       // reply depends on it.
-      const mode = await getTenantMode(userId);
+      const mode = await getTenantMode(decoded.sub);
 
-      const body: Record<string, unknown> = { prompt: text, userId };
+      // No userId: the runtime takes identity from the verified token only.
+      const body: Record<string, unknown> = { prompt: text };
       if (images) body.images = images;
       // Ask for progress events (spec 5 S5). The runtime replies with SSE instead
       // of a JSON body when this is set, so the reader below has to parse it.
@@ -674,34 +651,30 @@ const ChatInterface: React.FC = () => {
 
       let response: Response;
       if (mode === 'ab-targets' && config.optimizationGatewayUrl) {
-        response = await signedGatewayInvocationsFetch({
+        response = await gatewayInvocationsFetch({
           gatewayUrl: config.optimizationGatewayUrl,
           targetName: config.optimizationDefaultTarget,
-          region: config.region,
-          credentials: creds,
+          idToken: token,
           sessionId,
           body,
-          extraHeaders: { [CUSTOM_AUTH_HEADER]: token },
         });
       } else if (mode === 'ab-bundles' && config.bundlesRuntimeArn) {
-        response = await signedInvocationsFetch({
+        response = await runtimeInvocationsFetch({
           agentRuntimeArn: config.bundlesRuntimeArn,
           region: config.region,
-          credentials: creds,
+          idToken: token,
           sessionId,
           body,
-          extraHeaders: { [CUSTOM_AUTH_HEADER]: token },
         });
       } else {
         // 'default' mode (or unconfigured / config field empty for the
         // selected non-default mode → safe fallback to primary runtime).
-        response = await signedInvocationsFetch({
+        response = await runtimeInvocationsFetch({
           agentRuntimeArn: config.agentRuntimeArn,
           region: config.region,
-          credentials: creds,
+          idToken: token,
           sessionId,
           body,
-          extraHeaders: { [CUSTOM_AUTH_HEADER]: token },
         });
       }
 
@@ -764,8 +737,11 @@ const ChatInterface: React.FC = () => {
     setVoiceStatus(t('chat.voiceMode.connecting'));
     try {
       const config = getConfig();
-      const token = await getIdToken();
-      const creds = await getAwsCredentials();
+      // getIdToken refreshes through the Cognito session; checked again here
+      // because a WebSocket refused for an expired token shows up only as close
+      // 1006, with nothing a user could act on.
+      let token = await getIdToken();
+      if (tokenExpiresSoon(token)) token = (await refreshSession()).idToken;
       const decoded = jwtDecode<{ sub: string }>(token);
       const sessionId = loginSessionIdFor(decoded.sub);
 
@@ -773,33 +749,16 @@ const ChatInterface: React.FC = () => {
       // text runtime ARN if voiceAgentRuntimeArn is empty (transitional state
       // while config.js catches up after a deploy).
       const voiceArn = config.voiceAgentRuntimeArn || config.agentRuntimeArn;
-      // Reuse the WS URL pre-signed during login warmup when it's still
-      // fresh. Saves ~200-400ms of SigV4 signing + Identity Pool creds work
-      // on the first voice-button tap.
-      let wsUrl: string;
-      const cached = presignedWsRef.current;
-      if (cached && cached.expiresAt > Date.now()) {
-        wsUrl = cached.url;
-        // Invalidate after one use — a presigned WS URL can only be consumed
-        // once; subsequent taps need a fresh signature.
-        presignedWsRef.current = null;
-      } else {
-        // The AuthToken flows as a query-string allowlisted custom header
-        // per AgentCore WS docs so the agent can forward it to the MCP gateway.
-        wsUrl = await presignWsUrl({
-          agentRuntimeArn: voiceArn,
-          region: config.region,
-          credentials: creds,
-          sessionId,
-          expiresSeconds: 300,
-          extraQueryParams: {
-            [CUSTOM_AUTH_HEADER]: token,
-          },
-        });
-      }
+      const socket = voiceSocketTarget({
+        agentRuntimeArn: voiceArn,
+        region: config.region,
+        idToken: token,
+        sessionId,
+      });
 
       const client = new VoiceClient({
-        wsUrl,
+        wsUrl: socket.url,
+        protocols: socket.protocols,
         onStatus: (event) => {
           if (event.kind === 'connected') setVoiceStatus(t('chat.voiceMode.connected'));
           else if (event.kind === 'connecting') setVoiceStatus(t('chat.voiceMode.connecting'));

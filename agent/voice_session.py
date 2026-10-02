@@ -34,6 +34,11 @@ from typing import Optional
 
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+# The verified caller of the session; identity is read from the token only.
+import caller  # noqa: E402
+# Binds the runtime session to the first verified user (session_guard.py).
+import session_guard  # noqa: E402
+
 # Shared helpers from the text-runtime module. Safe to import at module level
 # now that voice runs under its own entrypoint (voice_agent.py), so `agent`
 # won't cause recursive or duplicate runtime wiring. agent.py's ADOT block is
@@ -90,7 +95,7 @@ class _TranscriptIdTaggingModel(BidiNovaSonicModel):
         self._current_text_content_id: str | None = None
         logger.info("Voice WS: using _TranscriptIdTaggingModel (completionId/generationStage stamping active)")
 
-    def _convert_nova_event(self, nova_event):
+    def _convert_nova_event(self, nova_event, *args, **kwargs):
         # Cache the current TEXT contentId for completeness/debug. The browser
         # dedup key is completionId (see class docstring) — contentId differs
         # between SPECULATIVE and FINAL blocks so it cannot be the dedup key.
@@ -99,7 +104,16 @@ class _TranscriptIdTaggingModel(BidiNovaSonicModel):
             if content_data.get("type") == "TEXT":
                 self._current_text_content_id = content_data.get("contentId")
 
-        result = super()._convert_nova_event(nova_event)
+        # strands 1.56 passes a per-stream `response_state` and returns a LIST of
+        # events; earlier versions returned one event. Forwarded as received.
+        result = super()._convert_nova_event(nova_event, *args, **kwargs)
+        if isinstance(result, list):
+            # The 1.56 transcript model (deltas + one complete event, session-wide
+            # completionId) is normalised for the browser by _TranscriptNormalizer
+            # in send_output, so nothing is stamped here.
+            if "contentEnd" in nova_event:
+                self._current_text_content_id = None
+            return result
 
         # BidiTranscriptStreamEvent is a dict subclass; stamp completionId and
         # generationStage on it so the browser can correlate SPEC/FINAL pairs.
@@ -204,19 +218,20 @@ else:
     logger.info("Welcome clip disabled (VOICE_WELCOME_ENABLED != '1')")
 
 
-def _record_voice_session(actor_id: str, session_id: str) -> None:
+def _record_voice_session(user_key: str, session_id: str, email: str = "") -> None:
     """Mirror agent._record_session for voice sessions, writing kind='voice'
     so setup-agentcore.py can invalidate them against the voice-runtime ARN
-    (different from the text runtime's ARN)."""
+    (different from the text runtime's ARN). Keyed by sub; `email` is display
+    only, as on the text path."""
     if not RUNTIME_SESSIONS_TABLE_NAME:
         return
     try:
         now_iso = datetime.now(timezone.utc).isoformat()
         # `kind` is a DynamoDB reserved word — alias via ExpressionAttributeNames.
         _get_dynamodb().Table(RUNTIME_SESSIONS_TABLE_NAME).update_item(
-            Key={"userId": actor_id, "sessionKey": f"voice#{session_id}"},
+            Key={"userId": user_key, "sessionKey": f"voice#{session_id}"},
             UpdateExpression=(
-                "SET #k = :k, sessionId = :s, lastActiveAt = :la, "
+                "SET #k = :k, sessionId = :s, lastActiveAt = :la, email = :e, "
                 "createdAt = if_not_exists(createdAt, :ca)"
             ),
             ExpressionAttributeNames={"#k": "kind"},
@@ -224,6 +239,7 @@ def _record_voice_session(actor_id: str, session_id: str) -> None:
                 ":k": "voice",
                 ":s": session_id,
                 ":la": now_iso,
+                ":e": email,
                 ":ca": now_iso,
             },
         )
@@ -273,6 +289,8 @@ def persist_voice_transcript(
     Failures are swallowed — a voice session must never fail because of a
     best-effort memory write.
     """
+    if not (actor_id or "").strip():
+        return  # no brand-scoped actor: this session writes no memory
     if not _TEXT_MEMORY_ID:
         return
     if not text or not text.strip():
@@ -338,19 +356,20 @@ def _extract_devices(mcp_response):
 # tool whose schema mentioned `user_id` let the model name another user's
 # partition key.
 #
-# Two independent defences, because either alone has a gap:
-#   1. The tool schemas registered by scripts/setup-agentcore.py do not declare
-#      `user_id` at all (the Gateway forwards arguments the schema omits), so no
-#      model is offered the field. This is the primary defence and it covers every
-#      client at once.
-#   2. The wrapper below injects the sub and discards any `user_id` that arrives
-#      anyway. This still matters: a target registered by some other path — or a
-#      schema someone re-adds the field to — must not become a cross-user read
-#      just because it slipped past (1).
+# Two independent defences:
+#   1. The Gateway binds `user_id` to the caller in Cedar (scripts/tool_binding.py):
+#      a value that is not the caller's own sub (or, for the knowledge base, email)
+#      is refused, whoever sends it. That needs `user_id` DECLARED in the schemas,
+#      so since 2026-10-02 the registered schemas do declare it.
+#   2. So this side must keep the model from seeing it: `_strip_user_id_from_spec`
+#      removes it from the spec Nova Sonic is shown, and the wrapper injects the
+#      verified value and discards any `user_id` the model emits anyway.
 # Keep this list in step with agent.py's scoped_suffixes.
 _VOICE_SCOPED_SUFFIXES = (
     "control_device", "discover_devices",
     "query_device_state", "query_sensor_history",
+    # Partitioned by EMAIL, not sub; the call site injects the right one.
+    "query_knowledge_base",
 )
 
 
@@ -381,51 +400,103 @@ def _strip_user_id_from_spec(tool):
 
 
 def _wrap_scoped_voice_tool(mcp_client, tool, user_sub):
-    """Return a Strands tool that calls `tool` with `user_id` forced to the sub.
+    """Return a Strands tool that calls `tool` with `user_id` forced to `user_sub`.
+
+    `user_sub` is whichever verified identity the tool partitions on: the sub for
+    the device tools, the email for the knowledge base.
 
     Same guarantee as the text path: identity comes from the runtime-validated
     idToken via a closure, never from the model's arguments, and any `user_id`
     the model manages to emit is overwritten rather than merged.
+
+    A `PythonAgentTool` with the gateway's own spec, not a `@tool` over
+    `**kwargs`: from strands 1.56 the decorator builds a pydantic model from the
+    signature, so `**kwargs` became one REQUIRED field named `kwargs` and every
+    voice tool call failed validation before reaching the gateway. The explicit
+    spec also carries the gateway's real parameters (minus user_id) to Nova Sonic.
     """
-    import uuid as _uuid
-    from strands import tool as _strands_tool
+    import copy as _copy
+    import json as _json
+    from strands.tools.tools import PythonAgentTool
 
     mcp_name = getattr(tool, "tool_name", "")
-    spec = getattr(tool, "tool_spec", {}) or {}
-    description = spec.get("description") or f"Call {mcp_name}."
+    spec = _copy.deepcopy(getattr(tool, "tool_spec", {}) or {})
+    spec["name"] = mcp_name
+    spec.setdefault("description", f"Call {mcp_name}.")
+    spec.setdefault("inputSchema", {"json": {"type": "object", "properties": {}}})
+    flattened = _flatten_object_params_for_nova(spec)
 
-    @_strands_tool(name=mcp_name, description=description)
-    def _scoped(**kwargs):
-        kwargs.pop("user_id", None)  # never trust a model-supplied identity
+    def _scoped(tool_use, **_invocation_state):
+        args = dict(tool_use.get("input") or {})
+        args.pop("user_id", None)  # never trust a model-supplied identity
+        for key in flattened:
+            # Nova was shown a JSON string; the gateway wants the object back.
+            if isinstance(args.get(key), str):
+                try:
+                    args[key] = _json.loads(args[key])
+                except ValueError:
+                    pass  # the Lambda reports the malformed value back to the model
         if user_sub:
-            kwargs["user_id"] = user_sub
-        # Returned as-is rather than flattened to text: the raw MCPToolResult is
-        # what the unwrapped gateway tools returned before this wrapper existed,
-        # and Nova Sonic's tool-result path already handles that shape (see
-        # _extract_devices). Changing it here would change voice behaviour, which
-        # is not what wrapping the tools was for.
-        return mcp_client.call_tool_sync(
-            tool_use_id=str(_uuid.uuid4()),
-            name=mcp_name,
-            arguments=kwargs,
-        )
+            args["user_id"] = user_sub
+        # The raw MCPToolResult is already a ToolResult; only its id has to be the
+        # one Nova Sonic asked about. Its shape is what the unwrapped gateway tools
+        # returned before this wrapper existed (see _extract_devices).
+        result = mcp_client.call_tool_sync(
+            tool_use_id=tool_use.get("toolUseId", ""), name=mcp_name, arguments=args)
+        if isinstance(result, dict):
+            return {**result, "toolUseId": tool_use.get("toolUseId", "")}
+        return {"toolUseId": tool_use.get("toolUseId", ""), "status": "success",
+                "content": [{"text": str(result)}]}
 
-    # Carry the gateway's own input schema over (minus user_id) so Nova Sonic
-    # still knows the real parameters.
-    try:
-        if isinstance(spec.get("inputSchema"), dict):
-            _scoped.tool_spec["inputSchema"] = spec["inputSchema"]
-    except Exception as e:  # noqa: BLE001 — never break a voice session
-        logger.warning(f"Voice WS: could not copy schema for {mcp_name}: {e}")
-    return _scoped
+    return PythonAgentTool(mcp_name, spec, _scoped)
 
 
-def _build_turn_on_all_tool(mcp_client):
+def _flatten_object_params_for_nova(spec: dict) -> list[str]:
+    """Replace object-typed top-level parameters with JSON-string ones, in place.
+
+    Returns the flattened parameter names, so the wrapper can parse them back.
+
+    Measured 2026-10-02 against Nova 2 Sonic with the live gateway tools:
+    given `control_device` with its nested `command` object (and its long,
+    catalogue-bearing description), the model called discover_devices and then
+    went SILENT — no tool call, no audio, no error — on every control request.
+    The same spec with `command` as a JSON string produced the correct call
+    (`{"action": "setPower", "power": false}`) and a spoken confirmation. Query
+    tools, which take only strings, chained fine either way. The gateway schema
+    stays an object for the text path and the sub-agents; only the spec shown
+    to Nova Sonic is flattened.
+    """
+    schema = spec.get("inputSchema") or {}
+    inner = schema.get("json") if isinstance(schema.get("json"), dict) else schema
+    props = inner.get("properties") if isinstance(inner, dict) else None
+    flattened = []
+    for key, prop in list((props or {}).items()):
+        if isinstance(prop, dict) and prop.get("type") == "object":
+            example = ""
+            required = prop.get("required") or []
+            if required:
+                example = " Must include " + ", ".join(f'"{r}"' for r in required) + "."
+            props[key] = {
+                "type": "string",
+                "description": ((prop.get("description") or "")
+                                + " Pass it as a JSON object string, e.g. "
+                                  '{"action": "setPower", "power": false}.' + example).strip(),
+            }
+            flattened.append(key)
+    return flattened
+
+
+def _build_turn_on_all_tool(mcp_client, user_sub=None):
     """Build a single Strands @tool that runs the full discover + power-on
     loop server-side. Nova Sonic's voice model only makes one tool call per
     turn before ending, so multi-step orchestration has to be collapsed into
     one callable. MCP gateway calls are made directly through the existing
     live MCPClient session, so per-user Cedar policies still apply.
+
+    Both calls carry the verified `user_sub` as `user_id`, like every scoped
+    tool: the Lambdas partition on it and the Gateway's Cedar binding refuses a
+    call without it (scripts/tool_binding.py) — without it this tool answered
+    "Discovery failed" for everyone.
     """
     import json as _json
     import uuid as _uuid
@@ -438,10 +509,11 @@ def _build_turn_on_all_tool(mcp_client):
         It handles the full discover-then-power-on loop internally and returns
         a short summary the assistant should speak back verbatim."""
         try:
+            scope = {"user_id": user_sub} if user_sub else {}
             disc = mcp_client.call_tool_sync(
                 tool_use_id=str(_uuid.uuid4()),
                 name="SmartHomeDeviceDiscovery___discover_devices",
-                arguments={},
+                arguments=dict(scope),
             )
             logger.info(f"turn_on_all: discover raw={str(disc)[:500]}")
             devices_payload = _extract_devices(disc)
@@ -454,11 +526,15 @@ def _build_turn_on_all_tool(mcp_client):
                 cmd = dev.get("powerOn")
                 if not device_type or not cmd:
                     continue
+                # The id, not the type: several devices share a type, and
+                # type-only addressing resolves to the first of them.
+                target = ({"device_id": dev["deviceId"]} if dev.get("deviceId")
+                          else {"device_type": device_type})
                 try:
                     mcp_client.call_tool_sync(
                         tool_use_id=str(_uuid.uuid4()),
                         name="SmartHomeDeviceControl___control_device",
-                        arguments={"device_type": device_type, "command": cmd},
+                        arguments={**target, "command": cmd, **scope},
                     )
                     names_on.append(dev.get("displayName") or device_type)
                 except Exception as e:
@@ -471,6 +547,87 @@ def _build_turn_on_all_tool(mcp_client):
             return f"Failed to turn on all devices: {e}"
 
     return turn_on_all_devices
+
+
+
+def _nova_model_kwargs(config: dict, region: str) -> dict:
+    """Constructor arguments for the Nova Sonic model, for either strands API.
+
+    strands 1.56 takes `audio={"input": {...}, "output": {...}}` and `voice=`;
+    earlier versions took `provider_config={"audio": {...}}`. Passing the old
+    form to 1.56 only warns ("Invalid configuration parameters") and silently
+    drops the client's sample rates and voice, so the signature decides.
+    """
+    import inspect
+    params = inspect.signature(BidiNovaSonicModel.__init__).parameters
+    if "audio" in params:
+        return {
+            "region": region,
+            "model_id": config["model_id"],
+            "audio": {"input": {"sample_rate": int(config["input_sample_rate"])},
+                      "output": {"sample_rate": int(config["output_sample_rate"])}},
+            "voice": config["voice"],
+        }
+    return {
+        "region": region,
+        "model_id": config["model_id"],
+        "provider_config": {"audio": {
+            "input_sample_rate": config["input_sample_rate"],
+            "output_sample_rate": config["output_sample_rate"],
+            "voice": config["voice"],
+        }},
+    }
+
+
+class _TranscriptNormalizer:
+    """Turn strands' bidi transcript events into the shape the browser renders.
+
+    strands 1.56 changed the transcript model: `bidi_transcript_stream` carries a
+    DELTA (an increment, not the text so far), each turn ends with one
+    `bidi_transcript_complete {transcript}`, and Nova's `completionId` is constant
+    for the whole session. The chatbot (VoiceClient.ts) expects the older shape —
+    `text` so far, `is_final`, and a `completionId` per utterance to merge the
+    speculative bubble into the final one. Keyed on a session-wide id, every reply
+    would collapse into one bubble; fed raw deltas, a bubble would show only the
+    last word. So this accumulates deltas per role, stamps a per-turn id, and
+    marks the complete event final. Earlier strands shapes (`text` + `is_final`)
+    pass through untouched.
+    """
+
+    def __init__(self):
+        self._text: dict[str, str] = {}
+        self._turn: dict[str, int] = {}
+
+    def _turn_id(self, role: str) -> str:
+        return f"{role}-turn-{self._turn.get(role, 0)}"
+
+    def normalize(self, event):
+        """Returns (event to send, final (role, text) to persist or None)."""
+        et = event.get("type") if hasattr(event, "get") else None
+        if et == "bidi_transcript_stream" and "delta" in event and "text" not in event:
+            role = event.get("role") or "user"
+            delta = event.get("delta") or ""
+            so_far = self._text.get(role, "")
+            if so_far and delta and not so_far[-1].isspace() and not delta[0].isspace() \
+                    and so_far[-1].isascii() and delta[0].isascii():
+                delta = " " + delta
+            so_far += delta
+            self._text[role] = so_far
+            return ({"type": "bidi_transcript_stream", "role": role, "text": so_far,
+                     "is_final": False, "completionId": self._turn_id(role),
+                     "generationStage": "SPECULATIVE"}, None)
+        if et == "bidi_transcript_complete":
+            role = event.get("role") or "assistant"
+            text = event.get("transcript") or self._text.get(role, "")
+            out = {"type": "bidi_transcript_stream", "role": role, "text": text,
+                   "is_final": True, "completionId": self._turn_id(role),
+                   "generationStage": "FINAL"}
+            self._text[role] = ""
+            self._turn[role] = self._turn.get(role, 0) + 1
+            return out, ((role, text) if text else None)
+        if et == "bidi_transcript_stream" and event.get("is_final"):
+            return event, ((event.get("role") or "user"), event.get("text") or "")
+        return event, None
 
 
 async def handle_voice_session(
@@ -500,25 +657,40 @@ async def handle_voice_session(
     except Exception as e:
         logger.warning(f"Voice WS: context inspect failed: {e}")
 
-    # Latency probe sentinel: send a `ready` frame immediately so probes can
-    # separate WS-handshake time from server-side init time. The frontend
-    # ignores unknown message types, so this is safe for regular clients.
-    try:
-        await websocket.send_json({"type": "ready", "ts_ms": int(time.time() * 1000)})
-    except Exception:
-        pass
+    # Identity from the verified token only (caller.py). Refused before any
+    # model, memory or gateway work: a voice session with no verified user would
+    # otherwise run under a shared "default" actor.
+    who = caller.verified_caller(getattr(context, "request_headers", None))
+    if who is None or not session_guard.claim(who.sub):
+        try:
+            await websocket.send_json({"type": "error",
+                                       "message": "Unauthenticated: sign in again."})
+            await websocket.close(code=4401)
+        except Exception:
+            pass
+        return
 
-    # Wait for the client's initial config event BEFORE pushing welcome audio.
-    # Empirically the runtime's WS proxy buffers/drops server-sent frames if
-    # they hit the socket before the client has completed its first client→
-    # server exchange on the stream. Receiving the config first kicks the
-    # receive loop into life and unblocks subsequent server→client sends.
+    # Wait for the client's initial config event BEFORE sending anything. Frames
+    # the server sends in the first few hundred milliseconds after `accept()` are
+    # dropped by the runtime's WS edge — measured 2026-10-02 on a throwaway
+    # runtime, SigV4 and JWT alike: a frame sent at once never arrived, the same
+    # frame 300 ms later did, with no client frame in between. So it is a timing
+    # race, not "the client must speak first"; waiting for the config simply puts
+    # every send safely after it.
     try:
         config = await _wait_for_config(websocket)
     except WebSocketDisconnect:
         return
     if config is None:
         return
+
+    # Latency probe sentinel. It used to go out straight after `accept()`, where
+    # the race above dropped it, so probes never saw it. It now marks "config
+    # received, server init starting"; the frontend ignores unknown types.
+    try:
+        await websocket.send_json({"type": "ready", "ts_ms": int(time.time() * 1000)})
+    except Exception:
+        pass
 
     # BidiAgent / BidiNovaSonicModel / MCPClient are module-level imports now
     # (voice_agent.py eager-imports them for warmup; importing here too is
@@ -528,44 +700,21 @@ async def handle_voice_session(
     # doesn't support the AgentSkills plugin API, so we inline the skill
     # instructions into the system prompt after rewriting tool names to their
     # MCP-prefixed form.
-    actor_id = payload_user_id = "default"
-    # The Cognito `sub`, kept separately from actor_id: skills and prompts are
-    # keyed by email, but device rows are partitioned by sub. Used below to scope
-    # the gateway tools so the model cannot address another user's devices.
-    user_sub_from_jwt = None
-    rh_for_id = getattr(context, "request_headers", None)
-    if rh_for_id:
-        lowered_headers = {str(k).lower(): v for k, v in rh_for_id.items()} if hasattr(rh_for_id, "items") else {}
-        id_token = lowered_headers.get("x-amzn-bedrock-agentcore-runtime-custom-authtoken")
-        if id_token:
-            try:
-                import base64 as _b64, json as _json
-                parts = id_token.split(".")
-                if len(parts) >= 2:
-                    payload_raw = parts[1] + "=" * (-len(parts[1]) % 4)
-                    claims = _json.loads(_b64.urlsafe_b64decode(payload_raw))
-                    actor_id = claims.get("email") or claims.get("cognito:username") or claims.get("sub") or "default"
-                    user_sub_from_jwt = claims.get("sub") or None
-            except Exception as e:
-                logger.warning(f"Could not parse idToken claims for skill loading: {e}")
+    # Skills, prompts and device rows are keyed by the sub (`user_key`); only the
+    # Memory transcript actor is still the email (`actor_id`). Both come from the
+    # one verified token — see caller.Caller.
+    actor_id = who.actor_id
+    user_key = who.user_key
+    user_sub_from_jwt = who.sub or None
 
     # Record this voice session under __session_voice__ so redeploy-time session
     # invalidation can target the voice-runtime ARN (different from text).
-    _record_voice_session(actor_id, session_id)
+    _record_voice_session(user_key, session_id, email=who.email)
 
-    # Extract the forwarded idToken from the request context so we can pass it
-    # as Bearer to the CUSTOM_JWT gateway (same flow as the text path). We do
-    # this first because it's cheap and the MCPClient below needs gw_headers.
-    gw_headers = {}
-    rh = getattr(context, "request_headers", None)
-    if rh:
-        lowered = {str(k).lower(): v for k, v in rh.items()} if hasattr(rh, "items") else {}
-        token = lowered.get("x-amzn-bedrock-agentcore-runtime-custom-authtoken") or lowered.get("authorization")
-        if token:
-            gw_headers["Authorization"] = token if str(token).lower().startswith("bearer ") else f"Bearer {token}"
-            logger.info("Voice WS: forwarding user JWT to gateway for per-user Cedar policy")
-        else:
-            logger.warning("Voice WS: no user token — gateway per-user policies won't apply")
+    # The same verified token, forwarded as the bearer to the CUSTOM_JWT gateway
+    # so Cedar evaluates this user.
+    gw_headers = {"Authorization": who.auth_header}
+    logger.info("Voice WS: forwarding user JWT to gateway for per-user Cedar policy")
 
     # Parallelize the three IO-bound startup tasks that have no mutual
     # dependency:
@@ -592,7 +741,7 @@ async def handle_voice_session(
         blocks: list[str] = []
         try:
             if SKILLS_TABLE_NAME:
-                for skill in load_skills_from_dynamodb(actor_id):
+                for skill in load_skills_from_dynamodb(user_key):
                     if skill.name != "all-devices-on":
                         continue
                     body = _rewrite_tool_names(skill.instructions or "")
@@ -604,12 +753,14 @@ async def handle_voice_session(
         return blocks
 
     def _load_prompt_override() -> Optional[str]:
-        # `rh` is captured from the enclosing handle_voice_session scope
-        # (set above where gw_headers are computed). Forwarded to enable
-        # bundle-hook resolution for voice A/B variants. Falls open on
-        # any error.
+        # The request headers are forwarded to enable bundle-hook resolution for
+        # voice A/B variants. Read from `context` here: a module-scope `rh` this
+        # used to capture no longer exists, and the NameError silently fell back
+        # to the built-in prompt, dropping every global and per-user voice prompt.
+        # Falls open on any error.
         try:
-            return load_system_prompt(actor_id, "voice", headers=rh)
+            rh = getattr(context, "request_headers", None) or {}
+            return load_system_prompt(user_key, "voice", headers=rh)
         except Exception as e:
             logger.warning(f"Voice WS: voice prompt override load failed, using default: {e}")
             return None
@@ -632,17 +783,7 @@ async def handle_voice_session(
     # hangs waiting for a toolResult that will never arrive. We keep a single
     # source of truth: the MCPClient below (with the user JWT as Bearer),
     # feeding tools via BidiAgent(tools=).
-    model = _TranscriptIdTaggingModel(
-        region=region,
-        model_id=config["model_id"],
-        provider_config={
-            "audio": {
-                "input_sample_rate": config["input_sample_rate"],
-                "output_sample_rate": config["output_sample_rate"],
-                "voice": config["voice"],
-            }
-        },
-    )
+    model = _TranscriptIdTaggingModel(**_nova_model_kwargs(config, region))
 
     mcp_client = None
     tools_list = []
@@ -701,18 +842,17 @@ async def handle_voice_session(
                         continue
                     if _strip_user_id_from_spec(t):
                         stripped_names.append(name)
+                    # The KB partitions by email; everything else by sub.
+                    identity = (who.email if name.endswith("query_knowledge_base")
+                                else user_sub_from_jwt)
                     tools_list.append(
-                        _wrap_scoped_voice_tool(mcp_client, t, user_sub_from_jwt))
+                        _wrap_scoped_voice_tool(mcp_client, t, identity))
                     scoped_names.append(name)
                 if scoped_names:
                     logger.info(
                         f"Voice WS: scoped {len(scoped_names)} tool(s) to "
-                        f"sub={(user_sub_from_jwt or 'NONE')[:8]}...: {scoped_names}")
-                if stripped_names:
-                    logger.warning(
-                        f"Voice WS: these gateway schemas still expose `user_id` "
-                        f"to the model and were stripped locally — fix the "
-                        f"registered schema: {stripped_names}")
+                        f"sub={(user_sub_from_jwt or 'NONE')[:8]}...: {scoped_names}"
+                        f" (user_id hidden from the model in {len(stripped_names)})")
                 if not user_sub_from_jwt:
                     logger.warning(
                         "Voice WS: no sub from JWT — scoped tools will reach the "
@@ -725,7 +865,7 @@ async def handle_voice_session(
                 # first discover_devices call. We wrap the whole loop as a
                 # single tool; from Nova Sonic's POV it's one call, one reply.
                 if any(getattr(t, "tool_name", "") == "SmartHomeDeviceDiscovery___discover_devices" for t in tools):
-                    tools_list.append(_build_turn_on_all_tool(mcp_client))
+                    tools_list.append(_build_turn_on_all_tool(mcp_client, user_sub_from_jwt))
                 tool_names = [getattr(t, "tool_name", "?") for t in tools_list]
                 logger.info(f"Voice WS: loaded {len(tools_list)} tools for BidiAgent: {tool_names}")
                 effective_prompt = base_voice_prompt + "".join(skill_blocks)
@@ -777,6 +917,8 @@ async def handle_voice_session(
                     message = {**message, "type": "bidi_text_input"}
                 return message
 
+        transcripts = _TranscriptNormalizer()
+
         async def send_output(event):
             """Forward BidiAgent output events to the browser.
 
@@ -793,25 +935,17 @@ async def handle_voice_session(
                 et = event.get("type") if hasattr(event, "get") else None
                 if et in ("tool_use_stream", "bidi_tool_use", "tool_use", "bidi_tool_result"):
                     logger.info(f"Voice WS: tool event {et}: {str(event)[:300]}")
-                elif et == "bidi_transcript_stream":
-                    logger.info(
-                        "Voice WS: transcript role=%s stage=%s is_final=%s completionId=%s contentId=%s text=%s",
-                        event.get("role"), event.get("generationStage"),
-                        event.get("is_final"), event.get("completionId"),
-                        event.get("contentId"), (event.get("text") or "")[:80],
-                    )
+                event, final = transcripts.normalize(event)
+                if final:
+                    role, text = final
+                    logger.info("Voice WS: final transcript role=%s text=%s", role, text[:80])
                     # Persist finalized turns into the same AgentCore Memory
                     # the text agent uses, so a follow-up text chat in the
                     # same session sees the voice conversation as prior turns.
-                    # SPECULATIVE turns are skipped to avoid duplicates.
-                    if event.get("is_final"):
-                        persist_voice_transcript(
-                            actor_id=actor_id,
-                            role=event.get("role") or "user",
-                            text=event.get("text") or "",
-                        )
+                    # Speculative text is never persisted, so no duplicates.
+                    persist_voice_transcript(actor_id=actor_id, role=role, text=text)
             except Exception:
-                pass
+                logger.exception("Voice WS: transcript handling failed")
             try:
                 await websocket.send_json(event)
                 return

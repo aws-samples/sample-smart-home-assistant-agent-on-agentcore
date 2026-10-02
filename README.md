@@ -16,7 +16,10 @@
 **1. 会碰用户数据的 tool 必须是工厂,不能是列表。** 启动时建一次 tool 列表会把第一个
 到达的用户钉死在后续每个请求上 —— 不报错、不打日志,Agent 照样流畅回答。这是一个长得
 像"系统正常"的跨用户数据泄漏。`common/server.py` 按请求重建(`tools_factory(caller)`);`user_id` 从闭包里
-来,**不出现在任何模型可见的签名里** —— 模型能填的参数,prompt injection 就能填。
+来,**不出现在任何模型可见的签名里** —— 模型能填的参数,prompt injection 就能填。但对模型藏起来只挡住了模型:
+持有有效 token 的用户可以绕过 Agent 直接调 Gateway、填别人的 `sub`。所以 Gateway 再用一条 Cedar
+forbid 把 `user_id` 绑定到 token 的 `sub`(`scripts/tool_binding.py`)—— 前提是 schema 里**声明**了这个字段,
+否则 Cedar 看不见它,策略照样 ACTIVE,却拒掉所有调用(实测)。
 
 **2. 多数"性能优化"的预期实测方向是错的。** Spec 5 四个延迟阶段里只有 S2(委派时带设备清单,-10%)
 符合预期,下面这些预期都被自己的测量推翻:
@@ -81,6 +84,7 @@ diff 一遍。
 | Bedrock / S3 Vectors | 知识库向量化 + 检索；Nova Sonic 双向流式推理 |
 | Bedrock AgentCore | Gateway、Runtime、Memory、Policy Engine |
 | Polly | 预渲染语音欢迎语 |
+| Secrets Manager / KMS | 生成并加密管理员密码（`smarthome/admin-password`） |
 | IAM / STS / Logs / API Gateway | 角色、身份、日志、管理 API |
 
 ---
@@ -104,7 +108,14 @@ pip install strands-agents strands-agents-builder bedrock-agentcore boto3 mcp py
 ./deploy.sh
 ```
 
-部署完成后，`deploy.sh` 会输出四个前端的 URL（设备模拟器、聊天机器人、管理控制台、Skill ERP）以及默认管理员账号。
+部署完成后，`deploy.sh` 会输出四个前端的 URL（设备模拟器、聊天机器人、管理控制台、Skill ERP）、管理员用户名，以及管理员密码所在的 Secrets Manager secret。**密码不会被打印**：它由 Secrets Manager 生成（`smarthome/admin-password`，JSON `{username, password}`，专用 KMS 密钥并开启轮换），不再是写死在栈里的常量或 CloudFormation 输出（输出 `AdminPasswordSecretArn` 取代了原来的 `AdminPassword`）。首次登录时在 Secrets Manager 控制台查看，或：
+
+```bash
+aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
+  --query SecretString --output text      # 取其中的 password 字段
+```
+
+已有部署在下一次 `cdk deploy` 时会自动换成生成的密码（bootstrap 自定义资源在 Create 和 Update 时都会设置），旧的固定密码随即失效。需要以管理员身份登录的脚本在运行时读取它（先看环境变量 `SMARTHOME_ADMIN_PASSWORD`，否则读这个 secret，见 `scripts/admin_credentials.py`），且从不打印。
 
 ### 部署内容概览
 
@@ -117,7 +128,7 @@ pip install strands-agents strands-agents-builder bedrock-agentcore boto3 mcp py
 | 3 | `03-cdk-bootstrap.sh` | `cdk bootstrap`（幂等） |
 | 4 | `04-cdk-deploy.sh` | 部署 CDK 堆栈：Cognito、IoT、Lambda、DynamoDB、KB、API Gateway、S3+CloudFront |
 | 5 | `05-fix-cognito.sh` | 开启自助注册 + 邮箱自动验证 |
-| 6 | `06-deploy-agentcore.sh` | 部署 AgentCore 堆栈：Gateway、Target、Runtime（含预渲染语音欢迎语）、Memory；授权 Cognito 身份池调用 Runtime；停掉旧会话以便新代码立即生效 |
+| 6 | `06-deploy-agentcore.sh` | 部署 AgentCore 堆栈：Gateway、Target、Runtime（含预渲染语音欢迎语）、Memory；把文本 / 语音 / bundles 三个 Runtime 的入站鉴权设为 CUSTOM_JWT（用户自己的 idToken）并**回读校验**，不符合就让部署失败；给按用户分区的工具绑定 `user_id`（Cedar）；以管理员身份停掉旧会话，让新代码立即生效 |
 | 7 | `07-seed-skills.sh` | 将 `agent/skills/` 下的内置技能写入 DynamoDB |
 
 > **部分重跑：** 只改了前端 → 重跑 2 + 4；只改了 Agent Python 代码 → 重跑 6；只换了内置技能文件 → 重跑 7。
@@ -141,7 +152,7 @@ pip install strands-agents strands-agents-builder bedrock-agentcore boto3 mcp py
 
 ### 管理控制台 —— Agent Harness Control Center
 
-使用部署输出中的管理员凭证登录。登录页也提供 **自助注册** 通道（邮箱即用户名，Cognito 发 6 位验证码验证邮箱）。
+用管理员账号登录：用户名 `admin@smarthome.local`，密码从 Secrets Manager 的 `smarthome/admin-password` 取（见[快速开始](#快速开始)）。登录页也提供 **自助注册** 通道（邮箱即用户名，Cognito 发 6 位验证码验证邮箱）。
 
 > **注册 ≠ 有管理员权限。** 本控制台只对 `admin` 组成员开放。新注册的账号能登录，但会看到"访问被拒绝"，需要联系管理员把你加入 `admin` 组（Admin Console → Build → Identity 页的 `Make Admin`，或 `aws cognito-idp admin-add-user-to-group`）。在此之前可以直接使用**聊天机器人** —— 所有终端用户功能（智能家居对话、设备控制、知识库问答）都不需要管理员权限。注册页和"访问被拒绝"页都给出了聊天机器人的直达链接。
 
@@ -361,7 +372,7 @@ python3 scripts/simulate-users.py status      # 查看现有模拟用户及其�
 python3 scripts/simulate-users.py teardown --yes
 ```
 
-9 个 persona 各带不同的模型、租户模式和场景侧重(含八个专家 Agent 的委派),走与聊天机器人**完全相同**的 SigV4 `/invocations` 路径,所以 span、Token、会话和评估分与真实流量无法区分;跑完还会投**真实的**赞/踩票(标 `source="sim"`)。一切限定在 `simuser+` 邮箱前缀内,`teardown` 不可能误删真实用户。跑完等两三分钟再看大屏(CloudWatch 摄取延迟 + 5 分钟缓存)。
+9 个 persona 各带不同的模型、租户模式和场景侧重(含八个专家 Agent 的委派),走与聊天机器人**完全相同**的 bearer token(idToken)`/invocations` 路径,所以 span、Token、会话和评估分与真实流量无法区分;跑完还会投**真实的**赞/踩票(标 `source="sim"`)。一切限定在 `simuser+` 邮箱前缀内,`teardown` 不可能误删真实用户。跑完等两三分钟再看大屏(CloudWatch 摄取延迟 + 5 分钟缓存)。
 
 **persona 清单、参数、跑完该检查什么与排障**见 [管理员手册 §10.3](docs/admin_manual_管理员使用手册.md#103-演示前准备生成模拟数据每次演示必做);实现细节见 [`scripts/sim/README.md`](scripts/sim/README.md) 与[架构文档 §9.16](docs/architecture-and-design.md#916-simulated-end-users-test-data-generation)。
 
@@ -380,7 +391,9 @@ cd device-simulator && npm install && npm start  # http://localhost:3001
 window.__CONFIG__ = {
   iotEndpoint: "YOUR_IOT_ENDPOINT",
   region: "us-west-2",
-  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID"
+  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID",
+  cognitoUserPoolId: "YOUR_USER_POOL_ID",   // 必须登录:身份池不再发放未认证身份
+  cognitoClientId: "YOUR_CLIENT_ID"
 };
 ```
 
@@ -396,7 +409,7 @@ window.__CONFIG__ = {
   cognitoUserPoolId: "YOUR_USER_POOL_ID",
   cognitoClientId: "YOUR_CLIENT_ID",
   cognitoDomain: "YOUR_DOMAIN",
-  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID",  // SigV4 签名所需
+  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID",  // 仅 Browser 接管控制(UpdateBrowserStream)用;Runtime 调用直接用 idToken
   agentRuntimeArn: "YOUR_RUNTIME_ARN",
   region: "us-west-2"
 };
@@ -543,9 +556,9 @@ cd cdk && npx cdk destroy --all --force
 
 ### 前端相关
 
-- **设备模拟器 MQTT 失败** → 浏览器控制台检查 Cognito Identity Pool ID、IoT 端点、IAM 角色
-- **聊天机器人 403 / AccessDenied** → 确认 `config.js` 的 `cognitoIdentityPoolId`、`agentRuntimeArn` 正确；Cognito 身份池**已认证角色** 必须有 `bedrock-agentcore:InvokeAgentRuntime*` 权限（`scripts/setup-agentcore.py` 第 6 步会授权）
-- **语音模式立即断开** → 已认证角色缺少 `bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStream`；或 Runtime 的 `authorizerConfiguration` 未清空
+- **设备模拟器 MQTT 失败** → 浏览器控制台检查 Cognito Identity Pool ID、IoT 端点、IAM 角色。必须先登录（身份池不再发放未认证身份）；已认证角色只允许 client id `<sub>-*`、主题 `smarthome/<sub>/*`，所以用别的 client id 前缀或别人的主题会被拒，这是预期行为
+- **聊天机器人 401 / 403 / 每轮都回「请重新登录」** → Runtime 是 CUSTOM_JWT，不看 IAM：确认 `config.js` 的 `cognitoClientId` 在 Runtime 的 `allowedAudience` 里、`agentRuntimeArn` 正确；再确认 Runtime 仍是 CUSTOM_JWT 且 `Authorization` 在 header 白名单里 —— 单跑 `agentcore deploy` 之后要跑 `scripts/restore-text-runtime-config.py`，它会回读并在不符时报错。`Authorization method mismatch` 表示有调用方还在用 SigV4
+- **语音模式立即断开** → 关闭码 4401：token 没通过容器内校验，或这个会话属于另一个用户，重新登录即可；关闭码 1006：升级在边缘被拒（浏览器拿不到状态码），多半是 token 过期，或语音 Runtime 不是 CUSTOM_JWT —— 跑 `scripts/restore-text-runtime-config.py --voice`
 - **语音模式连上但听不到 Nova Sonic 回复** → DevTools → Network → `/ws` 行 → Messages，若能看到 `bidi_audio_stream` 说明服务端正常；通常是浏览器 `AudioContext` 需用户交互后才能播放，点击页面任意位置再试
 - **语音欢迎语没播** → 多半是刚部署完有旧会话缓存了老代码；`scripts/setup-agentcore.py` 会自动停掉 DynamoDB 里记录的会话，但如果用户是在部署**之前**就已连接的，重新登录一次即可
 
@@ -553,7 +566,7 @@ cd cdk && npx cdk destroy --all --force
 
 - **`Access Denied`** → 登录用户必须在 Cognito `admin` 组
 - **管理 API 403 `Forbidden: admin group required`** → JWT `cognito:groups` claim 必须含 `admin`
-- **技能加载失败 / 会话显示 "default"** → 检查 AgentCore Runtime 的 `SKILLS_TABLE_NAME` 环境变量和 DynamoDB 权限；聊天机器人硬刷新（`Ctrl+Shift+R`）清缓存
+- **技能加载失败** → 检查 AgentCore Runtime 的 `SKILLS_TABLE_NAME` 环境变量和 DynamoDB 权限；聊天机器人硬刷新（`Ctrl+Shift+R`）清缓存。（以前「会话显示 "default"」也归在这里：那是请求体没带 `userId` 时的兜底身份。现在身份只取自已验证的 token，没有 token 的请求直接被拒，不会再出现 `default`。）
 
 ---
 
@@ -694,8 +707,11 @@ python a2a-agent-registry/deploy.py
 
 # 4. 主 runtime：先同步代码再部署，否则发的是旧代码
 python scripts/sync-agent-code.py
-agentcore deploy
-python scripts/restore-text-runtime-config.py  # deploy 会清掉 runtime env，这步不是可选的
+(cd .agentcore-project/smarthome && agentcore deploy -y)
+python scripts/restore-text-runtime-config.py            # deploy 会清掉 runtime env / 白名单，这步不是可选的；会回读 CUSTOM_JWT
+python scripts/restore-text-runtime-config.py --bundles  # A/B bundles 分支镜像主 runtime（同一份 CodeZip）
+python scripts/restore-text-runtime-config.py --voice    # 语音 runtime 跑的就是文本 runtime 的 CodeZip
+#    绝不要在语音项目（.agentcore-project/voice-workdir/）里跑 agentcore deploy
 
 # 5. 验证
 python a2a-agent-registry/smoke_test.py        # 含负向授权用例
@@ -706,7 +722,7 @@ python scripts/measure-baseline.py             # 换模型后的延迟基线
 > 测不到任何东西(authorizer 本来就该拒),把它算成失败只会得到 6 条红线。要覆盖全部 8 个,先在
 > SubAgent Policy 里全部勾上并重新登录。
 
-手动跑 `agentcore deploy` 的三条命令为什么缺一不可,见[管理员手册 §2.5](docs/admin_manual_管理员使用手册.md#2-agent-代码快速部署)。
+手动跑 `agentcore deploy` 时这几条命令为什么缺一不可,见[管理员手册 §2.5](docs/admin_manual_管理员使用手册.md#2-agent-代码快速部署)。
 
 ---
 
@@ -757,7 +773,11 @@ request — no error, no log line, and the agent keeps answering fluently. It is
 cross-user data leak that looks exactly like a working system.
 `common/server.py` rebuilds per request (`tools_factory(caller)`), and `user_id` comes from a closure so
 it appears in **no** model-facing signature: a parameter the model can fill is a
-parameter a prompt injection can fill.
+parameter a prompt injection can fill. Hiding it from the model stops only the model,
+though: a user with a valid token could call the Gateway directly with someone else's
+`sub`. So the Gateway also binds `user_id` to the token's `sub` with a Cedar forbid
+(`scripts/tool_binding.py`) — which works only if the schema **declares** the field;
+undeclared, Cedar cannot see it and the ACTIVE policy denies every call (measured).
 
 **2. Most of our "performance work" pointed the wrong way.** Of Spec 5's four
 latency phases only S2 (naming the devices in the delegation, -10%) held up as
@@ -826,6 +846,7 @@ The IAM user/role running `deploy.sh` needs permissions for (full list + minimal
 | Bedrock / S3 Vectors | KB vectorization + retrieval; Nova Sonic bi-directional streaming |
 | Bedrock AgentCore | Gateway, Runtime, Memory, Policy Engine |
 | Polly | Pre-render voice welcome clip |
+| Secrets Manager / KMS | Generate and encrypt the admin password (`smarthome/admin-password`) |
 | IAM / STS / Logs / API Gateway | Roles, identity, logging, admin API |
 
 ---
@@ -849,7 +870,14 @@ pip install strands-agents strands-agents-builder bedrock-agentcore boto3 mcp py
 ./deploy.sh
 ```
 
-After deployment, `deploy.sh` prints URLs for all four frontends (device simulator, chatbot, admin console, Skill ERP) and the default admin credentials.
+After deployment, `deploy.sh` prints URLs for all four frontends (device simulator, chatbot, admin console, Skill ERP), the admin username, and the Secrets Manager secret that holds the admin password. **The password is never printed**: Secrets Manager generates it (`smarthome/admin-password`, JSON `{username, password}`, under a dedicated KMS key with rotation), and it is no longer a literal in the stack or a CloudFormation output (`AdminPasswordSecretArn` replaces the old `AdminPassword` output). To sign in the first time, read it in the Secrets Manager console, or:
+
+```bash
+aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
+  --query SecretString --output text      # the "password" field
+```
+
+An existing deployment moves off the old fixed password at its next `cdk deploy` (the bootstrap custom resource sets the generated one on Create and on Update). Scripts that sign in as the admin read it at run time (`SMARTHOME_ADMIN_PASSWORD` if set, otherwise the secret; see `scripts/admin_credentials.py`) and never print it.
 
 ### Deployment Overview
 
@@ -862,7 +890,7 @@ After deployment, `deploy.sh` prints URLs for all four frontends (device simulat
 | 3 | `03-cdk-bootstrap.sh` | `cdk bootstrap` (idempotent) |
 | 4 | `04-cdk-deploy.sh` | Deploy CDK stack: Cognito, IoT, Lambda, DynamoDB, KB, API Gateway, S3+CloudFront |
 | 5 | `05-fix-cognito.sh` | Enable self-signup + email verification |
-| 6 | `06-deploy-agentcore.sh` | Deploy AgentCore stack: Gateway, Targets, Runtime (with pre-rendered welcome audio), Memory; grant Cognito Identity Pool access to Runtime; stop old sessions so the fresh code takes effect immediately |
+| 6 | `06-deploy-agentcore.sh` | Deploy AgentCore stack: Gateway, Targets, Runtime (with pre-rendered welcome audio), Memory; set the text, voice and bundles runtimes' inbound auth to CUSTOM_JWT (the user's own idToken) and **read it back**, failing the deploy if it did not stick; bind each per-user tool's `user_id` in Cedar; stop old sessions, as the admin, so the fresh code takes effect immediately |
 | 7 | `07-seed-skills.sh` | Write `agent/skills/*/SKILL.md` into DynamoDB |
 
 > **Partial re-runs:** changed frontend only → rerun 2 + 4; changed agent code only → rerun 6; changed built-in skill files only → rerun 7.
@@ -884,7 +912,7 @@ After deployment, `deploy.sh` prints URLs for all four frontends (device simulat
 
 ### Admin Console — Agent Harness Control Center
 
-Log in with the admin credentials from deploy output. The login page also offers **self-service registration** (the email is the username; Cognito emails a 6-digit code to verify it).
+Log in as `admin@smarthome.local` with the password from the Secrets Manager secret `smarthome/admin-password` (see [Quick Start](#quick-start)). The login page also offers **self-service registration** (the email is the username; Cognito emails a 6-digit code to verify it).
 
 > **Registering does not grant admin permission.** This console is open only to members of the `admin` group. A newly registered account can sign in but lands on "Access Denied" until an administrator adds it to the group (`Make Admin` on Build → Identity, or `aws cognito-idp admin-add-user-to-group`). Until then, use the **chatbot** — every end-user capability (smart home conversation, device control, knowledge base) works without admin rights. Both the sign-up form and the Access Denied page link straight to it.
 
@@ -1109,7 +1137,7 @@ python3 scripts/simulate-users.py status      # who exists, with what config
 python3 scripts/simulate-users.py teardown --yes
 ```
 
-The nine personas differ in model, tenant mode and scenario mix (including delegation to all eight specialists). They sign in through Cognito and use the **same** SigV4 `/invocations` path as the chatbot, so their spans, tokens, sessions and evaluation scores are indistinguishable from real usage, and each files **real** votes afterwards (tagged `source="sim"`). Everything is scoped to the `simuser+` email prefix, so `teardown` cannot delete real users. Wait two or three minutes before checking the dashboard (CloudWatch ingestion lag + 5-minute cache).
+The nine personas differ in model, tenant mode and scenario mix (including delegation to all eight specialists). They sign in through Cognito and use the **same** bearer-token (idToken) `/invocations` path as the chatbot, so their spans, tokens, sessions and evaluation scores are indistinguishable from real usage, and each files **real** votes afterwards (tagged `source="sim"`). Everything is scoped to the `simuser+` email prefix, so `teardown` cannot delete real users. Wait two or three minutes before checking the dashboard (CloudWatch ingestion lag + 5-minute cache).
 
 **Persona list, flags, what to verify afterwards and troubleshooting**: see [admin manual §10.3](docs/admin_manual_管理员使用手册.md#103-演示前准备生成模拟数据每次演示必做); implementation detail in [`scripts/sim/README.md`](scripts/sim/README.md) and [architecture §9.16](docs/architecture-and-design.md#916-simulated-end-users-test-data-generation).
 
@@ -1128,7 +1156,9 @@ Create `device-simulator/public/config.js` with deployed values (from `cdk-outpu
 window.__CONFIG__ = {
   iotEndpoint: "YOUR_IOT_ENDPOINT",
   region: "us-west-2",
-  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID"
+  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID",
+  cognitoUserPoolId: "YOUR_USER_POOL_ID",   // required: the Identity Pool no longer issues guest identities
+  cognitoClientId: "YOUR_CLIENT_ID"
 };
 ```
 
@@ -1144,7 +1174,7 @@ window.__CONFIG__ = {
   cognitoUserPoolId: "YOUR_USER_POOL_ID",
   cognitoClientId: "YOUR_CLIENT_ID",
   cognitoDomain: "YOUR_DOMAIN",
-  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID",  // required for SigV4 signing
+  cognitoIdentityPoolId: "YOUR_IDENTITY_POOL_ID",  // only for Browser take/release control (UpdateBrowserStream); runtime calls use the idToken
   agentRuntimeArn: "YOUR_RUNTIME_ARN",
   region: "us-west-2"
 };
@@ -1276,9 +1306,9 @@ The teardown script only deletes resources tracked in `agentcore-state.json`.
 
 ### Frontend
 
-- **Device simulator MQTT fails** → browser console: check Cognito Identity Pool ID, IoT endpoint, IAM role
-- **Chatbot 403 / AccessDenied** → verify `cognitoIdentityPoolId` + `agentRuntimeArn` in `config.js`; the Cognito authenticated role must have `bedrock-agentcore:InvokeAgentRuntime*` (granted by `scripts/setup-agentcore.py` step 6)
-- **Voice mode closes right after connect** → authenticated role is missing `bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStream`, or the Runtime's `authorizerConfiguration` is not cleared
+- **Device simulator MQTT fails** → browser console: check Cognito Identity Pool ID, IoT endpoint, IAM role. Sign-in is required (the Identity Pool no longer issues guest identities), and the authenticated role allows only client ids `<sub>-*` and topics `smarthome/<sub>/*`, so another client-id prefix or another user's topics are refused by design
+- **Chatbot 401 / 403 / every turn says "sign in again"** → the runtime is CUSTOM_JWT, so IAM is not involved: verify that `cognitoClientId` in `config.js` is in the runtime's `allowedAudience` and that `agentRuntimeArn` is right; then that the runtime is still CUSTOM_JWT with `Authorization` allowlisted — after a bare `agentcore deploy`, run `scripts/restore-text-runtime-config.py`, which reads it back and fails if not. `Authorization method mismatch` means some caller is still using SigV4
+- **Voice mode closes right after connect** → close code 4401: the token failed the container's check or the session belongs to another user; sign in again. Close code 1006: the upgrade was refused at the edge (the browser gets no status), usually an expired token or a voice runtime that is not CUSTOM_JWT — run `scripts/restore-text-runtime-config.py --voice`
 - **Voice session connects but no audio from Nova Sonic** → DevTools → Network → `/ws` row → Messages. If `bidi_audio_stream` frames are arriving the server is fine; usually the browser `AudioContext` is still locked — click anywhere on the page (browser autoplay policy) and retry
 - **Welcome clip silent** → typically leftover warm containers with stale code after a redeploy; `scripts/setup-agentcore.py` auto-stops DynamoDB-tracked sessions, but users connected **before** the deploy should simply log in again
 
@@ -1286,7 +1316,7 @@ The teardown script only deletes resources tracked in `agentcore-state.json`.
 
 - **`Access Denied`** → logged-in user must belong to the `admin` Cognito group
 - **Admin API returns 403 `Forbidden: admin group required`** → same — JWT `cognito:groups` claim must contain `admin`
-- **Skills not loading / Sessions show user = "default"** → check `SKILLS_TABLE_NAME` env var on the AgentCore Runtime + DynamoDB permissions; hard-refresh the chatbot (`Ctrl+Shift+R`) to drop stale bundle
+- **Skills not loading** → check `SKILLS_TABLE_NAME` env var on the AgentCore Runtime + DynamoDB permissions; hard-refresh the chatbot (`Ctrl+Shift+R`) to drop stale bundle. (Sessions showing user = "default" used to belong here: that was the fallback identity when the body carried no `userId`. Identity now comes only from the verified token and a request without one is refused, so `default` no longer appears.)
 
 ---
 

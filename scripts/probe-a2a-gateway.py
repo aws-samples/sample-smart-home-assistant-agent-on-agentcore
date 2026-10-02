@@ -35,12 +35,13 @@ from pathlib import Path
 
 import boto3
 
+from admin_credentials import admin_login
+
 REPO = Path(__file__).resolve().parent.parent
 REGION = "us-west-2"
 GATEWAY_NAME = "smarthome-a2a-gw"
 POOL_ID = "us-west-2_HwYYt6qLz"
 CLIENT_ID = "7031k7ctqes8mfe5jrf7kljttf"
-ADMIN = ("admin@smarthome.local", "SmartHome#Admin1")
 
 SESSION_METADATA_KEY = "orchestratorSessionId"
 SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
@@ -137,7 +138,9 @@ def main(argv=None) -> int:
 
     gw = f"{gateway_url()}/{args.agent}"
     direct = runtime_url(args.agent)
-    tok = token(*ADMIN)
+    # The admin's sign-in, read at run time (scripts/admin_credentials.py). No stack
+    # outputs are read here, so it falls back to the default username and secret.
+    tok = token(*admin_login({}, REGION))
     session_id = f"probe-session-{uuid.uuid4().hex}{uuid.uuid4().hex}"[:80]
     results: dict[str, object] = {}
     verdicts: list[tuple[str, bool, str]] = []
@@ -174,6 +177,7 @@ def main(argv=None) -> int:
     probe_email = f"a2a-gw-probe-{uuid.uuid4().hex[:10]}@smarthome.local"
     probe_password = f"Probe#{uuid.uuid4().hex[:12]}Aa1"
     deny_status = None
+    probe_sub = ""
     try:
         cog.admin_create_user(
             UserPoolId=POOL_ID, Username=probe_email, MessageAction="SUPPRESS",
@@ -181,6 +185,11 @@ def main(argv=None) -> int:
                             {"Name": "email_verified", "Value": "true"}])
         cog.admin_set_user_password(UserPoolId=POOL_ID, Username=probe_email,
                                    Password=probe_password, Permanent=True)
+        # Grant intent is keyed by the user's sub — the pre-token trigger reads it
+        # by sub, so a row under the email would narrow nothing.
+        probe_sub = next(a["Value"] for a in cog.admin_get_user(
+            UserPoolId=POOL_ID, Username=probe_email)["UserAttributes"]
+            if a["Name"] == "sub")
         held = [g["GroupName"] for g in cog.admin_list_groups_for_user(
             UserPoolId=POOL_ID, Username=probe_email, Limit=60).get("Groups", [])]
         print(f"   deny check: {probe_email} holds {held or 'no groups'}")
@@ -203,7 +212,7 @@ def main(argv=None) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"   deny check: could not resolve the recordId ({exc})")
         if target_record:
-            ddb.put_item(Item={"userId": probe_email,
+            ddb.put_item(Item={"userId": probe_sub,
                                "skillName": "__a2a_permissions__",
                                "a2aGrants": {target_record: []}})
             print(f"   deny check: narrowed {args.agent} ({target_record}) to []")
@@ -235,9 +244,10 @@ def main(argv=None) -> int:
                          f"could not run: {exc}"))
     finally:
         try:
-            boto3.resource("dynamodb", region_name=REGION).Table(
-                "smarthome-skills").delete_item(
-                Key={"userId": probe_email, "skillName": "__a2a_permissions__"})
+            if probe_sub:
+                boto3.resource("dynamodb", region_name=REGION).Table(
+                    "smarthome-skills").delete_item(
+                    Key={"userId": probe_sub, "skillName": "__a2a_permissions__"})
         except Exception:  # noqa: BLE001
             print(f"   deny check: LEFT BEHIND the grant row for {probe_email}")
         try:

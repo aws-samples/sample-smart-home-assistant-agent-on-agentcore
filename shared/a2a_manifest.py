@@ -156,7 +156,7 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
             # client in `aud`. A fully granted user is then refused with a message
             # about client_id.
             "audienceField": "allowedAudience",
-            "allowedAudience": [app_client_id],
+            "allowedAudience": conf._client_ids(app_client_id),
             "claimName": conf.CLAIM_NAME,
             "claimValueType": conf.CLAIM_VALUE_TYPE,
             "claimMatchOperator": conf.CLAIM_OPERATOR,

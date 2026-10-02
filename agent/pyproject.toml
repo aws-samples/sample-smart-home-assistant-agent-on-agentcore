@@ -25,4 +25,8 @@ dependencies = [
     # A2AServer runtimes published under a2a-agent-registry/.
     "a2a-sdk==0.3.26",
     "httpx>=0.28",
+    # agent/user_identity.py verifies the caller's idToken (JWKS signature, iss,
+    # aud, token_use) a second time inside the container. Same library the A2A
+    # sub-agents verify with.
+    "python-jose[cryptography]==3.5.0",
 ]

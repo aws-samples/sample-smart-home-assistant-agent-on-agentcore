@@ -96,6 +96,10 @@ def get_memory_session_manager(
     """
     if not MEMORY_ID:
         return None
+    if not (actor_id or "").strip():
+        # No brand-scoped actor (a token without a brand claim): no memory at all.
+        # Sanitising "" would yield the shared actor "u", pooling such users.
+        return None
     try:
         session_id = memory_session_id(actor_id)
         actor_id = _sanitize_actor_id(actor_id)

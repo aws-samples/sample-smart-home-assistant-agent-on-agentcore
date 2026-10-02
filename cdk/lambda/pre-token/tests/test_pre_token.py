@@ -72,11 +72,18 @@ ENERGY = "energy-optimization-agent"
 QA = "knowledge-qa-agent"
 
 
-def _intent(global_grants=None, user_grants=None):
-    """Make the skills table answer for `__global__` and for one user."""
+ALICE_SUB = "alice-sub"
+
+
+def _intent(global_grants=None, user_grants=None, extra_rows=None):
+    """Make the skills table answer for `__global__` and for one user.
+
+    The user's row is keyed by their Cognito SUB — the key the trigger reads.
+    """
     rows = {
         "__global__": {"a2aGrants": global_grants} if global_grants else {},
-        "alice@example.com": {"a2aGrants": user_grants} if user_grants else {},
+        ALICE_SUB: {"a2aGrants": user_grants} if user_grants else {},
+        **(extra_rows or {}),
     }
     _mock_table.get_item.side_effect = lambda Key: (
         {"Item": rows.get(Key["userId"], {})} if rows.get(Key["userId"]) else {})
@@ -96,10 +103,13 @@ def _registry(records):
             {"name": by_id[kw["recordId"]], "skills": []})}}}
 
 
-def _event(groups=None, email="alice@example.com"):
+def _event(groups=None, email="alice@example.com", sub=ALICE_SUB):
+    attrs = {"email": email}
+    if sub is not None:
+        attrs["sub"] = sub
     return {
         "request": {
-            "userAttributes": {"email": email},
+            "userAttributes": attrs,
             "groupConfiguration": {"groupsToOverride": list(groups or [])},
         },
         "response": {},
@@ -295,15 +305,51 @@ def test_a_malformed_event_does_not_raise(_load_module):
         assert _load_module.handler(bad) is bad
 
 
-def test_no_email_yields_no_a2a_groups_but_preserves_the_rest(_load_module):
-    """No identity means no grants — never a shared default."""
+def test_no_sub_yields_no_per_user_override_but_preserves_the_rest(_load_module):
+    """No identity means no per-user grants — never a shared default."""
     _intent(global_grants={"rec-energy": ["estimate_savings"]})
     _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
 
-    claim = _claim(_load_module.handler(_event(groups=["admin"], email="")))
-    # Global grants still apply to an authenticated user with no email claim: the
-    # intent is "everyone". What is absent is any per-user override.
+    claim = _claim(_load_module.handler(_event(groups=["admin"], sub=None)))
+    # Global grants still apply to an authenticated user: the intent is
+    # "everyone". What is absent is any per-user override.
     assert "admin" in claim
+
+
+# ---------------------------------------------------------------------------
+# Per-user intent is keyed by SUB, never by email
+#
+# Brands share this pool, and a federated brand can bring a user with the same
+# email as another brand's user. Keyed by email, one would carry the other's
+# grants (or narrowing) in every token.
+# ---------------------------------------------------------------------------
+
+def test_the_per_user_override_is_read_by_sub_not_email(_load_module):
+    """An email-keyed override (a legacy row) must not apply; the sub's must."""
+    _intent(global_grants={"rec-energy": ["estimate_savings", "tariff_analysis"]},
+            user_grants={"rec-energy": ["estimate_savings"]},
+            extra_rows={"alice@example.com": {"a2aGrants": {"rec-energy": []}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    claim = _claim(_load_module.handler(_event()))
+    assert claim == [f"a2a-{ENERGY}", f"a2a-{ENERGY}.estimate_savings"]
+    read = [c.kwargs["Key"]["userId"] for c in _mock_table.get_item.call_args_list
+            if c.kwargs["Key"]["skillName"] == "__a2a_permissions__"]
+    assert ALICE_SUB in read
+    assert "alice@example.com" not in read, "grant intent was read by email"
+
+
+def test_two_users_with_one_email_get_their_own_overrides(_load_module):
+    """Same email, different subs, different brands: different claims."""
+    _intent(global_grants={"rec-energy": ["estimate_savings"]},
+            extra_rows={"bob-sub-brand-b": {"a2aGrants": {"rec-energy": []}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    alice = _claim(_load_module.handler(_event(email="same@example.com")))
+    bob = _claim(_load_module.handler(
+        _event(email="same@example.com", sub="bob-sub-brand-b")))
+    assert alice == [f"a2a-{ENERGY}", f"a2a-{ENERGY}.estimate_savings"]
+    assert bob == [], "bob's narrowing must not leak to alice, nor alice's grant to bob"
 
 
 def test_the_kill_switch_leaves_the_claim_untouched(_load_module):
@@ -332,3 +378,66 @@ def test_iam_roles_and_preferred_role_are_carried_through(_load_module):
     override = out["response"]["claimsOverrideDetails"]["groupOverrideDetails"]
     assert override["iamRolesToOverride"] == ["arn:aws:iam::1:role/r"]
     assert override["preferredRole"] == "arn:aws:iam::1:role/r"
+
+
+# ---------------------------------------------------------------------------
+# The brand claim
+# ---------------------------------------------------------------------------
+
+def _brand_event(sub="sub-1", identities=None, email="alice@example.com"):
+    ev = _event(email=email)
+    ev["request"]["userAttributes"]["sub"] = sub
+    if identities is not None:
+        import json
+        ev["request"]["userAttributes"]["identities"] = json.dumps(identities)
+    return ev
+
+
+def _brand_claim(event):
+    return ((event.get("response") or {}).get("claimsOverrideDetails") or {}).get(
+        "claimsToAddOrOverride", {}).get("brand")
+
+
+def test_a_bound_user_gets_their_brand(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: "aws-a")
+    _intent()
+    out = _load_module.handler(_brand_event())
+    assert _brand_claim(out) == "aws-a"
+
+
+def test_a_federated_user_is_bound_on_first_token_by_their_idp(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: None)
+    monkeypatch.setattr(_load_module.brands, "registry",
+                        lambda t: {"aws-b": {"idpName": "AWS-B", "appClientIds": ["cb"]}})
+    bound = {}
+    monkeypatch.setattr(_load_module.brands, "bind",
+                        lambda t, s, b, src: bound.update(s=s, b=b, src=src) or b)
+    _intent()
+    out = _load_module.handler(_brand_event(identities=[{"providerName": "AWS-B"}]))
+    assert _brand_claim(out) == "aws-b"
+    assert bound == {"s": "sub-1", "b": "aws-b", "src": "federated:AWS-B"}
+
+
+def test_no_binding_and_no_brand_idp_means_no_claim(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: None)
+    _intent()
+    out = _load_module.handler(_brand_event())
+    assert _brand_claim(out) is None
+
+
+def test_the_brand_claim_survives_the_catalog_unavailable_early_return(_load_module, monkeypatch):
+    """That path returns the event untouched for groups; the brand must stay."""
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: "aws-a")
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _mock_registry.list_registry_records.side_effect = RuntimeError("registry down")
+    out = _load_module.handler(_brand_event())
+    assert _brand_claim(out) == "aws-a"
+
+
+def test_a_brand_lookup_failure_never_fails_sign_in(_load_module, monkeypatch):
+    def boom(t, s):
+        raise RuntimeError("ddb down")
+    monkeypatch.setattr(_load_module.brands, "binding", boom)
+    _intent()
+    out = _load_module.handler(_brand_event())
+    assert _brand_claim(out) is None

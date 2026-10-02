@@ -3,7 +3,7 @@
 
 Creates a handful of test users, gives each a distinct profile (model, tenant
 mode, scenario mix), then drives real multi-turn conversations through the same
-SigV4 /invocations path the chatbot uses. The resulting spans, token counts,
+bearer-token /invocations path the chatbot uses. The resulting spans, token counts,
 sessions and evaluation scores are indistinguishable from real traffic, which
 is what the Overview ops dashboard and AgentCore Evaluations consume.
 
@@ -81,7 +81,8 @@ def _password() -> str:
 
 
 def _provisioner(cfg: dict) -> Provisioner:
-    return Provisioner(cfg, cfg["adminUsername"], cfg["adminPassword"], _password())
+    # The admin's own sign-in is resolved inside, via scripts/admin_credentials.py.
+    return Provisioner(cfg, _password())
 
 
 # ---------------------------------------------------------------------------

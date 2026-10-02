@@ -107,12 +107,26 @@ def expected_groups(card: dict) -> tuple[list[str], list[dict]]:
         return [], findings
 
 
+def _client_ids(app_client_id) -> list[str]:
+    """One app client id, a comma-separated string, or a list — as a list.
+
+    Several brands sign in through their own app clients of the one pool, and an
+    idToken names the client that issued it in `aud`, so a sub-agent must accept
+    every brand's client.
+    """
+    if not app_client_id:
+        return []
+    raw = app_client_id if isinstance(app_client_id, (list, tuple)) else str(app_client_id).split(",")
+    return [c.strip() for c in raw if c and str(c).strip()]
+
+
 def check(card: dict, authorizer: dict | None, discovery_url: str,
-          app_client_id: str) -> list[dict]:
+          app_client_id) -> list[dict]:
     """Findings for one sub-agent. Empty list means conformant.
 
     `authorizer` is the Runtime's `authorizerConfiguration` as GetAgentRuntime
-    returns it, or None when the runtime could not be read.
+    returns it, or None when the runtime could not be read. `app_client_id` is
+    every app client whose users must get in (one id, comma-separated, or a list).
     """
     findings: list[dict] = []
     wanted, card_findings = expected_groups(card)
@@ -142,14 +156,16 @@ def check(card: dict, authorizer: dict | None, discovery_url: str,
             f"{discovery_url!r} — every call is refused"))
 
     audience = list(jwt.get("allowedAudience") or [])
-    if app_client_id and app_client_id not in audience:
+    missing = [c for c in _client_ids(app_client_id) if c not in audience]
+    if missing:
         # `allowedClients` validates `client_id`, which only an ACCESS token carries;
         # a Cognito idToken carries the app client in `aud`. Getting this wrong
-        # refuses a fully granted user with a message about client_id.
+        # refuses a fully granted user with a message about client_id. A client
+        # missing here is a brand whose every user is refused.
         findings.append(_finding(
             "wrong-audience", CLOSED,
-            f"allowedAudience {audience} does not include the app client "
-            f"{app_client_id!r} — an idToken from this pool is refused"))
+            f"allowedAudience {audience} does not include the app client(s) "
+            f"{missing!r} — idTokens issued to them are refused"))
 
     claims = list(jwt.get("customClaims") or [])
     if not claims:
@@ -237,7 +253,7 @@ def worst_severity(findings: list[dict]) -> str:
     return ""
 
 
-def authorizer_for(card: dict, discovery_url: str, app_client_id: str) -> dict:
+def authorizer_for(card: dict, discovery_url: str, app_client_id) -> dict:
     """The `customJWTAuthorizer` a card SHOULD be deployed with.
 
     The other half of this module: `check` says what is wrong, this says what right
@@ -248,7 +264,7 @@ def authorizer_for(card: dict, discovery_url: str, app_client_id: str) -> dict:
     groups, _ = expected_groups(card)
     return {
         "discoveryUrl": discovery_url,
-        "allowedAudience": [app_client_id],
+        "allowedAudience": _client_ids(app_client_id),
         "customClaims": [{
             "inboundTokenClaimName": CLAIM_NAME,
             "inboundTokenClaimValueType": CLAIM_VALUE_TYPE,

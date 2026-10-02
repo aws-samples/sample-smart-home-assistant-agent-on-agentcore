@@ -40,13 +40,12 @@ def _patched(agent_mod, monkeypatch):
     seen = {}
 
     def _fake(prompt, session_id=None, actor_id=None, auth_header=None,
-              headers=None, on_event=None, json_output=False):
+              headers=None, on_event=None, json_output=False, user_key=None):
         seen["json_output"] = json_output
         return "{}"
 
     monkeypatch.setattr(agent_mod, "invoke_agent", _fake)
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
     return seen
 
 
@@ -96,13 +95,12 @@ def test_json_mode_composes_with_streaming(agent_mod, monkeypatch):
     seen = {}
 
     def _fake(prompt, session_id=None, actor_id=None, auth_header=None,
-              headers=None, on_event=None, json_output=False):
+              headers=None, on_event=None, json_output=False, user_key=None):
         seen["json_output"] = json_output
         return '{"ok": true}'
 
     monkeypatch.setattr(agent_mod, "invoke_agent", _fake)
     monkeypatch.setattr(agent_mod, "_record_session", lambda *a, **kw: None)
-    monkeypatch.setattr(agent_mod, "_extract_user_auth", lambda ctx: None)
 
     frames = list(agent_mod.handle_invocation(
         {"prompt": "hi", "userId": "u@e.com", "stream": True,

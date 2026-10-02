@@ -129,10 +129,10 @@ def build_tools(caller) -> list:
     user_id = caller.sub  # closed over; never a tool parameter
     table = _table()
 
-    # Whether this user has coordinates on file, which a solar trigger needs. The
-    # email is the row key here, not the sub: the settings row is written by the
-    # Admin Console and read by the orchestrator, and both key it by email.
-    settings_key = (caller.email or caller.sub)
+    # Whether this user has coordinates on file, which a solar trigger needs. Keyed
+    # by the sub like every per-user row — never the email, which a user of another
+    # brand can share (the admin API resolves whatever the console sends to it).
+    settings_key = caller.sub
 
     def _has_location() -> bool:
         name = os.environ.get(SKILLS_TABLE_ENV, "")

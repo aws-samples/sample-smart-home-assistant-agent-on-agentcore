@@ -32,6 +32,8 @@ const zh: Record<string, string> = {
   'login.signInFailed': '登录失败',
   'login.signUpFailed': '注册失败',
   'login.confirmFailed': '验证失败',
+  'login.oidc.signIn': '使用 {brand} 账号登录',
+  'login.oidc.failed': '登录未完成',
 
   // Chat
   'chat.placeholder': '输入消息...',

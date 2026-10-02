@@ -4649,11 +4649,15 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               {
                 id: 'userId', width: W_EMAIL,
                 header: t('sessions.colUserId'),
-                cell: (s) => (
-                  <span title={s.userId}>
-                    {s.userId.length > 24 ? s.userId.slice(0, 24) + '...' : s.userId}
-                  </span>
-                ),
+                cell: (s) => {
+                  // The row key is the sub now; show the email beside it when known.
+                  const label = s.email || s.userId;
+                  return (
+                    <span title={s.userId}>
+                      {label.length > 24 ? label.slice(0, 24) + '...' : label}
+                    </span>
+                  );
+                },
               },
               {
                 id: 'kind', width: W_BADGE,

@@ -26,6 +26,8 @@ const en: Record<string, string> = {
   'login.noAccount': "Don't have an account?",
   'login.hasAccount': 'Already have an account?',
   'login.verificationSent': 'A verification code has been emailed to you.',
+  'login.oidc.signIn': 'Sign in with {brand}',
+  'login.oidc.failed': 'Sign-in did not complete',
 
   // LED Matrix
   'led.title': 'LED Matrix',

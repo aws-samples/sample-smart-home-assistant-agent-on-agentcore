@@ -55,7 +55,7 @@ The Smart Home Assistant Agent is a full-stack application that demonstrates AI-
 |-----------|-----------|---------|
 | Device Simulator | React + TypeScript + Cloudscape + MQTT + Cognito | Per-user authenticated visual simulation of the device fleet declared in `shared/device-catalog.json` (12 devices across 3 rooms); each user sees only their own scope via `smarthome/<userSub>/<deviceId>/...` topics |
 | Chatbot | React + TypeScript + Cloudscape + HTTP POST | Natural-language interface to the AI agent. Fully Cloudscape-native UI (including bubbles/input), renders agent replies as markdown, supports image attachments (≤3 images, ≤20 MB each) that route to a vision model |
-| AI Agent (text) | Strands Agent on AgentCore Runtime `smarthome` (Claude Sonnet 4.6 `us.anthropic.claude-sonnet-4-6` default; per-user Bedrock model override, e.g. Kimi K2.5) | Text chat via `POST /invocations`; wraps per-user MCP tools (control_device, discover_devices, query_knowledge_base) to inject the validated `user_id`; image turns bypass the text model and return the vision model's caption |
+| AI Agent (text) | Strands Agent on AgentCore Runtime `smarthome` (Claude Sonnet 4.6 `us.anthropic.claude-sonnet-4-6` default; per-user Bedrock model override, e.g. Kimi K2.5) | Text chat via `POST /invocations`; identity read only from the verified idToken; wraps per-user MCP tools (control_device, discover_devices, query_device_state, query_sensor_history, query_knowledge_base) to inject the verified `user_id`, which the Gateway's Cedar binding re-checks; image turns bypass the text model and return the vision model's caption |
 | AI Agent (voice) | Strands BidiAgent on AgentCore Runtime `smarthomevoice` (Nova Sonic) | Bi-directional voice streaming via `/ws`; finalized transcripts persisted to the same AgentCore Memory the text agent uses |
 | AI Agent (vision) | Claude Haiku 4.5 default (per-user multimodal model override) via Bedrock Converse | Captions uploaded images; captions injected as prior assistant messages so the text agent can answer follow-up questions |
 | AI Agent (browser) | `browser-use` + AgentCore Browser Tool (`aws.browser.v1`) driven by the text agent's `browse_web` Strands tool | Live web automation when the user asks something that needs a real site (product search, news, Wikipedia). Chatbot renders the live DCV stream + a Take/Release Control button; per-step screenshots land in the agent session's `/mnt/workspace/<sid>/browser/` (see §9.11). |
@@ -151,6 +151,8 @@ AgentCore Runtime (HTTP POST /invocations) --> Strands Agent (Claude Sonnet 4.6 
                                        v
                                 AgentCore Gateway (MCP Server)
                                        |
+                                       | Cedar: permit for the tool, and a forbid
+                                       | unless user_id == the token's sub (§9.5)
                                        | Lambda Target
                                        v
                                 iot-control Lambda
@@ -213,11 +215,19 @@ Cognito User Pool
 ChatInterface
     |
     | HTTP POST to AgentCore Runtime /invocations
-    | Authorization: Bearer {idToken}
+    | Authorization: Bearer {idToken}        (voice /ws: the same token as the
+    |                                         base64UrlBearerAuthorization subprotocol)
     v
-AgentCore Runtime
+AgentCore Runtime (CUSTOM_JWT)
     |
-    | JWT validation (Cognito User Pool)
+    | JWT validation at the edge: discoveryUrl = the pool, allowedAudience = the
+    | app client ids; Authorization is allowlisted, so it reaches the container
+    v
+agent/caller.py
+    |
+    | re-verifies the token (JWKS, iss, aud, token_use=id, exp); the actor is the
+    | token's email (else sub), never the body's userId; no verified token = refused
+    | session_guard binds the runtime session to this sub; another sub is refused
     v
 Strands Agent processes request
 ```
@@ -234,19 +244,20 @@ LoginPage (Cloudscape)
     | 2. Attach `smarthome-device-sim-client` IoT policy to this identity
     |    (workaround: IoT refuses SigV4 MQTT over WS without an attached IoT policy)
     v
-Cognito Identity Pool (authenticated, federated via User Pool login)
+Cognito Identity Pool (authenticated only; no unauthenticated identities)
     |
-    | 3. Temporary AWS credentials (authenticated role)
+    | 3. Temporary AWS credentials (authenticated role), with the User Pool
+    |    `sub` copied into the session tag `usersub`
     v
 MqttClient.ts
     |
     | 4. MQTT5 over WebSocket with SigV4
-    |    ClientId: "device-sim-{random}"
+    |    ClientId: "<sub>-sim-{random}"  (IAM allows client/<own sub>-* only)
     v
 AWS IoT Core
     |
-    | 5. Subscribe (scoped to the signed-in user's own sub), one topic per
-    |    catalog device (shared/device-catalog.json):
+    | 5. Subscribe (scoped to the signed-in user's own sub, and IAM refuses any
+    |    other prefix), one topic per catalog device (shared/device-catalog.json):
     |      smarthome/<userSub>/<deviceId>/command
     |      e.g. smarthome/<userSub>/living-led-1/command
     |           smarthome/<userSub>/kitchen-oven-1/command
@@ -276,20 +287,24 @@ Internet
     |         |
     |         +---> Routes by gatewayFilter + active A/B test to runtime endpoint
     |         |     "control" or "treatment" on the smarthome runtime.
-    |         +---> Auth: AWS SigV4 (Cognito Identity Pool authenticated role,
-    |               with bedrock-agentcore:InvokeGateway permission).
+    |         +---> Auth: CUSTOM_JWT. The browser sends the user's idToken as
+    |               `Authorization: Bearer`; the JWT_PASSTHROUGH targets pass the
+    |               same bearer on to the runtime endpoint.
     |
     +---> WSS: AgentCore Runtime (voice WebSocket — direct, gateway can't proxy WS)
     |         wss://bedrock-agentcore.{region}.amazonaws.com/runtimes/{voiceArn}/ws
     |         |
     |         +---> Strands BidiAgent (Nova Sonic) on `smarthomevoice` runtime
-    |         +---> Auth: AWS SigV4 presigned URL
+    |         +---> Auth: CUSTOM_JWT, idToken carried as the WebSocket subprotocol
+    |               pair ["base64UrlBearerAuthorization.<b64url token>",
+    |               "base64UrlBearerAuthorization"]
     |
-    +---> HTTPS: AgentCore Runtime (warmup ping, /ping health check)
+    +---> HTTPS: AgentCore Runtime (default entry, warmup ping, /ping health check)
     |         https://bedrock-agentcore.{region}.amazonaws.com/runtimes/{textArn}/invocations
     |         |
-    |         +---> __warmup__ POST direct to text runtime (heats microVM ahead
-    |               of first chat turn; not used for real chat traffic anymore).
+    |         +---> Auth: CUSTOM_JWT, `Authorization: Bearer <idToken>`
+    |         +---> Real chat turns for tenants on the `default` entry (§8.13), and
+    |               the __warmup__ POST that heats the microVM ahead of the first turn.
     |
     +---> CloudFront (Admin Console) ---> S3 Bucket (static assets)
     |         |
@@ -313,8 +328,9 @@ Internet
     |
     +---> WSS: IoT Core (iot-endpoint.iot.region.amazonaws.com)
               |
-              +---> MQTT5 over WebSocket (SigV4 auth via Cognito Identity Pool)
-              +---> Topics: smarthome/{device_type}/command
+              +---> MQTT5 over WebSocket (SigV4 auth via Cognito Identity Pool,
+              |     authenticated role scoped to the caller's own sub)
+              +---> Topics: smarthome/{userSub}/{deviceId}/... (command, state)
 ```
 
 ---
@@ -332,41 +348,51 @@ Internet
 |  | - Self-service sign-up with email verification              |  |
 |  | - Issues JWT tokens (id, access, refresh)                   |  |
 |  | - Used by: Chatbot app, AgentCore Runtime, AgentCore Gateway|  |
+|  | - Platform admin's password is generated by Secrets Manager |  |
+|  |   (smarthome/admin-password), not a literal or stack output |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
 |  Layer 2: Cognito Identity Pool                                  |
 |  +------------------------------------------------------------+  |
-|  | - Federation with User Pool                                 |  |
-|  | - Issues temporary AWS credentials via STS                  |  |
-|  | - Unauthenticated access allowed (for device sim)           |  |
-|  | - Scoped IAM role: iot:Connect/Subscribe/Receive/Publish    |  |
-|  | - Used by: Device simulator MQTT connection                 |  |
+|  | - Federation with User Pool; authenticated identities only  |  |
+|  |   (unauthenticated identities disabled)                     |  |
+|  | - Issues temporary AWS credentials via STS, with the User   |  |
+|  |   Pool sub mapped to the session tag `usersub`              |  |
+|  | - IAM: iot:Connect on client/<usersub>-*, Subscribe/Receive/|  |
+|  |   Publish only under smarthome/<usersub>/*                  |  |
+|  | - Used by: device simulator MQTT, and the chatbot's Browser |  |
+|  |   take/release control (UpdateBrowserStream) - not runtimes |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
-|  Layer 3: AgentCore Runtime AWS_IAM (SigV4) Authorization        |
+|  Layer 3: AgentCore Runtime CUSTOM_JWT Authorization             |
 |  +------------------------------------------------------------+  |
-|  | - Browser signs with Cognito Identity Pool authenticated    |  |
-|  |   role credentials (service=bedrock-agentcore)              |  |
-|  | - SigV4 headers on POST /invocations                        |  |
-|  | - SigV4 presigned URL (X-Amz-* in query) on WebSocket /ws   |  |
-|  | - Protects: /invocations, /ping, /ws endpoints              |  |
+|  | - discoveryUrl = the User Pool, allowedAudience = app client|  |
+|  |   ids (idTokens carry aud, not client_id)                   |  |
+|  | - Authorization: Bearer <idToken> on POST /invocations;     |  |
+|  |   subprotocol bearer pair on WebSocket /ws                  |  |
+|  | - requestHeaderAllowlist = ["Authorization"]; the container |  |
+|  |   re-verifies the token and takes the actor from it alone   |  |
+|  | - A runtime session is bound to its first verified sub      |  |
+|  | - SigV4 is refused on every runtime operation               |  |
+|  | - Text, bundles and voice runtimes; deploys read it back    |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
 |  Layer 4: AgentCore Gateway (CUSTOM_JWT + Policy Engine)          |
 |  +------------------------------------------------------------+  |
 |  | - Auth: CUSTOM_JWT (same Cognito User Pool)                 |  |
-|  | - Chatbot ships idToken in custom header                    |  |
-|  |   X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken         |  |
-|  |   (allowlisted via requestHeaderAllowlist)                  |  |
-|  | - Agent forwards it as Bearer to gateway MCP client         |  |
+|  | - Agent forwards the verified idToken as Bearer to the      |  |
+|  |   gateway MCP client                                        |  |
 |  | - Policy Engine: Cedar per-user permit policies (ENFORCE)   |  |
 |  |   principal.id from JWT sub claim for per-user control      |  |
+|  | - Cedar forbid per per-user tool: user_id must equal        |  |
+|  |   principal.id (KB: the token's email tag)                  |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
 |  Layer 5: Admin API (Cognito + Group Check)                      |
 |  +------------------------------------------------------------+  |
 |  | - API Gateway Cognito User Pools Authorizer (validates JWT) |  |
-|  | - Lambda checks cognito:groups claim for "admin" membership |  |
+|  | - Lambda splits cognito:groups into exact names and requires|  |
+|  |   "admin" exactly (caller_groups; no substring match)       |  |
 |  | - Protects: /skills CRUD endpoints                          |  |
 |  | - Non-admin users receive 403 Forbidden                     |  |
 |  +------------------------------------------------------------+  |
@@ -374,12 +400,33 @@ Internet
 +------------------------------------------------------------------+
 ```
 
+Layers 2-5 changed on 2026-10-02. Three of the changes each closed a cross-user path:
+
+- **Runtime inbound moved from AWS_IAM to CUSTOM_JWT.** Under AWS_IAM the edge
+  checked only that the caller held Identity Pool credentials; the idToken rode in a
+  custom header nothing at the edge validated, and the container took the actor from
+  the request body's `userId`, so any signed-in user could read another user's
+  memory, skills and settings by naming their email. The edge now validates the
+  token, the container validates it again (a deploy that silently reverted the
+  runtime to AWS_IAM would otherwise leave it trusting any token) and the body's
+  `userId` is ignored.
+- **Tool arguments are bound, not just tools.** A pool user holding a tool permit
+  could call the Gateway's MCP endpoint directly with someone else's `sub`; the
+  permit named the tool, not the argument. A Cedar forbid per tool now binds
+  `user_id` to the caller (§9.5).
+- **MQTT is scoped per user in IAM, and guests are gone.** The authenticated role
+  used to allow every MQTT action on `*` (and the Identity Pool issued guest
+  identities with the same grant), so any user could subscribe or publish under any
+  other user's prefix.
+
 ### IAM Permissions (Least Privilege)
 
 | Principal | Permissions | Scope |
 |-----------|------------|-------|
-| Cognito Unauth Role | iot:Connect, Subscribe, Receive, Publish | `*` (IoT Core) |
-| Cognito Auth Role | iot:Connect, Subscribe, Receive, Publish | `*` (IoT Core) |
+| Cognito Auth Role | iot:Connect | `client/${aws:PrincipalTag/usersub}-*` |
+| Cognito Auth Role | iot:Subscribe | `topicfilter/smarthome/${aws:PrincipalTag/usersub}/*` |
+| Cognito Auth Role | iot:Receive, iot:Publish | `topic/smarthome/${aws:PrincipalTag/usersub}/*` (the IoT policy attached at login stays broad; for an authenticated Cognito identity the effective permission is the intersection with IAM) |
+| Cognito Auth Role | bedrock-agentcore:UpdateBrowserStream | `*` (inline `AgentCoreRuntimeInvoke`, written by `setup-agentcore.py`; the runtime-invoke actions in the same policy no longer authorise anything, since every runtime refuses SigV4) |
 | iot-control Lambda | iot:Publish | `arn:...:topic/smarthome/*` |
 | iot-discovery Lambda | (none) | Returns the device catalog (`shared/device-catalog.json`) |
 | admin-api Lambda | dynamodb:* | `arn:...:table/smarthome-skills` |
@@ -413,11 +460,11 @@ Browser
   |      even when IAM already allows iot:Connect)
   |
   +-> fromCognitoIdentityPool({ logins: { 'cognito-idp...': idToken } })
-  |     -> authenticated temporary AWS credentials
+  |     -> authenticated temporary AWS credentials, session tag usersub = <sub>
   |
   +-> Mqtt5Client (aws-iot-device-sdk-v2)
         |-> WebSocket SigV4 auth
-        |-> clientId: "device-sim-{random}"
+        |-> clientId: "<sub>-sim-{random}"  (no idToken -> refuses to connect)
         |-> keepAlive: 30s
         |-> auto-reconnect with re-subscribe, refresh every 45min
         |-> subscribes to:  smarthome/<userSub>/<deviceId>/command  (one per catalog device)
@@ -426,9 +473,9 @@ Browser
 **Note on the browser SDK:** The aws-iot-device-sdk-v2 has different APIs for Node.js and browser bundles. The browser build exports `auth.StaticCredentialProvider` (not `auth.AwsCredentialsProvider.newStatic()`). TypeScript uses `(auth as any).StaticCredentialProvider` since the Node.js type definitions don't include the browser API.
 
 **Key design decisions:**
-- **Authenticated access required**: The device simulator gates on Cognito sign-in. The unauthenticated Identity Pool role exists as a CDK remnant but the new client never uses it.
-- **Per-user MQTT topics**: All subscriptions and publishes use `smarthome/<userSub>/<deviceId>/command` (and `/state` for reported state). Each user's browser sees only their own simulated devices.
-- **IoT AttachPolicy at login**: `ensureIotPolicyAttached()` runs on sign-in before the MQTT client starts. It attaches the `smarthome-device-sim-client` IoT policy (CDK-managed) to the user's Cognito identity ID. This is AWS's documented workaround for authenticated Cognito users getting `Connection refused: Not authorized` when trying to use MQTT over WebSockets.
+- **Authenticated access required**: The device simulator gates on Cognito sign-in, and the Identity Pool no longer issues unauthenticated identities (`allowUnauthenticatedIdentities: false`; the guest role was removed). A guest role is a standing grant to anyone holding the pool id, which ships in `config.js`.
+- **Per-user MQTT topics, enforced in IAM**: All subscriptions and publishes use `smarthome/<userSub>/<deviceId>/command` (and `/state` for reported state). The Identity Pool copies the token's `sub` into the session tag `usersub` (`AWS::Cognito::IdentityPoolPrincipalTag`; the role's trust policy allows `sts:TagSession`), and the authenticated role allows `iot:Connect` only on `client/${aws:PrincipalTag/usersub}-*`, `iot:Subscribe` only on `topicfilter/smarthome/${aws:PrincipalTag/usersub}/*`, and `iot:Receive`/`iot:Publish` only on `topic/smarthome/${aws:PrincipalTag/usersub}/*`. The client id is therefore `<sub>-sim-<random>`; a shared `device-sim-` prefix would let one user take over, and disconnect, another user's simulator by reusing its id. The obvious policy variable, `cognito-identity.amazonaws.com:sub`, is the Identity Pool identity id rather than the User Pool sub the topics use, which is why the role used to be `*`.
+- **IoT AttachPolicy at login**: `ensureIotPolicyAttached()` runs on sign-in before the MQTT client starts. It attaches the `smarthome-device-sim-client` IoT policy (CDK-managed) to the user's Cognito identity ID. This is AWS's documented workaround for authenticated Cognito users getting `Connection refused: Not authorized` when trying to use MQTT over WebSockets. The IoT policy can stay broad: for an authenticated Cognito identity the effective permission is the intersection of the IoT policy and the role's IAM policy, so the per-user scoping lives in IAM.
 - **Singleton MQTT client**: All device components share one `MqttClient` instance to avoid multiple WebSocket connections.
 - **All devices off by default**: Every device starts in the powered-off state when the page loads.
 - **Auto-power-on**: Setting a mode, speed, temperature, or color via MQTT automatically powers on the device (declared per action as `implies` in `shared/device-catalog.json`, e.g. `setSpeed` implies `power: true`), so the agent doesn't need to send a separate `setPower` command.
@@ -476,11 +523,11 @@ those from genuine bugs meant checking placement **in the components** —
 pane — because an alias sweep driven by CSS order alone produced dark-on-dark text
 in three rules.
 
-#### Security model & known limitation
+#### Security model
 
-Per-user isolation has two layers:
-- **Agent → Lambda path (strict)**: the `iot-control` Lambda publishes only on `smarthome/<user_id>/...`. The `user_id` comes from the agent's wrapper, which decodes it from the runtime-validated idToken — the LLM cannot forge it.
-- **Browser → IoT Core (best-effort)**: the authenticated Cognito IAM role currently allows IoT operations on `*` because mapping Identity Pool identity IDs back to User Pool subs is nontrivial. A determined user could subscribe to another user's topics with raw MQTT; closing that gap would require an IoT Core Policy keyed on a Cognito custom claim and is deferred as future hardening.
+Per-user isolation has two layers, both enforced by AWS rather than by the client:
+- **Agent → Lambda path**: the `iot-control` Lambda publishes only on `smarthome/<user_id>/...`. The `user_id` comes from the agent's wrapper, which takes it from the verified idToken (the LLM cannot forge it), and the Gateway's Cedar forbid refuses any call whose `user_id` is not the caller's own `sub` (§9.5), so a user calling the Gateway directly cannot name another user either.
+- **Browser → IoT Core**: the authenticated role's IAM statements are keyed on `${aws:PrincipalTag/usersub}` (above). Until 2026-10-02 this role allowed every MQTT action on `*`, so a user could subscribe to another user's topics with raw MQTT; the principal tag closed that without a custom claim. Verified live: the simulator connects and subscribes to its own topics under the scoped role.
 
 ### 6.2 Device Components
 
@@ -608,6 +655,24 @@ This approach avoids baking environment-specific values into the webpack bundle,
 
 **Login prefill via query param:** `LoginPage` reads `?username=<email>` (or `?email=<email>`) from `window.location.search` on mount and prefills the username field. The Admin Console's Tool Access tab uses this to launch pre-filled chatbot demos for any Cognito user, so administrators only need to enter the password.
 
+**How the idToken is used.** The idToken is the chatbot's only credential for the
+agent runtimes, which are `CUSTOM_JWT` and refuse SigV4 on every operation:
+
+| Call | Credential | Code |
+|---|---|---|
+| `POST /invocations` (text, bundles runtime) | `Authorization: Bearer <idToken>` | `chatbot/src/api/runtimeAuth.ts` (`runtimeInvocationsFetch`) |
+| A/B gateway `/{target}/invocations` | `Authorization: Bearer <idToken>`, passed through to the runtime | `runtimeAuth.ts` (`gatewayInvocationsFetch`) |
+| Voice `/ws` | subprotocol pair `["base64UrlBearerAuthorization.<base64url token>", "base64UrlBearerAuthorization"]` | `chatbot/src/api/wsBearer.ts` |
+| `InvokeAgentRuntimeCommand` (Files tab, code-interpreter charts) | SDK client whose finalize-step middleware swaps the SigV4 headers for `Authorization: Bearer` | `runtimeAuth.ts` (`bearerAgentCoreClient`) |
+| `UpdateBrowserStream` (Browser take/release control) | Identity Pool credentials, SigV4. The Browser tool is not a runtime | `chatbot/src/api/browserControl.ts` |
+
+Browsers cannot set headers on a WebSocket upgrade, which is why the voice path uses
+the subprotocol form; the edge turns it back into `Authorization` before the
+container sees the request. `wsBearer.ts` refuses an encoded token over 4096
+characters, because a refused upgrade reaches JavaScript only as close code 1006
+with no status, and voice start refreshes a token that expires within two minutes
+for the same reason.
+
 ### 7.2 Message Architecture
 
 The chatbot communicates with the AgentCore Runtime via HTTP POST. Which entry it uses is chosen per user by the tenant's entry environment (`getTenantMode(userId)`, see §8.13):
@@ -623,28 +688,27 @@ ab-bundles  Browser --HTTP POST--> bundles runtime (separate runtime ARN)
 **HTTP POST Invocation:**
 - Endpoint (`default`, and the fallback whenever the selected mode's config field is empty): direct runtime invocation at `https://bedrock-agentcore.{region}.amazonaws.com/runtimes/{encodedArn}/invocations`. Text turns set `"stream": true` in the body and the runtime replies with SSE progress events instead of a JSON body (§9.20).
 - Endpoint (`ab-targets` only): the **dedicated optimization gateway** (target-based A/B routing — see §8.12), `https://{opt-gw-id}.gateway.bedrock-agentcore.{region}.amazonaws.com/smarthome-control/invocations`; the gateway routes to the `control` or `treatment` runtime endpoint by `gatewayFilter` + active A/B test config. The two A/B modes keep the JSON (non-streaming) path, because neither is guaranteed to pass a streaming body through unbuffered.
-- Authentication: AWS SigV4 (service `bedrock-agentcore`), signed in the browser with temporary credentials from the Cognito Identity Pool authenticated role. For `ab-targets` the role needs `bedrock-agentcore:InvokeGateway` on the optimization gateway ARN (granted by `setup-agentcore.py`).
-- Session ID: `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: user-session-{cognito-sub}-{Date.now()}` — also used by the optimization gateway for sticky variant assignment during A/B tests.
-- User ID: Passed in the POST body as `userId`.
-- Gateway idToken passthrough: `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken: {cognito_idToken}` header, forwarded by the runtime to the agent and re-wrapped as `Bearer` on the **tools** gateway MCP client (per-user Cedar evaluation).
+- Authentication: `Authorization: Bearer <idToken>` on every mode (§7.1). The runtimes and the A/B gateway are `CUSTOM_JWT`, so there is no IAM grant to hold; until 2026-10-02 the browser SigV4-signed these calls with Identity Pool credentials and the `ab-targets` mode needed `bedrock-agentcore:InvokeGateway` on the Cognito role.
+- Session ID: `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: user-session-<crypto.randomUUID()>`, one per page load (§8.9) — also used by the optimization gateway for sticky variant assignment during A/B tests.
+- User ID: **not sent.** The runtime takes the user from the verified token only; a `userId` in the body is ignored (and a mismatch logged).
+- Gateway passthrough: the agent forwards the same verified token as `Bearer` on the **tools** gateway MCP client (per-user Cedar evaluation). The custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` that carried it under AWS_IAM is no longer sent; the container still reads it as a fallback and verifies it the same way.
 - CORS: Fully supported.
 
 **Voice path is unchanged** — `wss://bedrock-agentcore.{region}.amazonaws.com/runtimes/{voiceArn}/ws` direct to the voice runtime. AgentCore Gateway proxies HTTP only, not WebSocket.
 
-**WebSocket (voice mode):** See §9.7 for the full flow. Same host, path `/ws`, signed via SigV4 presigned URL; session-id + AuthToken travel as signed query parameters because browsers can't set custom headers on a WebSocket handshake.
+**WebSocket (voice mode):** See §9.7 for the full flow. Same host, path `/ws`, with the session id as a query parameter and the idToken as the bearer subprotocol pair, because browsers can't set headers on a WebSocket handshake.
 
 #### HTTP Message Protocol
 
 **Client -> Server (POST) — text only:**
 ```json
-{"prompt": "Turn on the LED to rainbow mode", "userId": "user@example.com"}
+{"prompt": "Turn on the LED to rainbow mode"}
 ```
 
 **Client -> Server (POST) — with image attachments:**
 ```json
 {
   "prompt": "describe this dashboard",
-  "userId": "user@example.com",
   "images": [
     {"mediaType": "image/png",  "data": "<base64>"},
     {"mediaType": "image/jpeg", "data": "<base64>"}
@@ -681,8 +745,8 @@ render without horizontal clipping. See §9.11 for the full design.
 
 - **Auth tokens**: Managed by Cognito SDK in `localStorage`. Auto-refreshed.
 - **Chat history**: Held in React state (not persisted). Refreshing the page clears chat history.
-- **Session ID**: Fixed per user, derived from `cognito:sub` UUID. Sent via `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header. Same user always gets the same runtime session.
-- **User ID**: User's email extracted from JWT and sent in the POST body as `userId`. Used for per-user skill loading, model selection, and session tracking.
+- **Session ID**: Random per page load (`user-session-<crypto.randomUUID()>`, §8.9), reused for that login's text, voice, warmup and side-panel calls. Sent via `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header.
+- **User ID**: Read by the runtime from the verified idToken (email, else `sub`); the chatbot no longer sends one. Used for per-user skill loading, model selection, memory and session tracking.
 - **AgentCore Memory**: Provides conversation persistence across sessions via semantic, summary, user preference, and episodic extraction strategies.
 
 ---
@@ -785,7 +849,7 @@ def get_memory_session_manager(session_id, actor_id):
 - **Short-term**: Conversation messages stored automatically per session via `AgentCoreMemorySessionManager`
 - **Long-term**: Strategies extract facts, preferences, summaries and completed episodes asynchronously and make them available as context in future sessions
 - **Retrieval**: Each namespace has configurable `top_k` and `relevance_score` thresholds for context injection
-- **Session/Actor IDs**: Derived from AgentCore Runtime request context (`session_id`, `x-amzn-bedrock-agentcore-runtime-user-id` header)
+- **Session/Actor IDs**: `session_id` from the AgentCore Runtime request context; `actor_id` from the verified idToken (`agent/caller.py`: email, else `sub`), never from the request body
 - **Actor ID sanitization**: AgentCore Memory requires actor IDs matching `[a-zA-Z0-9][a-zA-Z0-9-_/]*`. Since Cognito emails contain `@` and `.`, `_sanitize_actor_id()` replaces invalid characters with `_` (e.g., `user@example.com` → `user_example_com`).
 - **Env var**: `MEMORY_SMARTHOMEMEMORY_ID` is auto-set by the `agentcore` CLI on deploy (follows `MEMORY_<NAME>_ID` convention)
 
@@ -801,7 +865,8 @@ Strands Agent (MCP Client)
 AgentCore Gateway (MCP Server)
     URL: https://{gateway-id}.gateway.bedrock-agentcore.{region}.amazonaws.com/mcp
     Auth: CUSTOM_JWT (Cognito — user JWT forwarded by agent for per-user policy)
-    Policy Engine: SmartHomeUserPermissions (ENFORCE mode, Cedar permit policies)
+    Policy Engine: SmartHomeUserPermissions (ENFORCE mode, Cedar permit policies,
+                   plus a user_id-binding forbid per per-user tool)
     |
     | Lambda Target (if permitted by policy)
     v
@@ -816,12 +881,22 @@ The MCP protocol allows the agent to dynamically discover available tools (devic
 
 #### Tool-argument wrapping for per-user scoping
 
-Some backend tools need the caller's identity (KB retrieval, device control, device discovery). AgentCore Gateway's `client_context.custom` does **not** forward the caller's JWT claims to Lambda targets — it only passes Gateway metadata (`bedrockAgentCoreToolName`, target/gateway IDs). So the agent wraps these MCP tools with a thin Strands `@tool` on the client side:
+Some backend tools need the caller's identity (KB retrieval, device control, device discovery, device state and sensor history). AgentCore Gateway's `client_context.custom` does **not** forward the caller's JWT claims to Lambda targets — it only passes Gateway metadata (`bedrockAgentCoreToolName`, target/gateway IDs). So the agent wraps these MCP tools with a thin Strands `@tool` on the client side, and the Gateway checks the value it was given:
 
-1. The agent decodes the user's `sub` from the runtime-validated idToken once per invocation.
-2. For `query_knowledge_base`, `control_device`, and `discover_devices`, it replaces the raw MCP tool with a wrapper of the same short name. The wrapper calls `mcp_client.call_tool_sync(name=<prefixed MCP tool name>)` and injects `user_id=<sub>` into the arguments.
+1. The agent takes the user's `sub` and email from the verified idToken (`agent/caller.py`) once per invocation.
+2. For `control_device`, `discover_devices`, `query_device_state`, `query_sensor_history` (partitioned by `sub`) and `query_knowledge_base` (partitioned by email), it replaces the raw MCP tool with a wrapper of the same short name (`scoped_suffixes` in `agent/agent.py`). The wrapper calls `mcp_client.call_tool_sync(name=<prefixed MCP tool name>)` and injects `user_id` into the arguments.
 3. The LLM sees only the short name and the non-identity arguments. Whatever it tries to pass as `user_id` is overwritten by the wrapper before the Lambda call. Prompt-injection attacks can't escalate to another user's scope.
-4. The Lambda refuses any request that arrives without a `user_id` argument, so requests that bypass the wrapper fail fast.
+4. **The Gateway binds the argument to the caller in Cedar** (`scripts/tool_binding.py`). Steps 1-3 stop the *model* from naming another user; they did not stop a *user*: anyone in the pool with a valid idToken and a tool permit could call the Gateway's MCP endpoint directly with someone else's `sub`, and the Lambda would believe it, because the permit names the tool, not the argument. Each per-user tool now also carries one forbid, which wins over any permit:
+
+   ```cedar
+   forbid(principal is AgentCore::OAuthUser, action == <tool>, resource == <gateway>)
+   unless { context.input has user_id && context.input.user_id == principal.id };
+   ```
+
+   For `query_knowledge_base` the condition is `principal.hasTag("email") && context.input has user_id && context.input.user_id == principal.getTag("email")`. Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email denied with `Policy evaluation denied due to UserIdBinding_<tool>`. Engine overhead measured at about 45 ms per call.
+5. The Lambda refuses any request that arrives without a `user_id` argument, so requests that bypass the wrapper fail fast.
+
+Two facts the binding depends on, both found by deploying it. **`user_id` must be declared** in the tool's gateway `inputSchema`: Cedar cannot see an undeclared argument, so the policy is ACTIVE and denies every call, the caller's own included, while the Lambda still receives the argument. The schemas used to leave `user_id` out on purpose, so that no model would see a field to fill in; they now declare it (described as platform-set), and the model still never sees it, because the text path wraps these tools, the voice path strips it from the specs (`voice_session._strip_user_id_from_spec`) and the sub-agents' `tools.py` signatures are AST-checked to have none. **The `has` guard is mandatory**: without it `CreatePolicy` fails ("unable to guarantee safety of access to optional attribute"). The rollout was LOG_ONLY first, then ACTIVE; `setup-agentcore.py --only-tool-binding [--log-only]` re-applies it (schemas first, then the forbids). A full setup applies it too, but it needs the policy engine, which the first tool grant attaches; on a brand-new deployment with no user yet the setup prints a loud warning instead, and `--only-tool-binding` must be run after the first sign-up.
 
 Tool suffixes to wrap are matched against both the bare name and the `<TargetName>___<suffix>` Gateway-prefixed form.
 
@@ -914,13 +989,14 @@ The following diagram shows the complete lifecycle of a single user request as i
                                     |
                                     v
                     +-------------------------------+
-                    |   BedrockAgentCoreApp          |
-                    |   (bedrock_agentcore)          |
+                    |   AgentCore Runtime edge       |
+                    |   + BedrockAgentCoreApp        |
                     |                               |
-                    |   1. JWT validation (Cognito)  |
-                    |   2. Extract request context:  |
+                    |   1. CUSTOM_JWT validation     |
+                    |      (Cognito User Pool)       |
+                    |   2. Request context:          |
                     |      - session_id              |
-                    |      - actor_id (from header)  |
+                    |      - Authorization header    |
                     +---------------+---------------+
                                     |
                                     v
@@ -928,9 +1004,11 @@ The following diagram shows the complete lifecycle of a single user request as i
                     |   handle_invocation()          |
                     |   @app.entrypoint              |
                     |                               |
-                    |   3. Parse prompt from payload  |
-                    |   4. Extract session_id,        |
-                    |      actor_id from context      |
+                    |   3. caller.verified_caller(): |
+                    |      re-verify the token,      |
+                    |      actor_id = email or sub   |
+                    |   4. session_guard.claim(sub); |
+                    |      parse prompt from payload |
                     +---------------+---------------+
                                     |
                                     v
@@ -1297,9 +1375,14 @@ kept in `agent/model_provider.py` so re-adding it does not repeat the discovery:
 
 Each page load gets a **fresh runtime session ID** generated once in the chatbot (`chatbot/src/components/ChatInterface.tsx` — `loginSessionIdRef`). The same id is reused by warmup, text chat, voice, and browser-use for the whole login so they all land on the same AgentCore Runtime microVM (the post-login warmup heats that microVM, and subsequent chat turns skip the ~5s cold start). Refreshing or re-logging-in rotates the id.
 
-**Session ID format:** `user-session-{cognito-sub}-{Date.now()}` (set by the chatbot via the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header). The timestamp suffix scopes each AgentCore **Online Evaluation** batch to a single login's traces — without it, historical traces from previous days accumulate under the same `session.id` and a single broken Strands span poisons every subsequent evaluation with `AgentSpanMappingException: Failed to parse user_query`. Cross-session continuity is instead preserved by AgentCore Memory's long-term summaries (keyed on `actor_id = cognito sub`, not `session_id`), so STM resets per login but LTM carries context across logins.
+**Session ID format:** `user-session-<crypto.randomUUID()>` (set by the chatbot via the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header). A fresh id per login scopes each AgentCore **Online Evaluation** batch to a single login's traces — without it, historical traces from previous days accumulate under the same `session.id` and a single broken Strands span poisons every subsequent evaluation with `AgentSpanMappingException: Failed to parse user_query`. Cross-session continuity is instead preserved by AgentCore Memory's long-term summaries (keyed on `actor_id`, not `session_id`), so STM resets per login but LTM carries context across logins.
 
-**User identification:** The AgentCore Runtime strips the `X-Amzn-Bedrock-AgentCore-Runtime-User-Id` header before forwarding to the agent process. To work around this, the chatbot passes the user's email in the POST body as `userId`, and the agent reads it from `payload.get("userId")`.
+**Why random, and why the agent binds it.** Until 2026-10-02 the id was `user-session-{cognito-sub}-{Date.now()}`, guessable from a sub and a timestamp. That matters because **AgentCore does not tie a `runtimeSessionId` to a user**: measured on a CUSTOM_JWT runtime, user B's valid token could invoke, run commands in, and stop user A's session. The microVM, its process memory and its `/mnt/workspace` volume belong to the session id, so whoever knows the id is served from that workspace. Two defences:
+
+- `agent/session_guard.py` binds a session to the first verified `sub` that reaches it, in memory and in the marker file `/mnt/workspace/.session-owner` (the volume survives a stop/resume, the process does not). A second user on the same id is refused, on `/invocations` and on `/ws` alike.
+- The guard cannot protect `InvokeAgentRuntimeCommand`, which runs a shell in the microVM without entering our process. Only an unguessable id does, which is why the id is random and never shown to other users.
+
+**User identification:** The actor comes **only** from the verified idToken (`agent/caller.py`): its email, else its `sub`. The container reads the token from `Authorization`, which the runtime's CUSTOM_JWT authorizer has validated and the `requestHeaderAllowlist` lets through, and verifies it again (`agent/user_identity.py`, a copy of `shared/user_identity.py` held identical below its body anchor by `shared/tests/test_user_identity_parity.py`: JWKS signature, `iss`, `aud` in `COGNITO_APP_CLIENT_IDS`, `token_use == "id"`, `exp`), because a deploy that silently reverts the runtime to AWS_IAM would otherwise leave the container trusting any token. No verified token means the turn is refused; there is no shared default actor. A `userId` in the body is ignored and a mismatch is logged. Previously the agent read `payload.get("userId")` (the runtime strips `X-Amzn-Bedrock-AgentCore-Runtime-User-Id`), which let any signed-in user read another user's memory, skills and settings by naming their email, while the device tools stayed safe only because they took `sub` from the token.
 
 **Session tracking:** On each invocation, the agent records `{userId, sessionId, kind, lastActiveAt}` to a dedicated DynamoDB table (`smarthome-runtime-sessions`, PK `userId`, SK `sessionKey = "{kind}#{sessionId}"`). Each per-login session gets its own row — no overwrites — so the Admin Console's Sessions tab can render the full per-user history. The `kind` attribute is `text` for text-runtime rows (written by `agent._record_session`) and `voice` for the voice runtime (written by `voice_session._record_voice_session`); the UI's `Kind` column maps to the correct runtime ARN when stopping (`POST /sessions/{id}/stop?kind=text|voice`). This table is independent of the `smarthome-skills` table — runtime sessions and skill storage are unrelated concerns.
 
@@ -1342,7 +1425,7 @@ enumerated because the specialists' runtime ids belong to
 stack deploy per specialist redeploy, with a silently failing read until it
 happened.
 
-**Stop session:** The Admin Console calls the AgentCore `StopRuntimeSession` API from the browser using the admin's AWS credentials (obtained by exchanging the Cognito idToken for Identity Pool temporary credentials — the same SigV4 flow the chatbot uses for `/invocations` and `/ws`). `scripts/setup-agentcore.py` also invokes this API as a post-deploy step to invalidate any warm sessions so users pick up fresh code immediately instead of waiting for the idle timeout.
+**Stop session:** The Admin Console calls `POST /sessions/{id}/stop?kind=text|voice` on the admin API, which calls `StopRuntimeSession` **as the admin**: it forwards the caller's own bearer, already validated by API Gateway's Cognito authorizer (`cdk/lambda/admin-api/runtime_bearer.py`), because a CUSTOM_JWT runtime refuses the Lambda's own SigV4 ("Authorization method mismatch"). `scripts/setup-agentcore.py` also stops every recorded session as a post-deploy step, so users pick up fresh code immediately instead of waiting for the idle timeout; it signs in as the admin (`scripts/admin_credentials.py`) and uses that bearer for the same reason.
 
 ### 8.10 Agent System Prompts (Text & Voice)
 
@@ -1404,7 +1487,7 @@ Image turns use a dedicated path that bypasses the text model entirely: the runt
 
 ```
 POST /invocations
-  {"prompt": "...", "userId": "...",
+  {"prompt": "...",
    "images": [{"mediaType": "image/png", "data": "<base64>"}]}
               │
               ▼
@@ -1521,7 +1604,7 @@ Admin Console (React)                                AWS
                                                                     │
 Chatbot (text path)                                                 │
 ┌─────────────────────────────────────────────┐                    │
-│ ChatInterface → SigV4 POST                  │                    │
+│ ChatInterface → Bearer POST (idToken)       │                    │
 │   {gw-opt}/smarthome-control/invocations    │                    │
 │  (always, regardless of toggle state — the   │                    │
 │   gateway routes by gatewayFilter +          │                    │
@@ -1531,8 +1614,9 @@ Chatbot (text path)                                                 │
                    ▼                                                │
 ┌─────────────────────────────────────────────┐                    │
 │ Optimization Gateway  (NEW, dedicated)      │                    │
-│   smarthome-optimization-gateway-{id}        │                    │
-│   authorizerType=AWS_IAM                     │                    │
+│   smarthome-optimization-gw-jwt-{id}         │                    │
+│   authorizerType=CUSTOM_JWT                  │                    │
+│   targets JWT_PASSTHROUGH (user's bearer)    │                    │
 │   Targets:                                   │                    │
 │     smarthome-control   → endpoint "control" │                    │
 │     smarthome-treatment → endpoint "treatment"│                   │
@@ -1558,11 +1642,11 @@ Tools Gateway  (existing — UNCHANGED)
    recommendations + bundles still target this gateway via UpdateGatewayTarget.
 ```
 
-**Why a separate optimization gateway.** The tools gateway uses `CUSTOM_JWT` for per-user Cedar policy. The optimization gateway needs `AWS_IAM` because the chatbot signs `bedrock-agentcore` SigV4 (matches the runtime's existing IAM auth flow), and target-based A/B routing applies to that surface. Running both auth modes on one gateway isn't supported. Lifecycle isolation is the secondary win — tool integrations don't churn when an experiment starts or stops.
+**Why a separate optimization gateway.** Both gateways are now `CUSTOM_JWT`, so auth no longer forces the split; lifecycle isolation keeps it — tool integrations don't churn when an experiment starts or stops, and the A/B gateway's runtime targets would otherwise sit in the tools gateway's `tools/list` and Cedar action space. The optimization gateway was `AWS_IAM` while the runtime was (the chatbot SigV4-signed both). When the runtimes moved to CUSTOM_JWT, its `GATEWAY_IAM_ROLE` targets were refused ("Authorization method mismatch": a JWT runtime takes no SigV4), and a gateway's authorizer type cannot be changed in place (`ValidationException`). So the live gateway is a **new** one, `smarthome-optimization-gw-jwt`: `CUSTOM_JWT` with the runtimes' audience, targets `smarthome-control` / `smarthome-treatment` with `JWT_PASSTHROUGH`, so the user's bearer reaches whichever variant serves the turn. The old AWS_IAM `smarthome-optimization-gateway` is left in place because stopped A/B test records reference it, and nothing routes to it. Measured: `CreateABTest` accepts a CUSTOM_JWT gateway and splits traffic, with the user's bearer reaching both variants.
 
 **Why "always go through the gateway."** Single chatbot code path. The toggle's effect lives entirely server-side: when OFF the gateway routes 100 % to `smarthome-control`; when ON the gateway splits per the active A/B test. Steady-state cost: ~50 ms gateway hop in exchange for zero chatbot routing complexity.
 
-**Voice path is unchanged.** AgentCore Gateway proxies HTTP `/invocations` only, not WebSocket `/ws`. Voice mode keeps signing the existing `wss://bedrock-agentcore.{region}.amazonaws.com/runtimes/{voice-arn}/ws` URL directly to the voice runtime. Voice prompts stay editable from the Agent Prompt tab; they just can't participate in A/B traffic splitting.
+**Voice path is unchanged.** AgentCore Gateway proxies HTTP `/invocations` only, not WebSocket `/ws`. Voice mode keeps connecting to `wss://bedrock-agentcore.{region}.amazonaws.com/runtimes/{voice-arn}/ws` directly on the voice runtime. Voice prompts stay editable from the Agent Prompt tab; they just can't participate in A/B traffic splitting.
 
 **Five moving pieces.**
 
@@ -1573,7 +1657,7 @@ Tools Gateway  (existing — UNCHANGED)
    - `__opt_bundle_{arn}__` — configuration-bundle mirror (now tool_desc only).
    - `__opt_abtest_{id}__` — A/B test index row, including target-based fields (`routingMode`, `controlEndpoint`, `treatmentEndpoint`, `controlTarget`, `treatmentTarget`).
    - `__opt_routing_enabled__` — global A/B routing toggle. Deliberately NOT under the `__opt_abtest_` prefix to avoid collision with the `abtest` opt-row kind in `_query_opt_rows("__global__", "abtest")`.
-4. **Dedicated optimization gateway + runtime endpoints**, provisioned at deploy time by `setup-agentcore.py:_ensure_optimization_infra()`: 2 named runtime endpoints (`control`, `treatment`) on the existing smarthome runtime, both initially pinned to the latest version; the gateway with `authorizerType=AWS_IAM`; 2 AgentCore-runtime gateway targets (`smarthome-control`, `smarthome-treatment`); 2 per-endpoint online-eval configs (`smarthome_control_online_eval`, `smarthome_treatment_online_eval`) each scoring **6 builtin evaluators** — `Builtin.GoalSuccessRate` + `Builtin.Helpfulness` (defaults from the helper) plus `Builtin.Correctness`, `Builtin.InstructionFollowing`, `Builtin.ToolSelectionAccuracy`, `Builtin.Conciseness` (added operationally for richer A/B signal). 3 supporting IAM roles (`smarthome-abtest-execution-role`, `smarthome-optimization-gateway-role`, `smarthome-optimization-online-eval-role`). All steps idempotent.
+4. **Dedicated optimization gateway + runtime endpoints**, provisioned at deploy time by `setup-agentcore.py:_ensure_optimization_infra()`: 2 named runtime endpoints (`control`, `treatment`) on the existing smarthome runtime, both initially pinned to the latest version; the gateway `smarthome-optimization-gw-jwt` with `authorizerType=CUSTOM_JWT`; 2 AgentCore-runtime gateway targets (`smarthome-control`, `smarthome-treatment`, `JWT_PASSTHROUGH`); 2 per-endpoint online-eval configs (`smarthome_control_online_eval`, `smarthome_treatment_online_eval`) each scoring **6 builtin evaluators** — `Builtin.GoalSuccessRate` + `Builtin.Helpfulness` (defaults from the helper) plus `Builtin.Correctness`, `Builtin.InstructionFollowing`, `Builtin.ToolSelectionAccuracy`, `Builtin.Conciseness` (added operationally for richer A/B signal). 3 supporting IAM roles (`smarthome-abtest-execution-role`, `smarthome-optimization-gateway-role`, `smarthome-optimization-online-eval-role`). All steps idempotent.
 5. **No more runtime baggage hook for prompts.** `agent/bundle_config.py` is retained but text-prompt apply no longer creates a bundle; both endpoints simply read `__prompt_text__` at request time. The bundle path stays alive only for `tool_desc` (rollback snapshot — `UpdateGatewayTarget` is the actual mechanism, the bundle is a versioned record of the pre-apply tool-desc payload).
 
 **Dedicated `/optimization/*` REST subtree, one wildcard permission.** The CDK uses plain `apigw.Integration` (no auto-emitted `AWS::Lambda::Permission`) plus a single `addPermission` with `sourceArn=…/*/*/optimization/*`. Net policy growth: ~800 bytes total, flat regardless of how many methods we add — relevant because the admin Lambda's resource-based policy is already near the 20 KB cap.
@@ -1598,9 +1682,10 @@ Tools Gateway  (existing — UNCHANGED)
 - **A/B test names regex `[a-zA-Z][a-zA-Z0-9_]{0,47}`** — no hyphens. Auto-name uses `abtest_{agent_type}_{YYYYMMDD_HHMMSS}`.
 - **Online-eval config names same regex** — `smarthome_control_online_eval` / `smarthome_treatment_online_eval` (underscores, not hyphens).
 - **`components` for `CreateConfigurationBundle` is a dict, not a list.** Shape: `{component_arn: {"configuration": {...}}}`. The earlier list-of-dicts produced `ParamValidationError` at boto3.
-- **`CreateGatewayTarget` for AgentCore-runtime targets needs `credentialProviderConfigurations=[{credentialProviderType: "GATEWAY_IAM_ROLE"}]`.** Same shape as MCP Lambda targets — without it the call fails with "Credential provider configurations is not defined".
+- **`CreateGatewayTarget` for AgentCore-runtime targets needs `credentialProviderConfigurations`** — without it the call fails with "Credential provider configurations is not defined". It was `GATEWAY_IAM_ROLE` while the runtime was AWS_IAM; a CUSTOM_JWT runtime refuses the gateway's IAM role, so the targets are now `JWT_PASSTHROUGH`.
 - **Gateway `CreateGateway` returns immediately but the gateway is in `CREATING` state for ~10–30s.** Calling `CreateGatewayTarget` during that window 400s with "Cannot perform operation … when gateway is in CREATING status". The setup helper polls `get_gateway` until `status` leaves `CREATING`.
-- **Chatbot SigV4 against `https://{gw}.gateway.bedrock-agentcore…/{target}/invocations` requires `bedrock-agentcore:InvokeGateway`** on the Cognito auth role — `InvokeAgentRuntime` alone returns 403. The setup script now grants both actions on the optimization gateway ARN.
+- **No IAM grant for the chatbot any more.** Under the AWS_IAM gateway, chatbot SigV4 against `https://{gw}.gateway.bedrock-agentcore…/{target}/invocations` required `bedrock-agentcore:InvokeGateway` on the Cognito auth role (`InvokeAgentRuntime` alone returned 403). With the CUSTOM_JWT gateway the user's bearer is the credential, and the setup script now deletes the role's `AgentCoreOptimizationGatewayInvoke` inline policy so the grant cannot outlive the gateway it was for.
+- **A runtime version captures the inbound auth it was created under.** After the runtime moved to CUSTOM_JWT, `control` / `treatment` endpoints pinned to AWS_IAM-era versions could not be reached with a bearer, so both were repinned to the current JWT version. For a deployment provisioned before the change, `scripts/migrate-ab-gateway-to-jwt.py` (report by default, `--apply` to act; idempotent) does the one-time move: creates the new gateway and targets, repins the endpoints, points the admin Lambda's `OPTIMIZATION_GATEWAY_ID` / `_ARN` and the chatbot's `optimizationGatewayUrl` at it, and removes the old Cognito grant. Run it after the text runtime is on CUSTOM_JWT.
 - **Recommendation API needs the per-runtime log group**, not `aws/spans`. The IAM template in the official docs grants `logs:StartQuery,GetQueryResults,FilterLogEvents,GetLogEvents` on `arn:aws:logs:*:*:log-group:/aws/bedrock-agentcore/runtimes/*` (note the leading slash). The admin Lambda's `logs:StartQuery` resource list was extended to cover `/aws/bedrock-agentcore/runtimes/*` in addition to the legacy `aws/spans` ARN.
 - **Toggle-row SK collision.** Originally the toggle was stored at `__opt_abtest_enabled__`, which `_query_opt_rows("__global__","abtest")` matched as `begins_with(__opt_abtest_)` and surfaced as a phantom test. Renamed to `__opt_routing_enabled__`. Teardown deletes both old and new SKs for migration safety.
 
@@ -1630,12 +1715,12 @@ window.__CONFIG__ = {
   agentRuntimeArn: "arn:…runtime/smarthome_smarthome-…",  // kept for voice WSS
   voiceAgentRuntimeArn: "arn:…runtime/smarthomevoice_…",   // voice WSS direct
   optimizationGatewayUrl:                                   // NEW — text path
-    "https://smarthome-optimization-gateway-{id}.gateway.bedrock-agentcore.{region}.amazonaws.com",
+    "https://smarthome-optimization-gw-jwt-{id}.gateway.bedrock-agentcore.{region}.amazonaws.com",
   optimizationDefaultTarget: "smarthome-control",           // NEW
 };
 ```
 
-`chatbot/src/voice/sigv4.ts` exports `signedGatewayInvocationsFetch({gatewayUrl, targetName, …})` for the gateway path; `signedInvocationsFetch` is retained for the warmup ping (which warms the runtime microVM directly). `ChatInterface.tsx` picks the gateway helper when `optimizationGatewayUrl` is set, otherwise falls back to the runtime helper (transitional safety for old `config.js`).
+`chatbot/src/api/runtimeAuth.ts` exports `gatewayInvocationsFetch({gatewayUrl, targetName, idToken, …})` for the gateway path and `runtimeInvocationsFetch` for the runtime path (also used by the warmup ping, which warms the runtime microVM directly); both send `Authorization: Bearer <idToken>`. They replaced the SigV4 helpers in `chatbot/src/voice/sigv4.ts`. `ChatInterface.tsx` picks the gateway helper for `ab-targets` tenants when `optimizationGatewayUrl` is set, otherwise falls back to the runtime helper (transitional safety for old `config.js`).
 
 #### 8.12.1 Operating an A/B test — running playbook
 
@@ -1643,7 +1728,7 @@ The setup deploys the optimization infrastructure but stops short of producing *
 
 **1. The two endpoints start identical.** `setup-agentcore.py` creates both `control` and `treatment` runtime endpoints pinned to the same `agentRuntimeVersion` (whatever was current at deploy time). An A/B test against this state runs but every evaluator returns p≈1.0 because the variants are byte-identical. To produce a real signal: edit `agent.py` (e.g. change `SYSTEM_PROMPT`, `MODEL_ID`, or any code path), run `agentcore deploy` from `.agentcore-project/smarthome/` to get a new runtime version, then `UpdateAgentRuntimeEndpoint(endpointName="treatment", agentRuntimeVersion=<new>)` to repoint **only** treatment. Control stays on the old version. Revert the local `agent.py` afterward so future deploys don't accidentally promote the treatment prompt to baseline.
 
-**2. `agentcore deploy` resets several runtime fields**, then auto-bumps the version when you call `UpdateAgentRuntime` to restore them. Specifically, `environmentVariables`, `requestHeaderConfiguration` (the `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` allowlist), `protocolConfiguration`, `authorizerConfiguration`, and `filesystemConfigurations` are all stripped by `agentcore deploy` and must be reapplied via `update_agent_runtime`. Each `update_agent_runtime` call creates a **new** version, so the deploy → restore sequence produces v_N (deploy) and then v_{N+1} (restore). Pin treatment to v_{N+1}, since v_N is missing the env vars/header allowlist and would 401 against the gateway. The setup script handles this for the initial deploy via `_ensure_optimization_infra`; ad-hoc treatment redeploys must replay the same restore logic.
+**2. `agentcore deploy` resets several runtime fields**, then auto-bumps the version when you call `UpdateAgentRuntime` to restore them. Specifically, `environmentVariables`, `requestHeaderConfiguration` (the `Authorization` allowlist), `protocolConfiguration` and `filesystemConfigurations` are stripped by `agentcore deploy`, and `authorizerConfiguration` is rewritten from `agentcore.json` (which `setup-agentcore.py` now makes declare the CUSTOM_JWT authorizer; CLI 0.26 keeps it). All of them are reapplied by `scripts/restore-text-runtime-config.py`. Each `update_agent_runtime` call creates a **new** version, so the deploy → restore sequence produces v_N (deploy) and then v_{N+1} (restore). Pin treatment to v_{N+1}, since v_N is missing the env vars/header allowlist and its container would see no token. A version also captures the inbound auth it was created under, so a version from before the CUSTOM_JWT move cannot be reached with a bearer at all. The setup script handles this for the initial deploy via `_ensure_optimization_infra`; ad-hoc treatment redeploys must replay the same restore logic.
 
 **3. The DDB `__prompt_text__` row overrides the runtime's hardcoded `SYSTEM_PROMPT`.** Per §8.10, the agent reads `(__global__, __prompt_text__)` and `({user}, __prompt_text__)` at every invocation and concatenates them with the hardcoded constant. If a previous Apply Recommendation step wrote a `__global__` `__prompt_text__` row, **both** runtime versions read that row instead of their own baked-in prompt — meaning the A/B variants again behave identically regardless of which version each endpoint is pinned to. To isolate the runtime-version difference for an A/B test, delete the `__global__` `__prompt_text__` row (save its contents first if you want to restore later) before driving traffic. Alternatively, edit it so it carries instructions you want to test. Since the introduction of `ab-bundles` mode (§8.13), this row-deletion workaround is only needed for `ab-targets`-mode tests; bundles-mode tests leave it untouched.
 
@@ -1657,10 +1742,11 @@ The setup deploys the optimization infrastructure but stops short of producing *
 1. Lower sessionTimeoutMinutes on both eval configs (5 → 1):
      update_online_evaluation_config(rule.sessionConfig.sessionTimeoutMinutes=1)
 2. Edit agent.py SYSTEM_PROMPT (or MODEL_ID, or behavior) → treatment variant.
-3. Sync agent/ → .agentcore-project/smarthome/app/smarthome/, then
-   `agentcore deploy` from .agentcore-project/smarthome/. Note new version v_N.
-4. Snapshot runtime config; call update_agent_runtime to replay env vars +
-   requestHeaderConfiguration + filesystemConfigurations. New version v_{N+1}.
+3. Sync agent/ → .agentcore-project/smarthome/app/smarthome/ (sync-agent-code.py),
+   then `agentcore deploy` from .agentcore-project/smarthome/. Note new version v_N.
+4. restore-text-runtime-config.py: replays env vars, CUSTOM_JWT authorizer,
+   requestHeaderConfiguration + filesystemConfigurations, and reads the inbound
+   auth back. New version v_{N+1}.
 5. update_agent_runtime_endpoint(name=treatment, agentRuntimeVersion=v_{N+1}).
    Verify: control.liveVersion < treatment.liveVersion.
 6. Revert agent.py so the local source matches control behavior.
@@ -1691,14 +1777,18 @@ The setup deploys the optimization infrastructure but stops short of producing *
 
 Each tenant has an `entryEnvironment` selecting which AgentCore surface
 the chatbot connects to. Stored in DDB as
-`(__global__, __tenant_env_{email}__) → {mode, updatedAt, updatedBy}`.
+`(__global__, __tenant_env_{sub}__) → {mode, updatedAt, updatedBy}` — keyed by the
+user's Cognito sub like every per-user row, because users of different brands can
+share an email. The admin routes accept a sub, username or email and resolve it
+(an email several users share is refused with 409); the chatbot reads its own mode
+from `GET /sessions?action=tenant-env`, keyed by the token's `sub`.
 Missing row resolves to `default`.
 
 | Mode | Chatbot URL | Server-side prompt source | Per-user prompt | A/B dimension |
 |---|---|---|---|---|
-| `default` | runtime SigV4 (primary) | DDB additive (§8.10) | ✓ | None |
-| `ab-bundles` | runtime SigV4 (bundles runtime) | `BeforeModelCallEvent` hook reads bundle from baggage, bypasses DDB | ✗ (masked — UI confirms) | Global prompt text |
-| `ab-targets` | optimization gateway → control/treatment endpoints | DDB additive on each endpoint | ✓ | Runtime version (model + code + prompt) |
+| `default` | runtime, Bearer (primary) | DDB additive (§8.10) | ✓ | None |
+| `ab-bundles` | runtime, Bearer (bundles runtime) | `BeforeModelCallEvent` hook reads bundle from baggage, bypasses DDB | ✗ (masked — UI confirms) | Global prompt text |
+| `ab-targets` | optimization gateway, Bearer → control/treatment endpoints | DDB additive on each endpoint | ✓ | Runtime version (model + code + prompt) |
 
 **`smarthome_bundles` belongs to `ab-bundles`, not to `ab-targets`.** Worth
 stating explicitly because the name invites the opposite reading, and it has been
@@ -1716,12 +1806,16 @@ attribution split across the old and new names at the cutover. The accurate name
 would be `smarthome_promptbundle`; the cost of getting there is not worth paying
 for a name, so the documentation carries the correction instead.
 
-**Two runtimes, one image.** Primary runtime (`smarthome_smarthome-{id}`)
-and bundles runtime (`smarthome_bundles-{id}`) share an ECR image. The
+**Two runtimes, one artifact.** Primary runtime (`smarthome_smarthome-{id}`)
+and bundles runtime (`smarthome_bundles-{id}`) run the same CodeZip. The
 underscore in `smarthome_bundles` is mandatory — AgentCore's
 `agentRuntimeName` regex is `[a-zA-Z][a-zA-Z0-9_]{0,47}`, so hyphens 400
 on `CreateAgentRuntime`. They differ only in the
-`ENABLE_BUNDLE_HOOK` env var: when `=1`, `agent.py:load_system_prompt`
+`ENABLE_BUNDLE_HOOK` env var, and `restore-text-runtime-config.py --bundles`
+re-mirrors the primary after a text deploy (same artifact, same inbound auth, env
+replaced so it is identical but for that var). Before that mode existed the bundles
+arm was found running a different CodeZip than the primary, so the two arms differed
+in code as well as in prompt source. `ENABLE_BUNDLE_HOOK`: when `=1`, `agent.py:load_system_prompt`
 returns None (no DDB) and `create_agent` registers a Strands
 `BeforeModelCallEvent` hook that reads the W3C `baggage` header and
 overrides `system_prompt` on each model call. When unset, DDB additive
@@ -1775,8 +1869,12 @@ The system deploys as two CloudFormation stacks:
 ```
 Cognito User Pool
   +-> User Pool Client + Domain
-  +-> Identity Pool + Auth/Unauth IAM Roles
+  +-> Identity Pool (authenticated only) + Auth IAM Role
+  |     (principal tag usersub = sub; MQTT scoped to smarthome/<usersub>/*)
   +-> Admin Group (for skill management access)
+  +-> Platform admin: password generated by Secrets Manager (smarthome/admin-password,
+        dedicated KMS key with rotation); the admin-bootstrap custom resource
+        creates the user if missing and sets that password on Create and Update
 
 IoT Endpoint (Custom Resource)
   +-> iot-control Lambda (env: IOT_ENDPOINT) — validates & publishes MQTT commands
@@ -1820,10 +1918,12 @@ AgentCore Gateway (MCP Server)
 AgentCore Runtime
   +-> CodeZip (Python 3.14, agent code from S3)
   +-> BedrockAgentCoreApp (Strands Agent)
-  +-> Auth: AWS_IAM (SigV4; agentcore.json carries no JWT authorizer)
-  +-> requestHeaderAllowlist: ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken"]
-  |     (carries the user idToken to the agent; `Authorization` cannot be allowlisted under AWS_IAM)
-  +-> Env: AGENTCORE_GATEWAY_{NAME}_URL, MEMORY_SMARTHOMEMEMORY_ID, MODEL_ID, SKILLS_TABLE_NAME
+  +-> Auth: CUSTOM_JWT (discoveryUrl = the User Pool, allowedAudience = the app
+  |     client ids); declared in agentcore.json and re-applied after deploy
+  +-> requestHeaderAllowlist: ["Authorization"]
+  |     (the verified user idToken reaches the container; without it the edge consumes it)
+  +-> Env: AGENTCORE_GATEWAY_{NAME}_URL, MEMORY_SMARTHOMEMEMORY_ID, MODEL_ID, SKILLS_TABLE_NAME,
+        COGNITO_USER_POOL_ID + COGNITO_APP_CLIENT_IDS (the container's own token check)
 
 AgentCore Memory (managed by agentcore CLI: `agentcore add memory`)
   +-> SEMANTIC strategy (fact extraction)
@@ -1853,10 +1953,11 @@ The `agentcore` CLI solves both by using its own CDK stack with the native `AWS:
 - `--outbound-auth` is not applicable for `lambda-function-arn` targets (Lambda targets don't need credential provider config)
 - Agent code must include `pyproject.toml` for the CLI to package it as CodeZip
 - Gateway `authorizerType` cannot be changed after creation — must delete and recreate the CloudFormation stack
-- Gateway auth should be `CUSTOM_JWT` for per-user tool control. The runtime is `AWS_IAM` (SigV4) because CUSTOM_JWT on the Runtime's `/ws` endpoint is not reliable today; the chatbot forwards the idToken in the custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` (allowlisted via `requestHeaderAllowlist` in `UpdateAgentRuntime`), and the agent re-wraps it as `Bearer` on the gateway MCP client. `Authorization` **cannot** be allowlisted under AWS_IAM — `UpdateAgentRuntime` rejects it.
+- Gateway and runtime are both `CUSTOM_JWT`. The runtime was `AWS_IAM` (SigV4) until 2026-10-02, chosen when CUSTOM_JWT on `/ws` failed at the edge with HTTP 424; re-measured on platform V2, JWT works for `/invocations` and `/ws` alike (the browser WebSocket sends the token as the `base64UrlBearerAuthorization` subprotocol pair), the 424 did not reproduce, and new-session handshake latency equals SigV4's (~2.1–2.6s). The authorizer uses `allowedAudience`, not `allowedClients`: an idToken carries the app client in `aud` and no `client_id`, and with both set every token fails. `requestHeaderAllowlist` is `["Authorization"]`, which AWS_IAM refused and CUSTOM_JWT needs: without it the edge consumes the header and the container sees no identity. Under CUSTOM_JWT, SigV4 is refused on **every** runtime operation ("Authorization method mismatch"), `InvokeAgentRuntimeCommand` and `StopRuntimeSession` included, so every caller (browser, admin API, scripts) uses a bearer.
 - The `agentcore` CLI sets gateway URL env vars as `AGENTCORE_GATEWAY_{GATEWAYNAME}_URL` (not `AGENTCORE_GATEWAY_URL`); agent code must auto-detect the pattern
-- `agentcore deploy` drops custom `environmentVariables` set in `agentcore.json` — must patch them post-deploy via `update_agent_runtime` boto3 API (requires passing `agentRuntimeArtifact`, `roleArn`, `networkConfiguration`, and `authorizerConfiguration` alongside). CLI-managed env vars like `MEMORY_<NAME>_ID` and `AGENTCORE_GATEWAY_<NAME>_URL` are preserved.
-- **`requestHeaderConfiguration` round-trip pitfall.** `get_agent_runtime` returns the allowlist as the top-level field `requestHeaderAllowlist`, but `update_agent_runtime` expects it nested under `requestHeaderConfiguration={"requestHeaderAllowlist": [...]}`. A naïve round-trip that re-passes the top-level value **silently drops the allowlist**, which strips the custom auth header at the edge proxy → the agent sees `context.request_headers = None` → MCP gateway returns 401. Any helper that calls `UpdateAgentRuntime` (latency-probe nonce bumpers, welcome-message toggles, session redeploy helpers) must read from either location and always wrap back into the nested form. `scripts/restore-text-runtime-config.py` is the in-repo example of the correct pattern.
+- `agentcore deploy` drops custom `environmentVariables` set in `agentcore.json` — must patch them post-deploy via `update_agent_runtime`. CLI-managed env vars like `MEMORY_<NAME>_ID` and `AGENTCORE_GATEWAY_<NAME>_URL` are preserved.
+- **`UpdateAgentRuntime` is a full PUT: a field left out is cleared.** Three writers patch the end-user runtimes (`setup-agentcore.py`, `restore-text-runtime-config.py` in its three modes, and the A/B setup), and each used to list its own fields, which is how a runtime lost its header allowlist and its `/mnt/workspace` mount in changes that had nothing to do with either. `scripts/runtime_inbound.py` is now the single place that applies inbound auth: `update_runtime` passes back every field `GetAgentRuntime` returned that `UpdateAgentRuntime` accepts (read from the SDK's service model), applies only the overrides it was given, and `verify_inbound` reads the result back and **fails the deploy** unless the runtime is CUSTOM_JWT with `Authorization` allowlisted. A runtime that silently reverted to AWS_IAM is a deploy failure, not a quiet change of who is trusted.
+- **`requestHeaderConfiguration` round-trip pitfall.** `get_agent_runtime` returns the allowlist as the top-level field `requestHeaderAllowlist`, but `update_agent_runtime` expects it nested under `requestHeaderConfiguration={"requestHeaderAllowlist": [...]}`. A naïve round-trip that re-passes the top-level value **silently drops the allowlist**, which strips `Authorization` at the edge proxy → the agent sees no token → the turn is refused (under AWS_IAM the same drop showed as an MCP gateway 401). Any helper that calls `UpdateAgentRuntime` (latency-probe nonce bumpers, welcome-message toggles, session redeploy helpers) should go through `runtime_inbound.update_runtime` rather than rebuild the call.
 - `agentcore add memory --name <Name> --strategies SEMANTIC,SUMMARIZATION,USER_PREFERENCE,EPISODIC` adds memory as a project resource deployed via the same CFN stack; the CLI auto-sets `MEMORY_<NAME>_ID` env var on the runtime
 - ⚠️ **`.agentcore-project/smarthome/app/smarthome/` is a COPY of `agent/`, not a
   link, and `agentcore deploy` packages whatever is sitting in it.** Only
@@ -1872,12 +1973,28 @@ The `agentcore` CLI solves both by using its own CDK stack with the native `AWS:
   specialists ignoring a prompt (which had genuinely happened an hour earlier for a
   different reason), and prompt caching not working through AgentCore.
 
-  So an orchestrator change is three commands, not one: `sync-agent-code.py`,
-  `agentcore deploy`, `restore-text-runtime-config.py`. The exact sequence and the
-  manual diff check are in the admin manual
+  So an orchestrator change is not one command: `sync-agent-code.py`,
+  `agentcore deploy`, `restore-text-runtime-config.py`, then
+  `restore-text-runtime-config.py --bundles` (mirror the A/B bundles arm onto the
+  new artifact) and `--voice` (point the voice runtime at it). The exact sequence
+  and the manual diff check are in the admin manual
   [§2 (§2.5)](admin_manual_管理员使用手册.md#2-agent-代码快速部署);
   `sync-agent-code.py --check` exits 1 on a stale copy, so a deploy wrapper or CI
   can fail rather than ship one.
+- ⚠️ **Never run `agentcore deploy` in the voice project.** The voice runtime runs
+  the **text** runtime's CodeZip with entrypoint
+  `["opentelemetry-instrument", "voice_agent.py"]`, set by
+  `restore-text-runtime-config.py --voice`. It used to be deployed from its own CLI
+  project, and that went wrong twice without a sound: `sync-agent-code.py --voice`
+  named `.agentcore-project/smarthomevoice/`, a directory that does not exist (the
+  project lives under `.agentcore-project/voice-workdir/smarthomevoice/`), so the
+  voice copy had not been refreshed for months and was missing `a2a_groups`,
+  `memory_actor`, `skill_policy`, `model_provider` and more; and the newer CLI
+  rewrote that project's `agentcore.json` into `runtimes: []` plus a `harnesses`
+  entry, so a deploy there would no longer update the runtime and could remove it.
+  (The path is now fixed.) A full provision is the one exception: `setup-agentcore.py`
+  creates the voice runtime from a freshly created voice project, copied from
+  `agent/` at that moment; every later voice change goes through `--voice`.
 - ⚠️ **A warm container keeps running the old code.** Independent of the above: the
   runtime updated at 06:36 and a 06:38 turn still executed the previous version,
   showing zero cache activity on correctly deployed code. Force a **new**
@@ -1886,16 +2003,20 @@ The `agentcore` CLI solves both by using its own CDK stack with the native `AWS:
   reason; an ad-hoc `agentcore deploy` does not.
 - **`restore-text-runtime-config.py` is not optional.** `agentcore deploy` strips
   the A2A/table env vars, `protocolConfiguration`, the header allowlist and the
-  `/mnt/workspace` mount. Without the A2A vars the orchestrator registers **no**
-  `a2a_*` tools and answers every specialist question itself — silently. Measured
-  on real deploys during this work: 12 vars restored each time. The m2m vars
-  (`A2A_M2M_SECRET_ARN`, `A2A_COGNITO_*`) went away with the user-idToken model
-  (§9.13); the script's `env_wanted` is the current list, so check by name, not
-  by count.
+  `/mnt/workspace` mount, and puts the runtime back on AWS_IAM if `agentcore.json`
+  no longer declares the JWT authorizer. Without the A2A vars the orchestrator
+  registers **no** `a2a_*` tools and answers every specialist question itself —
+  silently; without the allowlist the container sees no token and refuses every
+  turn. Measured on real deploys during this work: 12 vars restored each time. The
+  m2m vars (`A2A_M2M_SECRET_ARN`, `A2A_COGNITO_*`) went away with the user-idToken
+  model (§9.13), and `COGNITO_USER_POOL_ID` / `COGNITO_APP_CLIENT_IDS` arrived with
+  the container's own token check; the script's `env_wanted` is the current list, so
+  check by name, not by count. Every mode reads the inbound auth back and exits
+  non-zero if it did not stick.
 
 ### 9.2 Deployment Architecture
 
-`deploy.sh` is a thin wrapper that runs 7 split scripts under `scripts/0[1-7]-*.sh` in order. Each split script is independently runnable and prints the AWS resources it creates at the top — handy for debugging or re-running a single step after a partial failure. The diagram below is what each step builds and why it is ordered that way; the operator procedures (minimal redeploy, the three commands a manual `agentcore deploy` needs) are in the admin manual [§2](admin_manual_管理员使用手册.md#2-agent-代码快速部署), and the end-to-end demo walkthrough is in [agentcore-deploy-runbook.md](agentcore-deploy-runbook.md).
+`deploy.sh` is a thin wrapper that runs 7 split scripts under `scripts/0[1-7]-*.sh` in order. Each split script is independently runnable and prints the AWS resources it creates at the top — handy for debugging or re-running a single step after a partial failure. The diagram below is what each step builds and why it is ordered that way; the operator procedures (minimal redeploy, the commands a manual `agentcore deploy` needs before and after it) are in the admin manual [§2](admin_manual_管理员使用手册.md#2-agent-代码快速部署), and the end-to-end demo walkthrough is in [agentcore-deploy-runbook.md](agentcore-deploy-runbook.md).
 
 ```
 deploy.sh (one-click wrapper)
@@ -1914,7 +2035,8 @@ deploy.sh (one-click wrapper)
     +---> [4/7] scripts/04-cdk-deploy.sh
     |           cdk deploy --all
     |           CloudFormation: SmartHomeAssistantStack
-    |           -> Cognito (User Pool, Identity Pool, admin group, admin user)
+    |           -> Cognito (User Pool, Identity Pool, admin group, admin user via
+    |              the admin-bootstrap custom resource; password in Secrets Manager)
     |           -> IoT Things + endpoint
     |           -> Lambda (iot-control, iot-discovery, iot-query, iot-history-ingest,
     |              nav-deeplink, admin-api, kb-query, user-init, pre-token,
@@ -1937,7 +2059,8 @@ deploy.sh (one-click wrapper)
     |           |
     |           +---> agentcore create --name smarthome --defaults
     |           +---> Replace default agent code with agent/
-    |           |     Patch agentcore.json (entrypoint, env vars; no JWT authorizer -> AWS_IAM)
+    |           |     Patch agentcore.json (entrypoint, env vars, CUSTOM_JWT authorizer +
+    |           |     Authorization allowlist, so a later `agentcore deploy` keeps them)
     |           |     Seed aws-targets.json (required for CLI deploy)
     |           +---> agentcore add memory --name SmartHomeMemory
     |           |     --strategies SEMANTIC,SUMMARIZATION,USER_PREFERENCE,EPISODIC
@@ -1961,10 +2084,17 @@ deploy.sh (one-click wrapper)
     |           +---> Fetch resource IDs (from CFN stack outputs)
     |           +---> Initialize KB (S3 Vector bucket + index, Bedrock KB, S3 data source,
     |           |     default __shared__/ + admin@/ folders)
-    |           +---> Patch runtime env vars (MODEL_ID, AWS_REGION, SKILLS_TABLE_NAME)
-    |           +---> Patch runtime: AWS_IAM auth + requestHeaderAllowlist:
-    |           |     ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken"]
-    |           |     (carries the user idToken to the agent for gateway auth)
+    |           +---> Patch runtime env vars (MODEL_ID, AWS_REGION, SKILLS_TABLE_NAME,
+    |           |     COGNITO_USER_POOL_ID, COGNITO_APP_CLIENT_IDS)
+    |           +---> Patch runtime via runtime_inbound.update_runtime: CUSTOM_JWT
+    |           |     (allowedAudience = app clients) + requestHeaderAllowlist
+    |           |     ["Authorization"]; verify_inbound reads it back, fails if not
+    |           +---> Same for the voice and bundles runtimes; stop recorded sessions
+    |           |     (signed in as the admin, bearer: SigV4 is refused)
+    |           +---> Optimization gateway smarthome-optimization-gw-jwt (CUSTOM_JWT,
+    |           |     JWT_PASSTHROUGH targets) + control/treatment endpoints
+    |           +---> Declare user_id on per-user tool schemas, then the Cedar
+    |           |     UserIdBinding_* forbids (needs the policy engine; warns if absent)
     |           +---> Patch admin Lambda env vars (AGENT_RUNTIME_ARN, GATEWAY_ID,
     |           |     SKILL_FILES_BUCKET, COGNITO_USER_POOL_ID)
     |           +---> Patch user-init Lambda env vars (GATEWAY_ID, KB_DOCS_BUCKET)
@@ -1998,7 +2128,7 @@ Cold start is shorter, not gone: a first turn still waits about 3s for the sessi
 
 - An `UpdateAgentRuntime` that omits `platformVersion` keeps the current one. So `agentcore deploy`, `restore-text-runtime-config.py` and the setup script's env patches all leave V2 alone.
 - A fresh provision does not, so `06-deploy-agentcore.sh` runs the script after `setup-agentcore.py` (text, voice, bundles). `a2a-agent-registry/deploy.py` declares `PLATFORM_VERSION` in its post-deploy patch for the specialists. The bundles runtime is created on the primary's platform so the two A/B arms differ only in `ENABLE_BUNDLE_HOOK`.
-- `platformVersion` is recorded per runtime **version**. The `control` (v212) and `treatment` (v217) endpoints of the text runtime are pinned to versions that predate V2 and still run V1. A V2 copy of old code cannot be made without moving `DEFAULT`, because every update becomes the new `DEFAULT`. Both arms are V1, so an experiment across them is still like for like.
+- `platformVersion` is recorded per runtime **version**, and so is the inbound auth. The `control` (v212) and `treatment` (v217) endpoints of the text runtime were pinned to versions that predated V2 and ran V1; on 2026-10-02 both were repinned to the current version, because those were also AWS_IAM-era versions that a bearer cannot reach (§8.12). A V2 copy of old code cannot be made without moving `DEFAULT`, because every update becomes the new `DEFAULT`. Both arms are now on the same version and platform, so an experiment across them is still like for like until treatment is moved.
 
 **Limits that now bite.** A V2 update takes 4-5 minutes to go READY (measured 244-274s, against seconds on V1), and a second update on the same runtime before then fails with `ConflictException`. The env cap is 1.5 KB for CodeZip (V1: 4 KB). The largest runtime here is bundles at about 1.0 KB of JSON, so this is the cap a new env var will hit first. The container must report healthy within 120s of start; the import takes 2-4s.
 
@@ -2013,7 +2143,7 @@ Keep it that way. A value that must differ per session (ids, timestamps, credent
 
 **One platform-level effect, measured and harmless here.** ADOT's X-Ray id generator draws from Python's `random`, and every restored VM replays the same sequence. In the first 20 V2 sessions the same span id appeared in 18 different traces. Trace ids are unaffected: the platform passes trace context in (every root `POST /invocations` span has a `parentSpanId`), so no trace id and no `(traceId, spanId)` pair was shared between sessions, and nothing in this repo joins telemetry on the span id alone. A trace started locally, without the incoming context (for example, on a thread that does not inherit it), would get colliding trace ids.
 
-**A race V2 made visible.** The chatbot's login `__warmup__` and the side panel's Files listing (`InvokeAgentRuntimeCommand`) hit the same brand-new session id at the same moment. On V2 the loser gets `409 RetryableConflictException: Session operation in progress, please retry` immediately. On V1 the same race returned 424 after about 5.5s, 4 times out of 4, so the warmup was already being lost. The refusal comes before the container is entered, so both callers now repeat the call: `doSignedPost` (warmup and chat turns) and the Files listing. They go through `chatbot/src/api/sessionConflict.ts`, which waits 0.5, 1, 2, 4 and 8s between attempts. The budget has to outlast a session create, measured at up to ~12.6s, and the SDK's own retry of this error gives up in under a second. Only this one 409 is retried. Observed live after the change: a warmup that lost three times got `warmup_ok` on the fourth attempt about 6s after page load, and a Files listing that lost six times got through on the seventh.
+**A race V2 made visible.** The chatbot's login `__warmup__` and the side panel's Files listing (`InvokeAgentRuntimeCommand`) hit the same brand-new session id at the same moment. On V2 the loser gets `409 RetryableConflictException: Session operation in progress, please retry` immediately. On V1 the same race returned 424 after about 5.5s, 4 times out of 4, so the warmup was already being lost. The refusal comes before the container is entered, so both callers now repeat the call: `bearerPost` in `chatbot/src/api/runtimeAuth.ts` (warmup and chat turns; it was `doSignedPost` while the calls were SigV4) and the Files listing. They go through `chatbot/src/api/sessionConflict.ts`, which waits 0.5, 1, 2, 4 and 8s between attempts. The budget has to outlast a session create, measured at up to ~12.6s, and the SDK's own retry of this error gives up in under a second. Only this one 409 is retried. Observed live after the change: a warmup that lost three times got `warmup_ok` on the fourth attempt about 6s after page load, and a Files listing that lost six times got through on the seventh.
 
 ### 9.3 Runtime Configuration Injection
 
@@ -2111,7 +2241,9 @@ admin-console/
 
 **Key Features:**
 
-- **Admin role gate**: After Cognito login, decodes the JWT `cognito:groups` claim. Users not in the `admin` group see a Cloudscape `Alert` "Access Denied" page — which also links to the chatbot, so a self-registered user isn't left at a dead end (see below).
+- **Admin role gate**: After Cognito login, decodes the JWT `cognito:groups` claim. Users not in the `admin` group see a Cloudscape `Alert` "Access Denied" page — which also links to the chatbot, so a self-registered user isn't left at a dead end (see below). The admin API enforces the same rule server-side on **exact** group names (`caller_groups` in `cdk/lambda/admin-api/index.py`, which splits the flattened claim). It used to test `"admin" in groups` on the raw claim string, a substring match that any group whose name merely contained "admin" would have passed as platform admin.
+- **Runtime calls act as the signed-in admin.** The runtimes are `CUSTOM_JWT` and refuse SigV4, so the Remote Shell (`InvokeAgentRuntimeCommand`, §9.10) uses the same bearer middleware as the chatbot with the admin's idToken (`admin-console/src/api/agentcoreCommand.ts`), and Stop goes through the admin API, which forwards the admin's bearer to `StopRuntimeSession` (§8.9).
+- **The first admin's password is generated.** `admin@smarthome.local` gets a password generated by Secrets Manager (`smarthome/admin-password`, JSON `{username, password}`); fetch it from the Secrets Manager console or with `aws secretsmanager get-secret-value --secret-id smarthome/admin-password` when signing in for the first time. It used to be a literal in the stack and the `AdminPassword` output, so every deployment of this reference solution shipped the same working admin credential in its template, its `cdk-outputs.json` and its deploy log.
 - **Self-service registration**: The login page has three modes — sign in, sign up, confirm. The pool sets `UsernameAttributes: ["email"]`, so the email *is* the username (no separate username field, unlike the chatbot's older form), and `email` being in `AutoVerifiedAttributes` means Cognito emails a 6-digit code; `resendConfirmationCode` covers a lost email. Both the sign-up and confirm forms carry an info Alert stating that registering does **not** grant console access — the account needs the `admin` group, and until then the chatbot is the usable surface. Without that notice, a new user's first experience is an unexplained "Access Denied".
 - **AWS-Console-style side navigation** with four collapsible sections (Discover / Build / Deploy / Assess) plus a Docs link. This replaces the previous top tab-bar layout and matches the AWS Console's IA.
 - **Light/Dark theme toggle** in the top-right, persisted to `localStorage` under `admin.theme`. Initial paint honors `prefers-color-scheme` on first visit.
@@ -2373,7 +2505,21 @@ permit(
 };
 ```
 
-**Key requirement for per-user control:** The gateway must use `CUSTOM_JWT` auth (Cognito). The runtime is `AWS_IAM` (see §9.7 rationale) so the user's idToken cannot travel as a literal `Authorization` header; instead the chatbot sends it in the custom allowlisted header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` and the agent re-wraps it as `Bearer` on the gateway MCP client, enabling Cedar to evaluate `principal.id` from the JWT `sub` claim.
+**Key requirement for per-user control:** The gateway must use `CUSTOM_JWT` auth (Cognito). The runtime is `CUSTOM_JWT` too, so the user's idToken arrives in the container as the verified `Authorization` header and the agent forwards that same token as `Bearer` on the gateway MCP client, enabling Cedar to evaluate `principal.id` from the JWT `sub` claim. (Under the runtime's former AWS_IAM auth, `Authorization` could not be allowlisted and the token travelled in the custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`.)
+
+**The permit names the tool; a forbid binds the argument.** A permit says *which users may call `control_device`*, not *on whose devices*: the per-user Lambdas partition on a `user_id` argument, and a granted user calling the Gateway's MCP endpoint directly could pass someone else's `sub`. Each per-user tool therefore also has one `forbid` (`UserIdBinding_<tool>`, `scripts/tool_binding.py`), which wins over any permit and so composes with the per-user and global permits without touching them:
+
+```cedar
+forbid(
+  principal is AgentCore::OAuthUser,
+  action == AgentCore::Action::"SmartHomeDeviceControl___control_device",
+  resource == AgentCore::Gateway::"arn:aws:bedrock-agentcore:...:gateway/{id}"
+) unless {
+  context.input has user_id && context.input.user_id == principal.id
+};
+```
+
+`control_device`, `discover_devices`, `query_device_state` and `query_sensor_history` bind to `principal.id`; `query_knowledge_base` partitions by email and binds to `principal.hasTag("email") && … == principal.getTag("email")`. The forbid only works if the tool's gateway `inputSchema` **declares** `user_id` — undeclared, Cedar never sees the argument and the ACTIVE policy denies every call, the caller's own included (measured) — and the `has` guard is mandatory or `CreatePolicy` fails. Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email all denied with `Policy evaluation denied due to UserIdBinding_...`; about 45 ms of engine overhead per call. Rolled out `LOG_ONLY` first, then `ACTIVE`; re-apply with `setup-agentcore.py --only-tool-binding [--log-only]`. How the model is still kept from seeing `user_id` is in §8.3.
 
 **Cedar Schema (discovered via `StartPolicyGeneration`):**
 
@@ -2382,6 +2528,10 @@ permit(
 | Action | `AgentCore::Action::"{TargetName}___{toolName}"` | `AgentCore::Action::"SmartHomeDeviceControl___control_device"` |
 | Resource | `AgentCore::Gateway::"{gatewayArn}"` | `AgentCore::Gateway::"arn:aws:bedrock-agentcore:us-west-2:...:gateway/..."` |
 | Principal | `AgentCore::OAuthUser` or `AgentCore::IamEntity` | `principal.id == "78d153c0-7011-704b-fb6c-4e1a80cf55ce"` (Cognito sub) |
+| Principal claims | string **tags**, not attributes | `principal.hasTag("email") && principal.getTag("email") == "alice@example.com"`; `token_use` works the same way |
+| Tool arguments | `context.input.<field>`, only for fields the tool's `inputSchema` declares | `context.input has user_id && context.input.user_id == principal.id` |
+
+**Cedar can read JWT claims — as tags.** `cognito:groups` is readable as `principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"a2a-x\"*"`. The tag value is the claim as compact JSON text, so quote the group name inside the pattern to tell `a2a-x` from `a2a-x.skill`. The attribute form (`principal.groups`) still fails, and that is all the 2026-08-15 probe tested; the conclusion drawn from it then, that Cedar cannot read `cognito:groups`, was wrong (§9.13.2).
 
 **Permission Save Flow:**
 
@@ -2733,7 +2883,7 @@ def query_knowledge_base(query: str) -> str:
 agent = create_agent(tools=non_kb_tools + [query_knowledge_base], ...)
 ```
 
-Identity chain: **Cognito JWT → AgentCore Runtime (verified `userId`) → `actor_id` (Python variable) → tool wrapper closure → `user_id` MCP parameter → kb-query Lambda → metadata filter**. The LLM cannot fabricate, omit, or alter the identity. If identity is unavailable, only `__shared__` documents are returned (safe default). The Gateway's CUSTOM_JWT + Cedar policy provides an additional layer ensuring only authenticated users can invoke the tool.
+Identity chain: **Cognito JWT → AgentCore Runtime (CUSTOM_JWT) → `agent/caller.py` (re-verified; `actor_id` = the token's email) → tool wrapper closure → `user_id` MCP parameter → Gateway Cedar (`user_id` must equal the token's `email` tag) → kb-query Lambda → metadata filter**. The LLM cannot fabricate, omit, or alter the identity, and since the Cedar binding (§9.5) neither can a user calling the Gateway directly. A turn without a verified token is refused before any tool runs; at the Lambda, a call with no identity still returns only `__shared__` documents (safe default).
 
 **DynamoDB Schema:**
 
@@ -2770,8 +2920,10 @@ The `setup-agentcore.py` script handles one-time KB setup:
 5. Stores KB config in DynamoDB.
 6. Creates default S3 folders (`__shared__/`, `admin@smarthome.local/`).
 7. Registers `kb-query` Lambda as an AgentCore Gateway target.
-8. Post-deploy: patches Gateway target with inline tool schema (includes
-   `user_id` parameter) to bypass S3 schema caching.
+8. Post-deploy: patches Gateway target with inline tool schema to bypass S3
+   schema caching. The schema declares `user_id` (described as platform-set)
+   because the Cedar binding can only read a declared argument; the model never
+   sees it (§8.3).
 
 **Admin API Endpoints (consolidated under `GET/POST /knowledge-bases`):**
 
@@ -2792,10 +2944,18 @@ Amazon Nova Sonic (`amazon.nova-2-sonic-v1:0`) via a dedicated AgentCore Runtime
 
 **Two runtimes, one agent codebase.** Voice runs on `smarthomevoice`, a second
 AgentCore Runtime dedicated to the `/ws` path; text chat continues on the
-original `smarthome` runtime's `/invocations`. Both runtimes package the same
-`agent/` directory but use different entrypoints (`agent.py` for text,
+original `smarthome` runtime's `/invocations`. Both runtimes run the same
+`agent/` package with different entrypoints (`agent.py` for text,
 `voice_agent.py` for voice) and share DynamoDB helpers via a plain module
-import. Motivation, tradeoffs, and per-runtime configuration matrix live in
+import. Since 2026-10-02 they literally share one artifact: the voice runtime runs
+the **text** runtime's CodeZip with entrypoint
+`["opentelemetry-instrument", "voice_agent.py"]`, set by
+`scripts/restore-text-runtime-config.py --voice`. It used to be deployed from its
+own CLI project, whose copy of `agent/` had silently not been refreshed for months
+(`sync-agent-code.py --voice` named a directory that does not exist) and whose
+`agentcore.json` the newer CLI rewrote into a `harnesses` entry, so a deploy there
+would not update the runtime and could remove it. **Never run `agentcore deploy` in
+the voice project** (§9.1). Motivation, tradeoffs, and per-runtime configuration matrix live in
 `docs/superpowers/specs/2026-04-23-voice-agent-split-design.md` — the short
 version is: the login-time warmup ping now reliably heats the `strands.bidi`
 import chain on the voice container, and the two runtimes can scale / redeploy
@@ -2814,8 +2974,8 @@ the voice path writes `kind="voice"`. Redeploy-time session invalidation
 (`setup-agentcore.py`) and admin stop-session both filter by `kind` to pick
 the correct runtime ARN.
 
-**Login warmup fans out to both runtimes.** The chatbot fetches Cognito /
-Identity Pool creds once, then issues two parallel SigV4-signed
+**Login warmup fans out to both runtimes.** The chatbot reads the idToken once,
+then issues two parallel bearer-authenticated
 `POST /invocations {"prompt":"__warmup__"}` requests — one per runtime ARN.
 Each runtime short-circuits the warmup without invoking its LLM, so the cost
 is ~50ms per request but heats the Python process (imports, boto3 clients).
@@ -2823,37 +2983,45 @@ is ~50ms per request but heats the Python process (imports, boto3 clients).
 `strands.experimental.bidi.*` and `MCPClient` so the warmup request itself
 triggers the heavy import chain.
 
-**Runtime authorizer: AWS_IAM (SigV4).** The CUSTOM_JWT path on `/ws` is
-broken at the runtime's edge (handshake rejected with HTTP 424; confirmed
-identical container accepts locally). SigV4 works reliably, so the browser
-signs both `/invocations` and `/ws` with temporary credentials obtained by
-exchanging the user's Cognito idToken for the authenticated Identity Pool
-role. The text path uses the same signing flow as voice; there is no longer
-a separate JWT Bearer code path.
+**Runtime authorizer: CUSTOM_JWT.** The voice runtime has the same inbound auth
+as the text runtime: `customJWTAuthorizer` with `discoveryUrl` = the User Pool and
+`allowedAudience` = the app client ids, and `requestHeaderAllowlist = ["Authorization"]`.
+A browser cannot set headers on a WebSocket upgrade, so the chatbot passes the
+idToken as the subprotocol pair
+`["base64UrlBearerAuthorization.<base64url token>", "base64UrlBearerAuthorization"]`
+(`chatbot/src/api/wsBearer.ts`), and the edge hands it to the container as
+`Authorization`. The runtime was AWS_IAM until 2026-10-02, chosen when the
+CUSTOM_JWT handshake on `/ws` was rejected at the edge with HTTP 424; re-measured on
+platform V2 (including from a real Chromium) the 424 did not reproduce, and the
+new-session handshake latency is the same as SigV4's (~2.1–2.6s).
 
 **Architecture:**
 
 ```
 Browser (chatbot, logged-in user)
     |  1. Cognito User Pool login -> idToken
-    |  2. fromCognitoIdentityPool({ logins: { <userPool>: idToken } })
-    |     -> temporary AWS creds (authenticated role)
     |
-    |  3. Warmup ping: POST /invocations {"prompt":"__warmup__"}   [SigV4]
+    |  2. Warmup ping: POST /invocations {"prompt":"__warmup__"}   [Bearer]
     |
-    |  4. Voice toggle on: getUserMedia -> AudioWorklet (16 kHz Int16 PCM)
-    |     presign wss:// URL with SigV4 (5 min TTL)
-    |     browser WebSocket(url) — credentials in query string
+    |  3. Voice toggle on: getUserMedia -> AudioWorklet (16 kHz Int16 PCM)
+    |     refresh the idToken if it expires within 2 minutes
+    |     new WebSocket(wss://.../ws?qualifier=DEFAULT&<session-id>,
+    |       ["base64UrlBearerAuthorization.<b64url idToken>",
+    |        "base64UrlBearerAuthorization"])
     v
-AgentCore Runtime /ws  (AWS_IAM)
+AgentCore Runtime /ws  (CUSTOM_JWT; edge validates the token, passes it on
+                        as Authorization)
     v
 BedrockAgentCoreApp (Starlette-based, uvicorn+websockets)
     @app.entrypoint  -> handle_invocation(payload, context)
     @app.websocket   -> voice_session.handle_voice_session(ws, context)
-         1. Wait for {"type":"config", ...}
+         0. caller.verified_caller(): re-verify the token; then
+            session_guard.claim(sub). Either fails -> error frame, close 4401.
+         1. Wait for {"type":"config", ...}; then send {"type":"ready"}
          2. Open MCPClient to the AgentCore Gateway with the user's JWT
             forwarded as Bearer (Cedar policy evaluation).
-         3. List MCP tools, wrap them in a local composite tool
+         3. List MCP tools, wrap the per-user ones so user_id is injected
+            and hidden from the model, add a local composite tool
             (`turn_on_all_devices`, see below), inline one skill body.
          4. Create Strands BidiAgent(tools=[...], system_prompt=...,
             model=BidiNovaSonicModel).
@@ -2870,26 +3038,23 @@ MCP Gateway → iot-control Lambda → IoT Core (`smarthome/<userSub>/<deviceId>
 Device Simulator (browser) receives MQTT messages, updates UI state
 ```
 
-**Per-user gateway auth under AWS_IAM.** `requestHeaderAllowlist: ["Authorization"]`
-is rejected by `UpdateAgentRuntime` when the runtime uses `AWS_IAM`, so the
-chatbot ships the idToken in a **custom allowlisted header**
-`X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` (also passable as a WS
-query parameter per the AgentCore contract). The agent reads it from
-`context.request_headers`, re-wraps as `Authorization: Bearer <token>`, and
-forwards to the CUSTOM_JWT-authed gateway MCP client — exact same Cedar
-evaluation as before.
+**Identity and per-user gateway auth.** The voice path takes identity exactly as
+the text path does (`agent/caller.py`): the actor is the verified token's email,
+else its `sub`, and skills, prompt and memory are keyed by it, device rows by the
+`sub`. A connection with no verifiable token, or one whose `sub` is not the
+session's owner (§8.9), gets an `error` frame and is closed with code **4401**
+before any model, memory or gateway work, rather than running under a shared
+default actor. The same verified token is forwarded as `Authorization: Bearer` to
+the CUSTOM_JWT gateway MCP client, so Cedar evaluates the same user as on the text
+path. (Under AWS_IAM the token arrived in the custom allowlisted header
+`X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`, passed as a WS query
+parameter. The container still reads that header as a fallback, so a rollback to
+AWS_IAM keeps working, and verifies it exactly like a bearer.)
 
-**IAM.** The CDK's Cognito authenticated role (`CognitoAuthRole`) gets, via
-`setup-agentcore.py`, a scoped inline policy:
-
-```
-bedrock-agentcore:InvokeAgentRuntime
-bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStream
-  Resource: arn:aws:bedrock-agentcore:<region>:<acct>:runtime/<id>*
-```
-
-The `/*` wildcard covers endpoint qualifiers (e.g. `/DEFAULT`). No other
-runtime in the account is reachable by the authenticated role.
+**IAM.** None for the browser: the runtime refuses SigV4, so no IAM grant on the
+Cognito role can authorise a voice session. `setup-agentcore.py` still writes the
+`AgentCoreRuntimeInvoke` inline policy (`InvokeAgentRuntime*` on the runtime ARNs
+plus `UpdateBrowserStream`); only the Browser statement still does anything.
 
 **Audio formats:**
 
@@ -2910,8 +3075,11 @@ Client → server (Strands BidiAgent native event types):
 {"type": "bidi_text_input", "text": "..."}            // optional, text injection
 ```
 
-Server → client (Strands BidiAgent emits these verbatim):
+Server → client (Strands BidiAgent events, plus three of ours; transcripts are
+normalised before they are sent, see *Transcript dedupe* below):
 ```json
+{"type": "ready", "ts_ms": 1759400000000}   // after the client's config frame; latency probe
+{"type": "error", "message": "Unauthenticated: sign in again."}   // then close 4401
 {"type": "system", "message": "Agent ready."}
 {"type": "bidi_connection_start", "connection_id": "...", "model": "..."}
 {"type": "bidi_audio_stream", "audio": "<base64 pcm>",
@@ -2975,8 +3143,9 @@ container warm for several minutes of idle time. After a `agentcore deploy`
 the fresh CodeZip only reaches new sessions — existing sessions keep
 running the old code until they time out. `setup-agentcore.py` closes this
 gap automatically: after patching each runtime it scans the
-`smarthome-runtime-sessions` table and calls
-`bedrock-agentcore:StopRuntimeSession` on each. Each row carries
+`smarthome-runtime-sessions` table and calls `StopRuntimeSession` on each,
+signed in as the platform admin and sending that bearer, because a CUSTOM_JWT
+runtime refuses SigV4 for this operation too. Each row carries
 `kind=text|voice` (written by `agent._record_session` and
 `voice_session._record_voice_session` respectively); the script filters by
 `kind` and routes the stop call to the matching runtime ARN — calling
@@ -2989,10 +3158,11 @@ mapping (see [§9.4](#94-admin-console-design)).
 - Renders the welcome clip via Polly (Chinese neural voice `Zhiyu`) into `agent/welcome-zh.mp3` *before* the `agentcore deploy` call so the CLI packages the bytes into the CodeZip.
 - Patches the runtime environment with `NOVA_SONIC_MODEL_ID` (`amazon.nova-2-sonic-v1:0`) and `AGENTCORE_GATEWAY_ARN`.
 - Sets `protocolConfiguration.serverProtocol = "HTTP"` (required for `/ws` routing).
-- Clears `authorizerConfiguration` (→ AWS_IAM) and sets `requestHeaderConfiguration.requestHeaderAllowlist = ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken"]` so the agent can read the forwarded idToken.
+- Applies the CUSTOM_JWT authorizer and `requestHeaderAllowlist = ["Authorization"]` through `runtime_inbound.update_runtime`, sets `COGNITO_USER_POOL_ID` / `COGNITO_APP_CLIENT_IDS` for the container's own check, and reads the inbound auth back (`verify_inbound`), failing if it did not stick.
 - Grants the runtime role `bedrock:InvokeModelWithBidirectionalStream` (no extra S3 permission needed — the welcome MP3 lives in the CodeZip).
-- Grants the Cognito authenticated role `bedrock-agentcore:InvokeAgentRuntime` + `InvokeAgentRuntimeWithWebSocketStream` scoped to `arn:aws:bedrock-agentcore:<region>:<acct>:runtime/<id>*`.
-- Stops all known runtime sessions (scanned from DynamoDB) so the fresh CodeZip is picked up immediately.
+- Stops all known runtime sessions (scanned from DynamoDB, with the admin's bearer) so the fresh CodeZip is picked up immediately.
+
+After a full provision, and for every later voice change, `restore-text-runtime-config.py --voice` points the voice runtime at the text runtime's current CodeZip with the voice entrypoint, restores its env and inbound auth, and reads the inbound auth back.
 
 **MCP tool wiring (why `tools=[...]` is mandatory and `mcp_gateway_arn=` is
 actively harmful).** The Strands text `Agent` uses the `AgentSkills` plugin
@@ -3001,10 +3171,21 @@ expose a `plugins=` parameter. Without an explicit `tools=` list, Nova Sonic
 receives an empty `toolConfiguration` and hallucinates device lists from its
 training data. `voice_session.py` opens an `MCPClient` against the gateway
 with the user's JWT, enumerates tools via `list_tools_sync`, and passes
-them straight into `BidiAgent(tools=[...])`. Names arrive prefixed by the
+them into `BidiAgent(tools=[...])`. Names arrive prefixed by the
 gateway target (`SmartHomeDeviceDiscovery___discover_devices`, etc.) — the
 system prompt references those exact names so Nova Sonic emits matching
 `toolUse` events.
+
+**Per-user tools are wrapped, and `user_id` is stripped from their specs.** Nova
+Sonic receives the tool specs verbatim, and the gateway schemas now declare
+`user_id` for the Cedar binding (§8.3), so `_strip_user_id_from_spec` removes it
+from what the model is shown and `_wrap_scoped_voice_tool` injects the verified
+value (sub for the device tools, email for the knowledge base), discarding any
+`user_id` the model emits anyway. The wrapper is a `PythonAgentTool` carrying the
+gateway's own spec, not a `@tool` over `**kwargs`: from strands 1.56 the decorator
+builds a pydantic model from the signature, so `**kwargs` became one **required**
+field named `kwargs` and every voice tool call failed validation before reaching
+the gateway. The explicit spec also hands Nova Sonic the tool's real parameters.
 
 **Do NOT pass `mcp_gateway_arn=[...]` to `BidiNovaSonicModel`.** Older
 Strands builds silently ignored the kwarg; current builds honor it and
@@ -3077,7 +3258,8 @@ The voice agent ships a small `BidiNovaSonicModel` subclass —
 `_TranscriptIdTaggingModel` in `voice_session.py` — that tracks
 `completionStart.completionId` and `contentStart.contentId` in the
 parent class's instance state and stamps both onto each
-`BidiTranscriptStreamEvent` before Strands forwards it. The browser's
+`BidiTranscriptStreamEvent` before Strands forwards it (the pre-1.56 event shape;
+see below for 1.56). The browser's
 `ChatInterface.tsx` reducer keys on `(role, completionId)`:
 
 - First sighting of a `completionId` → new bubble with `pending = !isFinal`.
@@ -3097,6 +3279,22 @@ for user transcripts — the dedup still works because `completionId` is
 present on `completionStart` regardless of stage, and the reducer treats
 a new user `completionId` as a fresh utterance.
 
+**strands 1.56 changed the transcript model, so the server normalises it.** On the
+pinned strands 1.56, `bidi_transcript_stream` carries a **delta** (an increment,
+not the text so far), each turn ends with one `bidi_transcript_complete
+{transcript}`, and Nova's `completionId` is constant for the whole session. Fed
+through unchanged, every reply would collapse into one bubble (one session-wide
+key) showing only the last word (deltas). `voice_session._TranscriptNormalizer`
+accumulates the deltas per role, stamps a per-turn id as `completionId`, and turns
+the complete event into the final `is_final: true` frame, which is also what gets
+persisted to Memory (below); older shapes (`text` + `is_final`) pass through
+untouched, so the browser reducer above did not change. The same upgrade changed
+`_convert_nova_event`: it now takes a per-stream `response_state` and returns a
+**list** of events, which `_TranscriptIdTaggingModel` forwards as received rather
+than stamping. These changes, and the `@tool`-over-`**kwargs` validation failure
+under *MCP tool wiring* above, surfaced only when the voice runtime started running
+the current code on the pinned strands 1.56 (it had been on a months-old copy, §9.1).
+
 **Defensive event serialiser.** BidiAgent can emit non-JSON-serialisable
 objects through the `outputs=[send_output]` callback — most notably
 `BidiModelTimeoutError` when Nova Sonic stalls. `websocket.send_json` raises
@@ -3109,9 +3307,9 @@ surfaces the problem in the red status banner.
 
 **Per-user skills.** Voice skills are loaded the same way as text-path
 skills: `load_skills_from_dynamodb(actor_id)` returns global + per-user
-overrides. `actor_id` is the email extracted from the forwarded idToken's
-`email`/`cognito:username`/`sub` claim (decoded inline in
-`voice_session.py` so we don't need to share state with the text path).
+overrides. `actor_id` is the verified token's email, else its `sub`, from
+`caller.verified_caller` — the same function the text path uses, so the two
+cannot disagree about who the user is.
 
 **Agent framework: BedrockAgentCoreApp (not FastAPI).** The Starlette-based
 `BedrockAgentCoreApp` handles the runtime's protocol contract natively. The
@@ -3155,6 +3353,16 @@ chatbot for the first time:
 | **Click → first audio** | **1066 ms** |
 | Login → first audio | 7925 ms |
 
+The `ready` rows above come from that April harness; treat them as historical. By
+2026-10-02 the sentinel was being sent straight after `accept()`, and probes never
+saw it: frames the server sends in the first few hundred milliseconds after
+`accept()` are dropped by the runtime's WS edge — measured 2026-10-02 on a
+throwaway runtime, SigV4 and JWT alike: a frame
+sent at once never arrived, the same frame 300 ms later did, with no client frame
+in between. It is a timing race, not "the client must speak first". The sentinel
+is now sent after the client's `config` frame, marks "config received, server init
+starting", and arrives; re-measure before comparing against the rows above.
+
 **Why the 5.4-second gap on WS handshake.** Earlier measurements
 attributed this to the AgentCore edge proxy. The true explanation, exposed
 by the two-scenario test, is the **runtime's per-session Python worker
@@ -3179,7 +3387,7 @@ with a latency harness (the one used above is local-only) after any chatbot
 or runtime change.
 
 **Login warmup fires in parallel to both runtimes.** `ChatInterface.tsx`
-fetches a single idToken + Identity-Pool-creds pair, then issues two
+reads a single idToken, then issues two
 `Promise.all` `POST /invocations {"prompt":"__warmup__"}` requests — one
 per runtime ARN. Each runtime short-circuits to `{"status":"warmup_ok"}`
 without invoking its LLM; the point is to warm the Python process
@@ -3199,12 +3407,11 @@ launches three IO tasks concurrently via `asyncio.to_thread`:
 Previously these were sequential (~1 s). Now the slowest single task
 (usually MCP at ~400 ms) sets the floor.
 
-**WS URL pre-presign.** After the login warmup completes, `ChatInterface`
-also presigns the voice WS URL with the same creds it already has in
-scope and caches the result in a ref with a 4-minute TTL. The first tap
-of the voice button skips the SigV4 presign + Identity-Pool-creds dance
-(~200-400 ms saved). The cache is one-shot: presigned WS URLs can only be
-consumed once, so subsequent taps re-presign on demand.
+**No WS URL to pre-compute any more.** Under SigV4 the chatbot presigned the voice
+WS URL after warmup and cached it for one tap (~200-400 ms saved on the first
+voice start). The bearer subprotocol needs no signing and no Identity Pool
+credentials, so that cache was removed; voice start only refreshes the idToken
+when it expires within two minutes.
 
 **TLS preconnect on the login page.** `LoginPage.tsx` injects a
 `<link rel="preconnect" href="https://bedrock-agentcore.<region>.amazonaws.com">`
@@ -3232,8 +3439,10 @@ button no longer pays a CloudFront round-trip to download the worklet.
 
 Nova Sonic emits `bidi_transcript_stream` events in two stages per
 utterance: `SPECULATIVE` then `FINAL`. The voice session handler
-forwards every transcript event to the browser for live display, AND,
-when `is_final=True`, also calls `persist_voice_transcript()` which
+forwards every (normalised) transcript event to the browser for live display, AND,
+for the final transcript of each turn (on strands 1.56, the
+`bidi_transcript_complete` event that `_TranscriptNormalizer` turns into the
+`is_final=True` frame), also calls `persist_voice_transcript()` which
 writes the turn to the **same AgentCore Memory** (`MEMORY_SMARTHOMEMEMORY_ID`)
 and **same actor namespace** the text agent uses. Event payload:
 
@@ -3246,8 +3455,8 @@ and **same actor namespace** the text agent uses. Event payload:
 }
 ```
 
-Because text and voice share `MEMORY_ID`, `actor_id` (sanitized), and
-`session_id` (both derived from the Cognito `sub`), a follow-up text
+Because text and voice share `MEMORY_ID`, `actor_id` (sanitized; both read from
+the verified token) and `session_id` (the chatbot's one per-login id), a follow-up text
 chat in the same session sees the voice turns as prior
 user/assistant messages. The write is best-effort — failures are
 logged and swallowed so a hiccup on the Memory API never kills the
@@ -3615,25 +3824,30 @@ single-quoting before sending it, so the modal's example-command chips and any a
 shell one-liners run as intended — the same trick
 `chatbot/src/api/workspaceFiles.ts` uses for its `ls`/`base64` probes.
 
-**Browser talks to AgentCore directly.** The modal calls
+**Browser talks to AgentCore directly, as the admin.** The modal calls
 `bedrock-agentcore:InvokeAgentRuntimeCommand` via
-`@aws-sdk/client-bedrock-agentcore` using temporary credentials from the
-Cognito authenticated Identity Pool (the same role used for
-`/invocations` and `/ws`). The response is an HTTP/2 event stream; the
-browser consumes it as an async iterable. Zero Lambda, zero API Gateway —
-the feature is purely frontend-plus-IAM.
+`@aws-sdk/client-bedrock-agentcore` with the admin's own idToken. The runtimes
+are CUSTOM_JWT and refuse SigV4 on every operation, this one included, and the
+SDK has no bearer mode for runtime operations, so the client is built with
+placeholder credentials and a finalize-step middleware that replaces the SigV4
+headers with `Authorization: Bearer <idToken>` (`admin-console/src/api/agentcoreCommand.ts`;
+the same helper as the chatbot's `bearerAgentCoreClient`). The SDK's event-stream
+parsing of the response is kept intact; the browser consumes it as an async
+iterable. Zero Lambda, zero API Gateway. Until 2026-10-02 the call was SigV4-signed
+with Identity Pool credentials.
 
 **Architecture:**
 
 ```
 Admin Console (browser, logged in as admin)
-    │  1. Cognito authenticated-role creds (cached)
+    │  1. the admin's idToken (Cognito session)
     │  2. lazy import @aws-sdk/client-bedrock-agentcore
     │  3. BedrockAgentCoreClient.send(
     │       InvokeAgentRuntimeCommandCommand({
     │         agentRuntimeArn, runtimeSessionId,
     │         body: { command, timeout }}))
-    │     SigV4-signed HTTP/2,
+    │     HTTP/2, Authorization: Bearer <idToken>
+    │     (SigV4 headers swapped out by middleware),
     │     accept: application/vnd.amazon.eventstream
     v
 AgentCore Runtime (smarthome or smarthomevoice)
@@ -3650,22 +3864,25 @@ Browser (ShellModal + AnsiOutput)
     fires AbortController.abort().
 ```
 
-**IAM.** `bedrock-agentcore:InvokeAgentRuntimeCommand` is appended to the
-existing Cognito authenticated-role grant in `setup-agentcore.py`
-(alongside `InvokeAgentRuntime` and `InvokeAgentRuntimeWithWebSocketStream`).
+**IAM.** None that matters: the Cognito role's `InvokeAgentRuntimeCommand`
+grant (still written by `setup-agentcore.py` in `AgentCoreRuntimeInvoke`) is inert
+now that the runtime refuses SigV4.
 
-**Security caveat — acknowledged.** The permission lives on the shared
-Cognito authenticated role, which every logged-in user carries. The
-admin-only check is currently client-side (React route gate + button
-visibility in the admin-only Sessions tab). A follow-up spec will split the
-Identity Pool into role-mapped groups so that `InvokeAgentRuntimeCommand`
-and other admin-only actions live on an `admin`-group role.
+**Security caveat — acknowledged, and it moved.** The admin-only check is still
+client-side (React route gate + button visibility in the admin-only Sessions tab).
+What gates the call at AWS is now the runtime's JWT authorizer, which admits **any**
+valid token from the pool: measured 2026-10-02, user B's token could run commands
+in, invoke and stop user A's session. AgentCore does not tie a `runtimeSessionId`
+to a user, and this operation runs a shell in the microVM without entering our
+process, so `agent/session_guard.py` cannot protect it (§8.9). What protects it is
+that session ids are random (`user-session-<uuid>`) and not shown to other users.
+There is no platform-side admin-only check on this operation today.
 
 **Input contracts.**
 - `command` must be 1 byte to 64 KB.
 - `timeout` must be 1 to 3600 seconds (default 300).
-- `runtimeSessionId` must be at least 33 characters (the Sessions tab
-  already uses Cognito `sub` UUIDs = 36 chars).
+- `runtimeSessionId` must be at least 33 characters (the chatbot's
+  `user-session-<uuid>` ids are 49).
 
 **Rendering and loading.** The output pane renders a limited ANSI subset
 (reset, bold, 30-37 / 90-97 foreground colors); unknown sequences (cursor
@@ -3716,9 +3933,11 @@ into the chat reply.
 │    {sessionId, liveViewUrl, status, startedAt, ...}   │
 │  Direct SDK calls (no Lambda hop):                    │
 │    InvokeAgentRuntimeCommand  — file list + download  │
+│      (Bearer idToken; the runtime refuses SigV4)      │
 │    UpdateBrowserStream        — take/release control  │
+│      (SigV4, Identity Pool creds; not a runtime)      │
 └──────────────┬────────────────────────────────────────┘
-               │ SigV4 (Identity Pool creds)
+               │
                ▼
 ┌──────── Text Agent Runtime (Strands) ──────────────────┐
 │  agent.py registers `browse_web` iff the user's        │
@@ -3754,8 +3973,10 @@ into the chat reply.
 **Core design choices:**
 
 - **Direct SDK from the browser, not through Lambda.** The chatbot calls
-  `InvokeAgentRuntimeCommand` and `UpdateBrowserStream` with Identity-Pool
-  credentials — same pattern as §9.10 Remote Shell. Adding those three
+  `InvokeAgentRuntimeCommand` with the user's idToken through the bearer
+  middleware (`bearerAgentCoreClient`, same pattern as §9.10 Remote Shell), and
+  `UpdateBrowserStream` with Identity Pool credentials, because the Browser tool is
+  not a runtime and still takes SigV4. Adding those three
   user-facing operations through the admin Lambda would have pushed its
   resource-based policy past the 20 KB cap (see §9.4 note). The file
   browser does a `bash -c 'ls -lA <path>'` and a `head -c CAP <path> |
@@ -3872,8 +4093,10 @@ per-user overrides in `Admin Console → Skills` can remove or rename it.
   didn't work — the WebSocket upgrade itself needs a broader grant)
   plus DDB read/write on `smarthome-browser-sessions`.
 - **Cognito authenticated role** (`SmartHomeAssistantStack-CognitoAuthRole*`):
-  appended `bedrock-agentcore:UpdateBrowserStream` alongside the
-  existing `InvokeAgentRuntime* + InvokeAgentRuntimeCommand` grants.
+  `bedrock-agentcore:UpdateBrowserStream`, in the same inline policy as the
+  `InvokeAgentRuntime* + InvokeAgentRuntimeCommand` grants. Those runtime grants
+  are inert since the runtimes moved to CUSTOM_JWT; this one is the Identity Pool's
+  only remaining use in the chatbot.
 
 **Dependencies.** `agent/pyproject.toml` adds `browser-use>=0.1.40` and
 `playwright>=1.50`. Both ride along with the runtime's CodeZip through
@@ -3920,11 +4143,12 @@ If the chatbot pinned `session.id = user-session-{sub}`, every login
 reused the same window, and a single broken trace from any previous day
 would poison every subsequent evaluation with
 `AgentSpanMappingException: Failed to parse user_query from agent-span`.
-The chatbot therefore generates a fresh `user-session-{sub}-{timestamp}`
-on each page load (see §8.9 and
+The chatbot therefore generates a fresh id on each page load — first
+`user-session-{sub}-{timestamp}`, since 2026-10-02 a random
+`user-session-<uuid>`, so the id is not guessable either (see §8.9 and
 `chatbot/src/components/ChatInterface.tsx`'s `loginSessionIdRef`). That
 rotation keeps the evaluated trace window short and clean, while AgentCore
-Memory's long-term summaries — keyed on `actor_id = sub`, not
+Memory's long-term summaries — keyed on `actor_id`, not
 `session_id` — still carry context across logins.
 
 Warmup requests additionally send `X-Amzn-Trace-Id: Root=...;Sampled=0`
@@ -3960,7 +4184,8 @@ claim only changes when a token does. Verified: the forbidden agent answers `403
 [Policy evaluation denied due to Forbid_energy_optimization]` while every other
 target still answers 200.
 
-What it does **not** add is guardrails — see §9.13.2.
+What it does **not** add yet is guardrails: they work at the gateway, but none is
+attached to any production target — see §9.13.2.
 
 #### 9.13.1 Registered is discoverable; the authorizer decides callable
 
@@ -3996,23 +4221,45 @@ passing is deliberate: an unreadable cross-account runtime and a still-coupled b
 working authorizer are states an admin must be able to approve, and a gate that
 reddened working runtimes would be switched off.
 
-#### 9.13.2 Why the gateway cannot carry guardrails, and where Cedar stops
+#### 9.13.2 Guardrails at the gateway, and what Cedar can read
 
-Two limits, both measured, both worth stating because each looks like a
-configuration problem and is not:
+This subsection used to record two limits measured on 2026-08-15 — that gateway
+guardrails could not run in us-west-2 or read A2A text, and that Cedar could not
+read `cognito:groups`. Both conclusions were wrong; re-measured 2026-10-02:
 
-- **Gateway guardrails cannot filter A2A at all.** In us-west-2 `CreatePolicy` with
-  a guardrails block fails `AccessDeniedException: Guardrails policies are not
-  enabled for this account`, which is regional rather than an entitlement. And even
-  in a supported region, Cedar dataPaths cannot traverse arrays, so nothing can read
-  an A2A message's text at `params.message.parts[i].text`. Content filtering for a
-  specialist has to be `ApplyGuardrail` inside its own container.
-- **Cedar cannot do per-user authorization here.** The generated schema gives
-  `AgentCore::OAuthUser` no `groups` and no `claims` attribute (probed 2026-08-15),
-  so a policy cannot read the caller's `cognito:groups`. Its only per-user lever is
-  an explicit `principal.id` list. So the gateway's permit is deliberately broad —
-  the analyzer calls it "Overly Permissive" and is right — and authorization stays
-  at each specialist's runtime authorizer, one layer down, on a signed claim.
+- **Guardrails in policy work in us-west-2, including on A2A text.** The failure
+  that had blocked them, "could not be evaluated - missing an attribute", was caused
+  by `principal is AgentCore::OAuthUser` in the guardrail policy's scope; a bare
+  `principal` fixes it. (The 2026-08-15 notes also recorded `AccessDeniedException:
+  Guardrails policies are not enabled for this account` and read it as a regional
+  gap; it did not recur on the re-spike.) What it takes, as measured:
+  - the statement goes in `definition.policy.statement`;
+  - the gateway's service role needs `bedrock:InvokeGuardrailChecks`;
+  - screen with `PromptAttack(["JAILBREAK","PROMPT_INJECTION"]).maxConfidenceScore() > 0.4`
+    — typed attacks scored JAILBREAK 1.0 and PROMPT_INJECTION 0.0, so screening
+    PROMPT_INJECTION alone would have passed them; 5/5 attacks, Chinese included,
+    were blocked, with 0/5 false positives;
+  - array data paths such as `$.parts[*].text` work, so an A2A message's text is
+    reachable after all;
+  - about +300 ms per screened call;
+  - `suppressOutput` blocks the whole result — there is no redaction — and the tool
+    still runs, so it is not a substitute for refusing the call.
+
+  **No guardrail is attached to any production tool or A2A target yet**; that is a
+  later phase. Until then content screening for a specialist is whatever its own
+  container does.
+- **Cedar can read JWT claims, as string tags.**
+  `principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"a2a-x\"*"`
+  matches a group; the tag holds the claim as compact JSON text, so quote the name
+  to tell `a2a-x` from `a2a-x.skill`. `email` and `token_use` tags work the same way,
+  which is what the tool-argument binding uses for the knowledge base (§9.5). The
+  generated schema still gives `AgentCore::OAuthUser` no `groups` attribute, so the
+  attribute form (`principal.groups`) fails — and that is the only thing the
+  2026-08-15 probe tested. The A2A gateway's permit is still deliberately broad —
+  the analyzer calls it "Overly Permissive" and is right — and per-user A2A
+  authorization still lives at each specialist's runtime authorizer, one layer
+  down, on the same signed claim; the gateway's own lever remains the per-agent
+  forbid.
 
 #### Why each of these is an agent and not a skill
 
@@ -4155,7 +4402,7 @@ a2a-agent-registry/
 │   ├── agents.py          # the roster — single source of truth
 │   ├── server.py          # A2AServer + per-request executor + skill enforcement
 │   ├── gateway_tools.py   # shared MCP-as-the-user plumbing
-│   ├── user_identity.py   # forwarded idToken verification (JWKS)
+│   ├── user_identity.py   # idToken verification (JWKS); copy of shared/user_identity.py
 │   └── governed_prompt.py # admin-editable prompt resolution
 ├── <agent>/               # card.json + system_prompt.md [+ tools.py]
 ├── deploy.py              # independent deployer (no local Docker)
@@ -4186,9 +4433,10 @@ a2a-agent-registry/
 `customJWTAuthorizer`. That token proved *an authorised service is calling* and
 nothing else — it had no `sub`. A specialist that touches a user's devices needs
 the **end user**, so the caller's idToken rode in its own header,
-`X-SuperApp-User-Token` — the same split the main runtime uses with
-`X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`. Neither the m2m token nor that
-header is accepted any more.
+`X-SuperApp-User-Token` — the same split the main runtime then used with
+`X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`. Neither the m2m token nor
+`X-SuperApp-User-Token` is accepted any more, and the main runtime now takes the
+token as `Authorization` too.
 
 *What carried over unchanged:* the sub-agent **re-verifies** the user's idToken
 independently (signature via JWKS, issuer, audience, `token_use == "id"`, expiry
@@ -4516,16 +4764,16 @@ brightness nobody told it.
 Three things it got wrong first, each of which made correct behaviour look like
 six product bugs:
 
-- `userId` in the payload becomes `actor_id`, and when this was written A2A grants
+- When this was written, `userId` in the payload became `actor_id` and A2A grants
   were read from DynamoDB keyed on it. Omitted, it defaulted to `"default"`, which
   the grant loader skipped — so **no** `a2a_*` tool was registered and every
-  delegation "failed". (Grants now come from the `cognito:groups` claim on the
-  forwarded token, so a probe must send a real user's idToken; `userId` still keys
-  per-user skills, model and memory.)
-- That key is the **email**. The chatbot sends `email or username or sub`, and
-  the Admin Console resolves sub → email when writing grants
-  (`_resolve_ddb_user_key`), so probing with the sub reads a row that does not
-  exist.
+  delegation "failed". Both have since moved onto the token: grants come from the
+  `cognito:groups` claim, and `actor_id` (per-user skills, model and memory) from
+  the token's email (§8.9); a payload `userId` is ignored. So a probe must send a
+  real, granted user's idToken as the bearer and nothing else.
+- That key is the **email**, which the Admin Console also writes per-user rows
+  under (it resolves sub → email, `_resolve_ddb_user_key`). Before the actor moved
+  onto the token, probing with the sub read rows that did not exist.
 - The `⟦A2A:…⟧` marker is on the **sub-agent's** reply. The orchestrator
   summarises rather than pasting it through, so a correctly delegated turn
   usually shows no marker. Scanning reply text reported six false misses twice
@@ -4613,8 +4861,10 @@ appends every A2A runtime ARN to the admin Lambda's
   `environmentVariables`, `protocolConfiguration`, `authorizerConfiguration`,
   `requestHeaderConfiguration` and `filesystemConfigurations`. Every deploy path
   captures a baseline first and restores after. Losing the header allowlist is
-  the dangerous one: the chatbot's auth token would be silently stripped, every
-  Gateway call would 401, and the runtime would answer a bare 500.
+  the dangerous one: the edge silently strips the user's `Authorization`, and a
+  container that reads identity only from that token refuses every request (on
+  the orchestrator under its former AWS_IAM auth, the same loss showed as a
+  Gateway 401 and a bare 500).
 - **`agentcore.json` gets rewritten.** A deploy turned `runtimes` into
   `harnesses` and then demanded a `harness.json` this project has never had.
   CodeZip additionally requires `runtimeVersion` (`PYTHON_3_14`) and a
@@ -4696,7 +4946,7 @@ as a total outage.
 │  "Give the light strip a calm ocean feel"                    │
 └────────────────────┬─────────────────────────────────────────┘
                      │  POST /invocations
-                     │  X-Amzn-…-Custom-AuthToken: <user idToken>
+                     │  Authorization: Bearer <user idToken>   (CUSTOM_JWT)
                      ▼
 ┌───── smarthome orchestrator (Strands on AgentCore) ──────────┐
 │ invoke_agent():                                               │
@@ -4776,7 +5026,7 @@ output → inline charts). Variables persist across blocks within a turn
 │    (NOT the current login session id — see below)     │
 └──────────────┬────────────────────────────────────────┘
                │ GET /sessions?action=code-active  (admin Lambda)
-               │ SigV4 (Identity Pool creds) for chart reads
+               │ Bearer idToken (bearerAgentCoreClient) for chart reads
                ▼
 ┌──────── Text Agent Runtime (Strands) ──────────────────┐
 │  agent.py registers `execute_python` iff the user's    │
@@ -4835,7 +5085,7 @@ output → inline charts). Variables persist across blocks within a turn
   reads them via `InvokeAgentRuntimeCommand` using **`row.agentSessionId`** —
   the id the run executed under (recorded on the DDB row) — not the current
   login's `loginSessionIdRef` (which regenerates a new
-  `user-session-{sub}-{ts}` on every page load, §8.9). Reading from the live id
+  `user-session-<uuid>` on every page load, §8.9). Reading from the live id
   works only for a run started in the current login; after any reload or when
   viewing an older row it points at an empty workspace dir and every chart fetch
   fails permanently with `not a regular file`. `CodeInterpreterTab` also retries
@@ -5171,7 +5421,7 @@ could file votes as simulated, the percentage would mean nothing.
 `scripts/simulate-users.py` plus `scripts/sim/` generates real agent traffic on
 demand so §9.15's dashboard and AgentCore Evaluations have something to show.
 Test users sign in through Cognito and converse with the deployed runtime over
-the **same SigV4 `/invocations` path the chatbot uses**, so the resulting spans,
+the **same bearer-token `/invocations` path the chatbot uses**, so the resulting spans,
 tokens, sessions and evaluation scores are indistinguishable from real usage.
 
 ```bash
@@ -5242,20 +5492,26 @@ honestly sparse before today. Filling them in would mean injecting fabricated
 telemetry — building the demo on polluted observability data.
 
 **Module boundaries.** `sim/agent_client.py` is the auth + invoke wrapper
-(Cognito → Identity Pool → SigV4), `sim/personas.py` is pure scenario data,
+(Cognito `USER_PASSWORD_AUTH` → idToken → `Authorization: Bearer`; no Identity
+Pool, no SigV4, and no `userId` in the body), `sim/personas.py` is pure scenario data,
 `sim/provisioning.py` owns AWS-side state (create, grant, wait, configure,
-tear down). Only `boto3` + `requests`, both already in the venv.
+tear down), signing in to the admin API as the platform admin with the password
+read at run time through `scripts/admin_credentials.py` (it is no longer a stack
+output). Only `boto3` + `requests`, both already in the venv.
 
 **Three non-obvious constraints the code handles:**
 
 - **Runtime session ids must be ≥33 characters** or AgentCore rejects the call
-  with `Member must have length greater than or equal to 33`. The harness mirrors
-  the chatbot's `user-session-{sub}-{epoch_ms}` (~63 chars).
+  with `Member must have length greater than or equal to 33`. The harness uses
+  `user-session-{sub}-{epoch_ms}` (~63 chars), the chatbot's former shape; the
+  chatbot itself now uses a random `user-session-<uuid>` (49 chars, §8.9). Each
+  sim session is bound to its own user by `session_guard` like any other.
 - **`setup` must wait for Cedar policies to reach ACTIVE** before running
   scenarios. The grant API returns 200 before the attach lands (§9.5), and
   skipping the wait produces convincing but bogus "tool unavailable" data.
-- **Three different keys.** Tool permissions are keyed by Cognito **sub**; model
-  settings and `tenant_env` are keyed by **email**. The runtime ARN is not a CDK
+- **One key for per-user rows.** Tool permissions, model settings, `tenant_env`
+  and skills are all keyed by Cognito **sub** (the admin API resolves an email in
+  the path to it); only AgentCore Memory is still keyed by email. The runtime ARN is not a CDK
   output at all — it is read from the admin Lambda's env, which
   `setup-agentcore.py` patches and a bare `cdk deploy` resets to a placeholder.
 
@@ -5395,12 +5651,12 @@ without a table or a mock. Missing coordinates **refuse** the scene and say wher
 to set them; a guessed location turns the lights on at the wrong time in a way
 nobody thinks to check.
 
-> Two key spaces meet here. Scene rows and the per-user scheduling secret are keyed
-> by Cognito **sub**; the settings row is keyed by **email**, because that is what
-> the chatbot sends and the orchestrator reads. Nothing needed to cross that line
-> until a schedule started depending on the coordinates, which is why
-> `shared/user_settings.py` exists and why both processes that cross it share one
-> implementation.
+> Scene rows, the per-user scheduling secret and the settings row are all keyed by
+> Cognito **sub**. The settings row used to be keyed by email, and
+> `shared/user_settings.py` crossed from a scene's sub to it through Cognito; that
+> crossing was removed when per-user rows moved to `sub` (users of different brands
+> can share an email, so sub → email → row could read another person's location).
+> Both processes that read a scene owner's place still share that one module.
 
 **Sensor thresholds are real triggers.** The predecessor design ruled them out
 because its sensors were a random-number generator; `living-sensor-1` now reports
@@ -5729,8 +5985,8 @@ effect.
 Two findings from the live test:
 
 - **Scene rows are keyed by Cognito `sub`, not email** — that is what the A2A
-  agent writes and what the runner reads, while every other admin surface is keyed
-  by email. The first export returned 0 scenes for a user with six. Export now
+  agent writes and what the runner reads (every other per-user row has since moved
+  to `sub` too). The first export returned 0 scenes for a user with six. Export now
   tries both; import *resolves* to a sub and refuses if it cannot, because storing
   under an email would "succeed" and produce a scene that shows on the page and
   never runs.
@@ -5756,21 +6012,23 @@ The AgentCore Runtime exposes three endpoints on port 8080:
 
 Invoke the Strands Agent and get a complete response.
 
-**Authorization:** AWS SigV4 (service `bedrock-agentcore`). The chatbot signs with temporary credentials obtained by exchanging the Cognito User Pool idToken for the Identity Pool authenticated role. The idToken is forwarded to the gateway via a custom allowlisted header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` so per-user Cedar policies still apply.
+**Authorization:** `Authorization: Bearer <Cognito idToken>` (runtime inbound `CUSTOM_JWT`; SigV4 is refused with "Authorization method mismatch"). The container re-verifies the token, takes the user from it, and forwards it to the gateway as `Bearer` so per-user Cedar policies apply. A request without a verifiable token, or for a session another user owns, gets `{"error": "…sign in again…", "status": "error"}` instead of an agent turn.
+
+**Headers:** `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` (≥33 characters).
 
 **Request Body:**
 ```json
 {
-  "prompt": "Turn on the LED matrix to rainbow mode",
-  "userId": "user@example.com"
+  "prompt": "Turn on the LED matrix to rainbow mode"
 }
 ```
+
+A `userId` field is ignored (the user is the token's); older clients that still send one are logged when it disagrees.
 
 **Request Body (with image attachments — vision bypass path):**
 ```json
 {
   "prompt": "describe this",
-  "userId": "user@example.com",
   "images": [
     {"mediaType": "image/png",  "data": "<base64>"},
     {"mediaType": "image/jpeg", "data": "<base64>"}
@@ -5800,7 +6058,7 @@ Special: `{"prompt": "__warmup__"}` returns `{"status": "warmup_ok"}` without in
 
 #### GET /ws — WebSocket (voice mode)
 
-**Authorization:** AWS SigV4 presigned URL. See §9.7 for the full protocol and event types. Voice sessions require the caller's IAM principal to hold `bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStream` on the runtime ARN (the Cognito authenticated role is granted this by `setup-agentcore.py`).
+**Authorization:** the Cognito idToken as the WebSocket subprotocol pair `["base64UrlBearerAuthorization.<base64url token>", "base64UrlBearerAuthorization"]` (runtime inbound `CUSTOM_JWT`); the session id travels as the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` query parameter. An unverifiable token or another user's session closes the socket with code 4401. No IAM permission is involved. See §9.7 for the full protocol and event types.
 
 #### GET /ping
 
@@ -5824,9 +6082,9 @@ non-admin callers may only query their own `userId`.
 
 Workspace file browsing and browser take/release control do **not** go
 through the Lambda; the chatbot calls `bedrock-agentcore:
-InvokeAgentRuntimeCommand` and `bedrock-agentcore:UpdateBrowserStream`
-directly with Identity-Pool credentials (same pattern as §9.10 Remote
-Shell).
+InvokeAgentRuntimeCommand` directly with the user's idToken as the bearer
+(same pattern as §9.10 Remote Shell), and `bedrock-agentcore:UpdateBrowserStream`
+with Identity Pool credentials (the Browser tool is not a runtime).
 
 #### Admin-API `POST /sessions?action=feedback` (chatbot-facing)
 
@@ -5849,7 +6107,7 @@ them would 403 and the chatbot would show a button that appears to do nothing.
 
 **Endpoint:** `https://{gateway-id}.gateway.bedrock-agentcore.{region}.amazonaws.com/mcp`
 
-**Authorization:** `CUSTOM_JWT` (Cognito User Pool). The agent forwards the end user's idToken as `Bearer`; the Policy Engine evaluates Cedar per-user permit policies against it (§9.5).
+**Authorization:** `CUSTOM_JWT` (Cognito User Pool). The agent forwards the end user's idToken as `Bearer`; the Policy Engine evaluates Cedar per-user permit policies against it, plus a forbid on each per-user tool that refuses the call unless its `user_id` argument is the caller's own `sub` (knowledge base: email) (§9.5). The per-user tools declare `user_id` in their `inputSchema` for that reason; it is set by the agent, never by the model.
 
 The gateway exposes device control tools via MCP protocol. The Strands Agent connects as an MCP client to discover available tools and their schemas, then invokes them to control devices.
 
@@ -5932,6 +6190,8 @@ Out-of-range integers are clamped rather than rejected; the published command is
 | `AdminConsoleBucketName` | S3 bucket for admin console | `smarthome-admin-console-123456789` |
 | `AdminConsoleDistributionId` | CloudFront ID for admin console | `E2345678901` |
 | `AdminConsoleUrl` | Admin Console URL | `https://d1122334455.cloudfront.net` |
+| `AdminUsername` | Platform admin's username | `admin@smarthome.local` |
+| `AdminPasswordSecretArn` | Secrets Manager secret holding the generated admin password (JSON `{username, password}`). Replaces the former `AdminPassword` output; the value itself is never an output | `arn:aws:secretsmanager:us-west-2:...:secret:smarthome/admin-password-AbCdEf` |
 
 **AgentCore Stack outputs** (from `agentcore deploy`):
 
@@ -6080,11 +6340,11 @@ Both apps use content-hash filenames for cache busting via CloudFront.
 | Choice | Rationale |
 |--------|-----------|
 | **MQTT5** over MQTT 3.1.1 | Better error reporting, message properties, shared subscriptions |
-| **Cognito Identity Pool** for device sim | No login required for device simulation; SigV4 auth for IoT Core |
+| **Cognito Identity Pool** for device sim | SigV4 auth for IoT Core MQTT over WebSocket, authenticated identities only; the User Pool `sub` becomes the principal tag `usersub`, so IAM can scope every MQTT action to the user's own prefix |
 | **Cognito User Pool** for chatbot | Standard user management with email verification |
-| **AgentCore Runtime** for agent hosting | Managed hosting with built-in WebSocket support, SigV4/IAM + OAuth auth options, and session management (chatbot uses AWS_IAM so both `/invocations` and `/ws` work through SigV4) |
+| **AgentCore Runtime** for agent hosting | Managed hosting with built-in WebSocket support, IAM and JWT inbound auth options, and session management. The end-user runtimes use `CUSTOM_JWT` so the edge validates the user's own idToken on both `/invocations` (Bearer) and `/ws` (subprotocol), and the container receives that verified token as its only source of identity (they were AWS_IAM, signed through the Identity Pool, until 2026-10-02) |
 | **Amazon Nova Sonic** (`amazon.nova-2-sonic-v1:0`) for voice | Bi-directional speech-to-speech model with Strands `BidiAgent` integration and MCP tool calling in-session |
-| **Cognito Identity Pool (authenticated role)** for chatbot | Exchanges the User Pool idToken for temporary AWS creds so the browser can SigV4-sign Runtime calls; the unauthenticated role keeps its IoT-only scope for the device simulator |
+| **Cognito Identity Pool (authenticated role)** for chatbot | Only for the Browser tool's `UpdateBrowserStream` (take/release control), which is not a runtime and still takes SigV4; runtime calls use the idToken directly |
 | **AgentCore Gateway (MCP)** for tool access | Standard MCP protocol for tool discovery and invocation; decouples agent from tool implementation |
 | **Strands Agents SDK** | Python-native agent framework with skill system, MCP client support, and BedrockAgentCoreApp integration |
 | **Claude Sonnet 4.6** default text model (`us.anthropic.claude-sonnet-4-6`) | Invoked through its cross-region inference profile (the bare id is not on-demand invocable); other Bedrock models such as Kimi K2.5 (`moonshotai.kimi-k2.5`) remain available as per-user overrides |

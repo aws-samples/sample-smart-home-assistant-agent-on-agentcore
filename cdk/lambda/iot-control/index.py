@@ -3,11 +3,11 @@ Lambda function to control smart home devices via AWS IoT Core MQTT.
 Called as an AgentCore Gateway Lambda target. Receives tool invocations
 via MCP protocol - event is a map of input schema properties.
 
-Per-user isolation: the user's Cognito `sub` is derived from the caller JWT
-that AgentCore Gateway forwards in `context.client_context.custom`. The MQTT
-publish topic is scoped to that sub, so users can only control their own
-device-simulator session. The agent cannot override this — the LLM has no
-way to forge `sub`.
+Per-user isolation: the MQTT publish topic is scoped to the `user_id`
+argument, and the Gateway only lets a call through when that argument IS the
+caller's own Cognito `sub` — a Cedar forbid binds `context.input.user_id` to
+`principal.id` (scripts/tool_binding.py). The agents inject it from the verified
+token and never let a model supply it.
 
 Topic shape is `smarthome/{sub}/{deviceId}/command`. It was keyed by device
 *type* until deviceId replaced it, which is what makes two of the same kind
@@ -66,9 +66,11 @@ def _extract_user_sub(event, context):
 
     A malicious LLM trying to forge `user_id` by itself gets intercepted: our
     agent wrapper overrides whatever the LLM tried with the sub it already
-    has. Anyone calling the Lambda directly (bypassing the agent) would need
-    Gateway + Cedar-policy permission first, and even then they'd be asserting
-    their own identity — they can't escalate to another user.
+    has. A USER calling the Gateway directly with a valid token and someone
+    else's sub used to get through — the permit named the tool, not the
+    argument. The Gateway now denies any call whose `user_id` is not the
+    caller's own sub (scripts/tool_binding.py), so the value reaching this
+    function has already been checked against the verified token.
     """
     # 1) Agent-wrapped call: `user_id` in the event is the agent's
     #    JWT-derived sub. This is the primary path in production.

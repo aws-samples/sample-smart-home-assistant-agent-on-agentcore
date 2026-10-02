@@ -9,7 +9,9 @@ The LLM calls browse_web(goal=...). We:
   5. Return the browser-use summary (or a user-visible error).
 
 User identity and agent session id are injected at agent.py registration
-time (closure over actor_id / session_id) — the LLM cannot override them.
+time (closure over the caller's Cognito sub / session_id) — the LLM cannot
+override them. The row is keyed by that sub because it carries a live-view URL,
+and the chatbot's poll reads it back by the caller's verified sub.
 """
 from __future__ import annotations
 

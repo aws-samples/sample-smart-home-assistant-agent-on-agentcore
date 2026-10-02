@@ -52,13 +52,35 @@ def sanitize_actor_id(actor_id: str) -> str:
     return sanitized
 
 
-def memory_actor_id(email: str = "", sub: str = "") -> str:
-    """The Memory actor id for a verified caller.
+def memory_actor_id(email: str = "", sub: str = "", brand: str = "") -> str:
+    """The Memory actor id for a verified caller: `{brand}_{sub}`.
 
-    Email first, sub as the fallback for a user whose token carries no email
-    claim. Returns "" when neither is present, and the caller must treat that as
-    "no memory for this request" rather than substituting a shared default — one
-    shared actor would pool unrelated users' preferences into a single namespace.
+    Brand-scoped and keyed by the immutable `sub`, because several brands share
+    one user pool and a brand that federates its own IdP can produce a user with
+    the SAME email as another brand's user. The email actor this replaced put the
+    two in one namespace: measured 2026-10-02, an AWS-B user signing in for the
+    first time was shown the chat history of the AWS-A user with that email.
+    The brand prefix also keeps a brand's memory under one namespace prefix
+    (`/users/aws-b_...`), so a brand can be exported or erased as a unit.
+
+    `email` is accepted for call-site compatibility and ignored. Returns "" when
+    the brand or the sub is missing, and the caller must treat that as "no memory
+    for this request" rather than substituting a shared default — one shared
+    actor would pool unrelated users' preferences into a single namespace, and a
+    token without a brand claim gets least privilege everywhere else too.
+    """
+    sub = (sub or "").strip()
+    brand = (brand or "").strip()
+    if not sub or not brand:
+        return ""
+    return sanitize_actor_id(f"{brand}_{sub}")
+
+
+def legacy_actor_id(email: str = "", sub: str = "") -> str:
+    """The pre-brand actor id (email first, else sub). Migration only.
+
+    scripts/migrate-memory-actors.py reads a user's records from here and writes
+    them under `memory_actor_id`. Nothing at request time may use it.
     """
     chosen = (email or "").strip() or (sub or "").strip()
     return sanitize_actor_id(chosen) if chosen else ""

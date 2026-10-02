@@ -3,11 +3,13 @@
  * /mnt/workspace/<sessionId>/ by calling InvokeAgentRuntimeCommand
  * directly from the browser, same pattern as the admin console's Remote
  * Shell (see docs/architecture-and-design.md §9.10). No Lambda, no API
- * Gateway — purely frontend + IAM on the Cognito authenticated role.
+ * Gateway. Authenticated with the user's idToken: the runtime is CUSTOM_JWT and
+ * refuses SigV4 on every operation (see runtimeAuth.ts#bearerAgentCoreClient).
  */
-import { getAwsCredentials } from '../auth/CognitoAuth';
+import { getIdToken } from '../auth/CognitoAuth';
 import { getConfig } from '../config';
 import { retryOnSessionConflict } from './sessionConflict';
+import { bearerAgentCoreClient } from './runtimeAuth';
 
 export interface WorkspaceEntry {
   name: string;
@@ -48,13 +50,8 @@ async function runOne(
   command: string,
   timeoutSeconds = 15,
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-  const sdk = await import('@aws-sdk/client-bedrock-agentcore');
   const config = getConfig();
-  const credentials = await getAwsCredentials();
-  const client = new sdk.BedrockAgentCoreClient({
-    region: config.region,
-    credentials,
-  });
+  const { sdk, client } = await bearerAgentCoreClient(config.region, getIdToken);
   const cmd = new sdk.InvokeAgentRuntimeCommandCommand({
     agentRuntimeArn: runtimeArn,
     runtimeSessionId: sessionId,

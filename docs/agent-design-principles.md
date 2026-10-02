@@ -31,6 +31,20 @@ over `user_id` so it appears in **no** model-facing signature —
 with `ast` and fails if a `@strands_tool` declares one. A parameter the model can
 fill is a parameter a prompt injection can fill.
 
+Hiding the argument from the model is not the same as binding it. It stops the
+model, and so prompt injection, from naming another user; it did not stop a *user*.
+Anyone in the pool with a valid idToken and a tool permit could call the Gateway's
+MCP endpoint directly with someone else's `sub`, because the Cedar permit names the
+tool, not the argument. `scripts/tool_binding.py` adds one forbid per per-user tool
+(`unless { context.input has user_id && context.input.user_id == principal.id }`),
+and it depends on a fact that inverts the earlier design: Cedar can only read an
+argument the schema **declares**. The schemas had left `user_id` out on purpose, so
+no model would see a field to fill; with it undeclared, the forbid was ACTIVE and
+denied every call, the caller's own included. So the field is declared for the
+policy engine and still stripped from everything a model is shown. Measured: own
+`sub` allowed, another user's `sub` or a missing `user_id` denied, about 45 ms per
+call. **Bind the argument, not just the tool.**
+
 ### 1.2 Authorisation belongs on the server, even when the client already filters
 
 The grant used to arrive as `X-A2A-Allowed-Skills`, a header the *client* set, and
@@ -202,16 +216,26 @@ tools Gateway with it so Cedar evaluates the real user. The runtime holds no dev
 permissions of its own. The orchestrator's session id is not a credential and
 travels separately, in the A2A message metadata (`shared/a2a_session.py`).
 
+The first hop is held to the same rule. The orchestrator's Runtime validates the
+chatbot's bearer, and `agent/caller.py` verifies it again and takes the actor from
+it alone; the request body's `userId` used to decide whose memory, skills and
+settings a turn read, so naming another user's email was enough to read them. Nor
+is a session id an identity: AgentCore does not tie a `runtimeSessionId` to a user
+(measured: one user's valid token could invoke, run commands in and stop another
+user's session), so `agent/session_guard.py` binds each session to its first
+verified `sub`, and the chatbot's session ids are random.
+
 **Header allowlist (still applies, on every Runtime hop).** A header the Runtime
 does not declare in `requestHeaderConfiguration.requestHeaderAllowlist` is silently
 stripped before the container sees it. Measured on the sub-agent Runtimes: with
 `Authorization` absent from the allowlist, a fully granted user's request was
 admitted by the authorizer and reached the container with no bearer at all, so the
 container refused — the platform said yes and the container said no, which reads
-like a container bug. The orchestrator's own Runtime is `AWS_IAM`, cannot allowlist
-`Authorization`, and has the same requirement for
-`X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`, the header the chatbot uses to
-forward the idToken.
+like a container bug. The orchestrator's own Runtime has been `CUSTOM_JWT` since
+2026-10-02 and needs `Authorization` allowlisted for the same reason; under its
+former `AWS_IAM` auth, which cannot allowlist `Authorization`, the requirement fell
+on `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`, the header the chatbot then
+used to forward the idToken.
 
 ### 1.12 Scheduled actions should be authorised like typed ones
 
@@ -280,6 +304,26 @@ fix was not more logging — there was already a warning. It was returning
 `catalogError` alongside the empty list so the console can render the reason
 instead of the neutral empty state. When two causes produce the same output, the
 cheapest permanent fix is usually to make the outputs differ.
+
+### 1.14 A deploy that changes who is trusted must fail the deploy
+
+`UpdateAgentRuntime` is a full PUT — a field left out is cleared — and
+`agentcore deploy` rewrites a runtime from `agentcore.json`. Either can quietly put
+a CUSTOM_JWT runtime back on AWS_IAM, or drop `Authorization` from its header
+allowlist. Three scripts patched the end-user runtimes, each listing its own fields,
+which is how a runtime had already lost its header allowlist and its
+`/mnt/workspace` mount in changes about neither. Losing the authorizer is the same
+bug with a worse symptom: the deploy succeeds and the edge simply stops checking who
+is calling.
+
+So inbound auth has one writer and a read-back. `scripts/runtime_inbound.py` passes
+back every field `GetAgentRuntime` returned that the update accepts (read from the
+SDK service model, not from the docs), and `verify_inbound` fails the deploy unless
+the runtime reads back as CUSTOM_JWT with `Authorization` allowlisted. The container
+verifies the token a second time anyway (`agent/caller.py`), so a runtime that got
+past both would refuse requests rather than believe them. **Who is trusted must
+never change as a side effect: check it where it is set, and fail closed where it
+is used.**
 
 ---
 

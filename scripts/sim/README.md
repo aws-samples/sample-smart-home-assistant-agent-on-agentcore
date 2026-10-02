@@ -2,9 +2,10 @@
 
 Generates **real** agent traffic so the Overview ops dashboard and AgentCore
 Evaluations have something to show. Test users sign in through Cognito and talk
-to the deployed runtime over the same SigV4 `/invocations` path the chatbot
-uses, so the telemetry (spans, tokens, sessions, eval scores) is
-indistinguishable from real usage.
+to the deployed runtime over the same `/invocations` path the chatbot uses —
+`Authorization: Bearer <idToken>`, no `userId` in the body, because the runtime
+is CUSTOM_JWT and takes the user from the verified token only — so the telemetry
+(spans, tokens, sessions, eval scores) is indistinguishable from real usage.
 
 > **Running this before a demo?** The step-by-step runbook — prerequisites,
 > what to verify afterwards, troubleshooting — is
@@ -72,8 +73,19 @@ Setup is idempotent: existing users are reused, not recreated.
 ## Gotchas worth knowing
 
 - **`SIM_USER_PASSWORD` is required.** Nothing is hard-coded.
+- **`setup` signs in as the platform admin**, whose password is no longer a stack
+  output: `scripts/admin_credentials.py` reads `SMARTHOME_ADMIN_PASSWORD` if set,
+  otherwise the `smarthome/admin-password` secret with your own AWS credentials
+  (so they need read access to it), and never prints it. `status` makes no admin
+  call and does not need it.
 - **Session ids must be ≥33 characters.** AgentCore rejects shorter ones with a
-  400. The chatbot's `user-session-{sub}-{epoch_ms}` shape is what we mirror.
+  400. The harness uses `user-session-{sub}-{epoch_ms}` (~63 chars), the chatbot's
+  former shape; the chatbot itself now uses a random `user-session-<uuid>`. The
+  agent binds each session to the first verified user that reaches it
+  (`agent/session_guard.py`), so a second persona reusing an id would be refused.
+- **A long run re-signs in rather than refreshing credentials.** The bearer is the
+  idToken (1h), and the edge refuses an expired one, so `AgentUser` signs in again
+  a minute before `exp`.
 - **Granting tools returns 200 before it takes effect.** The Cedar attach can
   still fail afterwards, and a failed attach means the gateway serves that user
   *zero* tools while the agent just answers "that's beyond my knowledge" — no

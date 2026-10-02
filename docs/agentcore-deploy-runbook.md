@@ -105,6 +105,32 @@ python publish_skill.py --list      # 列出 registry 里所有 SKILL 记录(任
 能列出来说明: 凭据、区域、registryId、boto3 版本四件事全对。这一条命令是整场演示
 最省时间的前置检查。
 
+**基座的主 Agent 要是刚改过代码**, 先按这个顺序部署完再开始演示(每一步为什么不能省, 见
+[管理员手册 §2.5](admin_manual_管理员使用手册.md#2-agent-代码快速部署)):
+
+```bash
+# 在仓库根目录执行
+./venv/bin/python scripts/sync-agent-code.py                       # 先同步, 否则部署的是旧拷贝
+(cd .agentcore-project/smarthome && agentcore deploy -y)
+./venv/bin/python scripts/restore-text-runtime-config.py            # env + CUSTOM_JWT + Authorization 白名单, 回读校验
+./venv/bin/python scripts/restore-text-runtime-config.py --bundles  # A/B bundles 分支镜像主 runtime(同一份 CodeZip)
+./venv/bin/python scripts/restore-text-runtime-config.py --voice    # 语音 runtime 跑的就是文本 runtime 的 CodeZip
+```
+
+**不要**在 `.agentcore-project/voice-workdir/` 里跑 `agentcore deploy`: 新版 CLI 把那个项目改写成了
+`harnesses`, 在那里 deploy 不会更新语音 runtime, 还可能把它删掉。三条 restore 任何一条回读不到
+CUSTOM_JWT 都会非零退出 —— 这时 chatbot 每一轮都会被拒, 别开始演示。
+
+下文用到的 `$ID_TOKEN` 是**管理员**的 idToken。管理员密码由 Secrets Manager 生成
+(`smarthome/admin-password`), 不在 `cdk-outputs.json` 里; 用仓库里的 helper 取 token, 密码不会经过
+shell 或终端输出:
+
+```bash
+# 在仓库根目录执行; 需要能读这个 secret 的 AWS 凭证(或先 export SMARTHOME_ADMIN_PASSWORD)
+ID_TOKEN=$(./venv/bin/python -c "import json,sys; sys.path.insert(0,'scripts'); \
+import admin_credentials as a; o=json.load(open('cdk-outputs.json')); print(a.admin_id_token(o[next(iter(o))]))")
+```
+
 ---
 
 ## Flow A — A2A Sub-Agent 部署流程
@@ -325,7 +351,7 @@ aws logs filter-log-events \
   --query 'events[].message' --output text | tail -2
 ```
 
-会打印 `delegated turn: orchestrator session=user-session-<sub>-<epoch>` —— 和主 Agent 那一
+会打印 `delegated turn: orchestrator session=user-session-<uuid>` —— 和主 Agent 那一
 轮是同一个 id。它走两条通道: 平台原生的 session 头(让 AgentCore 把这个 id 采纳为子 Agent
 的 `runtimeSessionId`, 所以子 Agent 的 span 和日志流名都带它)+ A2A `Message.metadata`
 (容器唯一能读到的通道 —— AgentCore 的 header allowlist 不放行 `x-amzn-` 头)。
@@ -554,6 +580,8 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 | 迁移到门钥匙之后一批用户突然全被拒 | 授权侧还没发门钥匙就先翻了 authorizer —— 顺序反了 | `scripts/migrate-a2a-door-groups.py --rollback --apply` 回退, 回填后再翻 |
 | 部署后每轮对话 `424 ... Received error (502) from runtime`, 日志里 `ImportError` | `agentcore deploy` 用 `uv` 按 **pyproject.toml**(不是 requirements.txt)重新解析依赖, 未锁版本的包漂移 (2026-09-18: mcp 1.29 → 2.1.1 删掉了 `streamablehttp_client`); 部署本身报成功 | 依赖已在 `agent/pyproject.toml` 与 `requirements.txt` 中钉死(2026-09-18 升到 strands[bidi] 1.56 / mcp 2.1.1 / bedrock-agentcore 1.23.1); 升级流程: `uv venv --python 3.14` 装新版本 → 跑 `agent/tests` → 导入 agent.py / voice_agent.py → 部署 → 一轮真实 chatbot 对话。MCP 连接改用 `MCPClient(url=, headers=)`, 不再依赖 mcp 的 transport 函数。任何 orchestrator 部署后, 先在 `-DEFAULT` 日志组 grep `Traceback` 再宣布成功 |
 | 部署后容器 401 / 拒绝一切请求 | 只跑了 `agentcore deploy`, 没做部署后 patch(env / authorizer / header allowlist) | 重跑 `deploy_runtime.py`(幂等) |
+| 主 Agent 部署后 chatbot 每轮都回「请重新登录」, 或语音连上即断(关闭码 4401 / 1006) | 文本或语音 runtime 不再是 CUSTOM_JWT, 或 `Authorization` 不在白名单里, 容器拿不到可验的 token | 按 §0 的顺序重跑 `restore-text-runtime-config.py`(及 `--voice`); 它会回读, 不符就报错 |
+| 调 `InvokeAgentRuntimeCommand` / `StopRuntimeSession` 报 `Authorization method mismatch` | runtime 是 CUSTOM_JWT, **所有**操作都拒绝 SigV4 | 用 bearer(用户或管理员的 idToken), 不要用 IAM 凭证签名 |
 | 导入的 skill 没有工具 | frontmatter 写了 `allowed-tools`(连字符) | 改成 `allowed_tools` |
 | registry 里改了但 agent 行为没变 | 两个存储解耦, DynamoDB 里还是导入时的旧内容 | 重新导入 |
 | 子 Agent 启动即崩(ImportError) | `pyproject.toml` 少了代码 import 的依赖 | 依赖清单要覆盖所有 import(`python-jose`, `mcp` 等) |

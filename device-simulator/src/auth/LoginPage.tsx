@@ -9,10 +9,15 @@ import Header from '@cloudscape-design/components/header';
 import Input from '@cloudscape-design/components/input';
 import SpaceBetween from '@cloudscape-design/components/space-between';
 import { signIn, signUp, confirmSignUp, AuthTokens } from './CognitoAuth';
+import { currentBrand } from './brand';
+import { signInErrorText } from './brandConfig';
+import { beginHostedSignIn } from './HostedLogin';
 import { useI18n } from '../i18n';
 
 interface Props {
   onAuthenticated: (tokens: AuthTokens) => void;
+  /** Why the last managed-login redirect did not sign the user in. */
+  initialError?: string;
 }
 
 type Mode = 'signIn' | 'signUp' | 'confirm';
@@ -26,13 +31,14 @@ function getInitialUsername(): string {
   }
 }
 
-const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
+const LoginPage: React.FC<Props> = ({ onAuthenticated, initialError }) => {
+  const brand = currentBrand();
   const [mode, setMode] = useState<Mode>('signIn');
   const [username, setUsername] = useState(getInitialUsername);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError ?? '');
   const [loading, setLoading] = useState(false);
   const { t, language, setLanguage } = useI18n();
 
@@ -43,8 +49,20 @@ const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
       const tokens = await signIn(username, password);
       onAuthenticated(tokens);
     } catch (err: any) {
-      setError(err.message || 'Sign-in failed.');
+      setError(signInErrorText(err.message, 'Sign-in failed.'));
     } finally {
+      setLoading(false);
+    }
+  };
+
+  // Leaves the page for managed login; only comes back here on failure.
+  const handleHostedSignIn = async () => {
+    setError('');
+    setLoading(true);
+    try {
+      await beginHostedSignIn(brand);
+    } catch (err: any) {
+      setError(signInErrorText(err.message, 'Sign-in failed.'));
       setLoading(false);
     }
   };
@@ -92,11 +110,21 @@ const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
         <Container
           header={
             <Header variant="h1" description={subtitle}>
-              {t('login.title')}
+              <span style={brand.color ? { borderLeft: `4px solid ${brand.color}`, paddingLeft: 10 } : undefined}>
+                {`${brand.displayName} · ${t('login.title')}`}
+              </span>
             </Header>
           }
         >
-          {mode === 'signIn' && (
+          {brand.login === 'oidc' && (
+            <SpaceBetween size="l">
+              {error && <Alert type="error" header={t('login.oidc.failed')}>{error}</Alert>}
+              <Button variant="primary" fullWidth loading={loading} onClick={() => { void handleHostedSignIn(); }}>
+                {t('login.oidc.signIn').replace('{brand}', brand.displayName)}
+              </Button>
+            </SpaceBetween>
+          )}
+          {brand.login === 'password' && mode === 'signIn' && (
             <form onSubmit={(e) => { e.preventDefault(); void handleSignIn(); }}>
               <Form
                 actions={
@@ -122,7 +150,7 @@ const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
               </Form>
             </form>
           )}
-          {mode === 'signUp' && (
+          {brand.login === 'password' && mode === 'signUp' && (
             <form onSubmit={(e) => { e.preventDefault(); void handleSignUp(); }}>
               <Form
                 actions={
@@ -151,7 +179,7 @@ const LoginPage: React.FC<Props> = ({ onAuthenticated }) => {
               </Form>
             </form>
           )}
-          {mode === 'confirm' && (
+          {brand.login === 'password' && mode === 'confirm' && (
             <form onSubmit={(e) => { e.preventDefault(); void handleConfirm(); }}>
               <Form
                 actions={

@@ -58,6 +58,26 @@ def _ddb_table():
     return boto3.resource("dynamodb", region_name=AWS_REGION).Table(SKILLS_TABLE_NAME)
 
 
+_cognito_client = None
+
+
+def _scope_key(scope: str) -> str:
+    """`__global__` / `__brand_<id>__` unchanged; a user identifier -> their sub.
+
+    A per-user scope keys `__opt_*__` rows and, on apply, the user's
+    `__prompt_<type>__` row — both per-user rows, so keyed by sub like every other
+    (user_keys.py). The console sends the user's email; one several users share is
+    refused (409) rather than guessed.
+    """
+    import user_keys
+
+    global _cognito_client
+    if _cognito_client is None:
+        _cognito_client = boto3.client("cognito-idp", region_name=AWS_REGION)
+    return user_keys.resolve(_cognito_client, os.environ.get("COGNITO_USER_POOL_ID", ""),
+                             scope or "__global__").key
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -240,7 +260,7 @@ def start_recommendation(event):
     if g:
         return g
     body = json.loads(event.get("body") or "{}")
-    scope = body.get("scope", "__global__")
+    scope = _scope_key(body.get("scope", "__global__"))
     agent_type = body.get("agentType", "")
     if not _valid_agent_type(agent_type):
         return _resp(400, {"error": "ValidationException", "message": "agentType must be text|voice|tool_desc"})
@@ -325,7 +345,7 @@ def list_recommendations(event):
     g = _preview_guard()
     if g:
         return g
-    scope = (event.get("queryStringParameters") or {}).get("scope", "__global__")
+    scope = _scope_key((event.get("queryStringParameters") or {}).get("scope", "__global__"))
     rows = _query_opt_rows(scope, "rec")
     out = []
     for r in rows:
@@ -580,7 +600,7 @@ def list_bundles(event):
     if g:
         return g
     qs = event.get("queryStringParameters") or {}
-    scope = qs.get("scope", "__global__")
+    scope = _scope_key(qs.get("scope", "__global__"))
     rows = _query_opt_rows(scope, "bundle")
     out = []
     for r in rows:
@@ -632,7 +652,7 @@ def create_bundle(event):
     if g:
         return g
     body = json.loads(event.get("body") or "{}")
-    scope = body.get("scope", "__global__")
+    scope = _scope_key(body.get("scope", "__global__"))
     agent_type = body.get("agentType")
     if agent_type != "tool_desc":
         return _resp(400, {"error": "ValidationException",
