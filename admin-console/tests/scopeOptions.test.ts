@@ -43,3 +43,25 @@ test('a scope key in words', () => {
   assert.equal(scopeLabel('sub-c', labels, brands, users), 'alice@example.com');
   assert.equal(scopeLabel('nobody', labels, brands, users), 'nobody');
 });
+
+// --- A brand administrator's picker (auth/roles.ts) ---------------------------------
+
+test('a brand admin is never offered the platform, nor another brand or its users', () => {
+  const values = buildScopeOptions({ labels, brands, users, allowedBrands: ['aws-a'] }).map((o) => o.value);
+  assert.deepEqual(values, ['__brand_aws-a__', 'sub-a']);
+});
+
+test('includePlatform cannot put the platform back for a brand admin', () => {
+  const values = buildScopeOptions({
+    labels, brands, users, includePlatform: true, includeBrands: false, allowedBrands: ['aws-b'],
+  }).map((o) => o.value);
+  assert.deepEqual(values, ['sub-b']);
+});
+
+test('a raw row key whose user (and so brand) is unknown is not offered to a brand admin', () => {
+  const values = buildScopeOptions({
+    labels, brands, users, allowedBrands: ['aws-a', 'aws-b'],
+    userKeys: ['__global__', 'legacy@example.com', 'sub-a', 'sub-b', 'sub-c', '__brand_aws-a__'],
+  }).map((o) => o.value);
+  assert.deepEqual(values, ['__brand_aws-a__', '__brand_aws-b__', 'sub-a', 'sub-b']);
+});

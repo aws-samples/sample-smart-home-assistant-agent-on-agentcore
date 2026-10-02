@@ -154,7 +154,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 
 用管理员账号登录：用户名 `admin@smarthome.local`，密码从 Secrets Manager 的 `smarthome/admin-password` 取（见[快速开始](#快速开始)）。登录页也提供 **自助注册** 通道（邮箱即用户名，Cognito 发 6 位验证码验证邮箱）。
 
-> **注册 ≠ 有管理员权限。** 本控制台只对 `admin` 组成员开放。新注册的账号能登录，但会看到"访问被拒绝"，需要联系管理员把你加入 `admin` 组（Admin Console → Build → Identity 页的 `Make Admin`，或 `aws cognito-idp admin-add-user-to-group`）。在此之前可以直接使用**聊天机器人** —— 所有终端用户功能（智能家居对话、设备控制、知识库问答）都不需要管理员权限。注册页和"访问被拒绝"页都给出了聊天机器人的直达链接。
+> **注册 ≠ 有管理员权限。** 本控制台只对 `admin` 组成员（平台管理员）和品牌管理员开放。新注册的账号能登录，但会看到"访问被拒绝"，需要联系管理员把你加入 `admin` 组（Admin Console → Build → Identity 页的 `Make Admin`，或 `aws cognito-idp admin-add-user-to-group`），或在 Identity 页把你设为某个品牌的管理员。在此之前可以直接使用**聊天机器人** —— 所有终端用户功能（智能家居对话、设备控制、知识库问答）都不需要管理员权限。注册页和"访问被拒绝"页都给出了聊天机器人的直达链接。
 
 左侧导航按 Agent 生命周期分成四段，共 18 个页面：
 
@@ -168,17 +168,19 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 | Build | **Prompt** | 编辑文字/语音 agent 与各子 Agent 的 system prompt（平台默认 + 品牌人设 + 按用户追加，范围可选品牌），运行时叠加拼接；追加层永远不会替换出厂 prompt |
 | Build | **Tool Policy** | 按用户配置可调用的工具（Cedar 策略）；内置工具与 Gateway 工具并列并用 Badge 区分；ENFORCE / LOG_ONLY 切换。每个 Gateway 工具旁列出**谁在用它** —— 撤掉 `control_device` 会同时停掉聊天指令、定时场景和两个子 Agent |
 | Build | **子 Agent 策略（SubAgent Policy）** | 按 skill 授权 A2A 专家 Agent（`#/subAgentPolicy`）：范围选「全局默认（所有用户）」或某个用户（品牌这一层在「品牌」页编辑，预览按平台 → 品牌 → 用户三层显示），展开 agent 勾选 skill 后保存。授权落成 Cognito 组 / token claim，用户**重新登录**后生效；在用户范围下单独配置成空列表即可把全局授权从该用户身上收回 |
-| Build | **品牌（Brands）** | 编辑某个品牌这一层（`#/brands`，平台 → 品牌 → 用户的中间层）：人设（文字/语音 prompt 追加）、模型、子 Agent 允许/屏蔽/继承、工具允许/屏蔽/继承（Cedar `getTag("brand")`）、对该品牌关闭的平台 skill、入口环境、设备目录、请求配额（Gateway 限流）与月度 Token 预算 |
+| Build | **品牌（Brands）** | 编辑某个品牌这一层（`#/brands`，平台 → 品牌 → 用户的中间层）：人设（文字/语音 prompt 追加）、模型、子 Agent 允许/屏蔽/继承、工具允许/屏蔽/继承（Cedar `getTag("brand")`）、对该品牌关闭的平台 skill、入口环境、设备目录、请求配额（Gateway 限流）与月度 Token 预算（配额与预算对品牌管理员只读） |
 | Build | **Memories** | 查看每个用户的长期记忆（事实 + 偏好 + 情景，来自 AgentCore Memory 的四种内置策略） |
 | Build | **Knowledge Base** | 上传文档到企业知识库（PDF、TXT、MD、DOCX、CSV 等）；一键触发 Bedrock KB 向量化同步；每个文档属于平台、某个品牌或某个用户（按 sub）三种范围之一 |
-| Build | **Identity** | 已注册用户表，**以及全部用户管理**：新增用户、提权/降权、删除（原先在 Overview，已统一收敛到此处；不能对自己降权或删除） |
+| Build | **Identity** | 已注册用户表，**以及全部用户管理**：新增用户、提权/降权、删除，以及「品牌管理员」列（平台管理员为用户指定可管理的品牌）（原先在 Overview，已统一收敛到此处；不能对自己降权或删除） |
 | **Deploy** | **Instance Type** | 计算实例类型（当前 MicroVM，EC2 规划中） |
 | Deploy | **Sessions** | 每次登录的运行时会话列表（用户 / 类型 / 会话 ID / 最近活跃 / 近 7 天 Token，**并标出 token 归属的 agent**）、一键 Stop，以及 **Remote Shell**（在 Runtime 容器里执行 shell 命令，stdout/stderr 流式回传） |
-| **Assess** | **Agent Guardrails** | 跳转 AgentCore Evaluator + Bedrock Guardrails 控制台 |
+| **Assess** | **Agent Guardrails** | 跳转 AgentCore Evaluator + Bedrock Guardrails 控制台。Gateway 上的内容护栏（KB、Web Search 与 A2A 委派的提示词攻击和密钥筛查）由 `scripts/apply-guardrails.py` 施加，不在此页管理，见[管理员手册 §4.7](docs/admin_manual_管理员使用手册.md#47-内容护栏gateway-上的-guardrail-策略2026-10-02-起) |
 | Assess | **Scenarios** | 所有用户的自动化场景：触发条件、真实 cron + 时区、最近一次是否执行成功。「同步定时任务」按钮对账 EventBridge Scheduler；**「场景即代码」**导出/导入 JSON |
 | Assess | **Observability** | 跳转 CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | 跳转 AgentCore Evaluations 控制台 |
 | Assess | **Optimization** | AgentCore Optimization：推荐、配置包、目标级 A/B 测试、按用户配置入口环境（entryEnvironment）。优化目标可选**任意已部署的 Agent**（下拉选项来自机队，不是硬编码） |
+
+> **品牌管理员**（`brand-admin-<id>` 组）只看到 Overview、Models、Skills、Prompt、Tool Policy、子 Agent 策略、品牌、Memories、Knowledge Base、Identity、Sessions 这 11 页，范围和用户下拉只列自己的品牌及其用户；Registry、Optimization、场景等平台级页面隐藏，服务端对这些路由返回 403。详见[管理员手册 §3.4](docs/admin_manual_管理员使用手册.md#34-品牌管理员分级管理2026-10-02-起)。
 
 #### Agent 运维统计大屏（Overview 页内）
 
@@ -325,8 +327,9 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 ./venv/bin/python scripts/measure-baseline.py --repeats 3 --label baseline   # 10 条固定 prompt
 ./venv/bin/python scripts/ab-delegation-brief.py       # 单项 A/B：委派设备清单
 ./venv/bin/python scripts/ab-parallel-delegation.py    # 单项 A/B：并行委派
-./venv/bin/python scripts/probe-routing.py             # 实际路由到哪（读 span）
+./venv/bin/python scripts/probe-routing.py             # 实际路由到哪（读 span）；--as <邮箱> 以测试用户探测（密码放 PROBE_USER_PASSWORD）
 ./venv/bin/python scripts/check-registry-wiring.py     # 四处 REGISTRY_ID 是否一致、registry 是否可用
+GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <测试用户>  # Guardrail 拦截率、误报率与延迟
 ```
 
 已完成的优化：
@@ -345,6 +348,7 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 给自助注册的用户开通管理控制台权限。两种方式：
 
 - **控制台**：Admin Console → Build → **Identity** 页，找到该用户点 `Make Admin`。
+- **品牌管理员**（只管某个品牌）：同一页「品牌管理员」列点 `编辑`，选品牌后保存。应使用未绑定品牌的平台账号，见[管理员手册 §3.4](docs/admin_manual_管理员使用手册.md#34-品牌管理员分级管理2026-10-02-起)。
 - **命令行**：
 
   ```bash
@@ -565,8 +569,9 @@ cd cdk && npx cdk destroy --all --force
 
 ### 管理控制台相关
 
-- **`Access Denied`** → 登录用户必须在 Cognito `admin` 组
-- **管理 API 403 `Forbidden: admin group required`** → JWT `cognito:groups` claim 必须含 `admin`
+- **`Access Denied`** → 登录用户必须在 Cognito `admin` 组，或是某个 ACTIVE 品牌的 `brand-admin-<id>` 组成员；刚设完要重新登录
+- **管理 API 403 `Forbidden: admin group required`** → JWT `cognito:groups` claim 必须含 `admin`（或 ACTIVE 品牌的 `brand-admin-<id>`）
+- **管理 API 403 `Forbidden for a brand administrator: ...`** → 品牌管理员访问了平台专属的路由（Registry、Optimization、配额与预算、平台层写入等）或别的品牌，属预期行为
 - **技能加载失败** → 检查 AgentCore Runtime 的 `SKILLS_TABLE_NAME` 环境变量和 DynamoDB 权限；聊天机器人硬刷新（`Ctrl+Shift+R`）清缓存。（以前「会话显示 "default"」也归在这里：那是请求体没带 `userId` 时的兜底身份。现在身份只取自已验证的 token，没有 token 的请求直接被拒，不会再出现 `default`。）
 
 ---
@@ -735,7 +740,7 @@ python scripts/measure-baseline.py             # 换模型后的延迟基线
 |------|------|
 | 本 README | 部署、使用、本地开发、成本估算、故障排除 |
 | [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | 架构图、组件设计、认证模型、语音模式实现细节、**A2A 专家 Agent 的身份透传与 skill 强制**、**SubAgent Policy 与 Cognito 组授权（§9.5.1，含 Cedar 为何不可用的实测）**、**双 endpoint 模型通路与 Bedrock Mantle（§8.8）**、**场景编排与定时执行**、**Agents 机队页**、AgentCore CLI 坑、运维大屏与测试数据设计、API 参考、MQTT 命令、技术选型 |
-| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | 管理员运维手册:部署闭环、身份接入、权限管控(含授权复核与工具影响面)、质量评估、提示词优化、Skill 审批流水线、**Agents 机队与逐个 Agent prompt**、**场景联动与定时自动化**、Session 调试、运维大屏、`cdk deploy` 环境变量陷阱 |
+| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | 管理员运维手册:部署闭环、身份接入、**品牌管理员(分级管理)**、权限管控(含授权复核与工具影响面)、**Gateway 内容护栏(Guardrail 策略)**、质量评估、提示词优化、Skill 审批流水线、**Agents 机队与逐个 Agent prompt**、**场景联动与定时自动化**、Session 调试、运维大屏、`cdk deploy` 环境变量陷阱 |
 | [`docs/agent-design-principles-zh.md`](docs/agent-design-principles-zh.md) | **Agent 设计理念(中文)**:Harness 设计、Context 工程、Prompt 设计三章。每条都配本仓 file:line 与实测数字;与预期相反的结论会写明预期本身 |
 | [`docs/agent-design-principles.md`](docs/agent-design-principles.md) | 同上,英文版 |
 | [`scripts/sim/README.md`](scripts/sim/README.md) | 模拟用户脚本:persona 配置、覆盖范围、安全边界与已知坑位 |
@@ -917,7 +922,7 @@ An existing deployment moves off the old fixed password at its next `cdk deploy`
 
 Log in as `admin@smarthome.local` with the password from the Secrets Manager secret `smarthome/admin-password` (see [Quick Start](#quick-start)). The login page also offers **self-service registration** (the email is the username; Cognito emails a 6-digit code to verify it).
 
-> **Registering does not grant admin permission.** This console is open only to members of the `admin` group. A newly registered account can sign in but lands on "Access Denied" until an administrator adds it to the group (`Make Admin` on Build → Identity, or `aws cognito-idp admin-add-user-to-group`). Until then, use the **chatbot** — every end-user capability (smart home conversation, device control, knowledge base) works without admin rights. Both the sign-up form and the Access Denied page link straight to it.
+> **Registering does not grant admin permission.** This console is open only to members of the `admin` group (platform admins) and to brand admins. A newly registered account can sign in but lands on "Access Denied" until an administrator adds it to the group (`Make Admin` on Build → Identity, or `aws cognito-idp admin-add-user-to-group`) or makes it a brand's admin on the Identity page. Until then, use the **chatbot** — every end-user capability (smart home conversation, device control, knowledge base) works without admin rights. Both the sign-up form and the Access Denied page link straight to it.
 
 The side navigation groups 18 pages by agent lifecycle stage:
 
@@ -931,17 +936,19 @@ The side navigation groups 18 pages by agent lifecycle stage:
 | Build | **Prompt** | Edit the text / voice agent and sub-agent system prompts (platform default + brand persona + per-user addendum; a brand can be the scope); the runtime concatenates them, and an addendum never replaces the shipped prompt |
 | Build | **Tool Policy** | Configure per-user tool permissions (Cedar policies); built-in and gateway tools listed side-by-side with source badges; toggle ENFORCE / LOG_ONLY. Each gateway tool also names **who calls it** — revoking `control_device` stops chat commands, scheduled scenes and two specialists |
 | Build | **SubAgent Policy** | Grant A2A specialist agents per skill (`#/subAgentPolicy`): pick the scope (global default or one user; the brand layer is edited on the Brands page and the preview shows platform, brand and user), expand an agent, tick skills, save. Grants become Cognito groups / token claims and take effect after the user **signs in again**; an explicit empty list in a user scope takes a global grant away from that one user |
-| Build | **Brands** | Edit one brand's layer (`#/brands`, between platform and user): persona (text / voice prompt addendum), model, sub-agents allow / block / inherit, tools allow / block / inherit (Cedar `getTag("brand")`), platform skills disabled for the brand, entry environment, device catalog, request quota (gateway rate limits) and monthly token budget |
+| Build | **Brands** | Edit one brand's layer (`#/brands`, between platform and user): persona (text / voice prompt addendum), model, sub-agents allow / block / inherit, tools allow / block / inherit (Cedar `getTag("brand")`), platform skills disabled for the brand, entry environment, device catalog, request quota (gateway rate limits) and monthly token budget (quota and budget are read-only to a brand admin) |
 | Build | **Memories** | View each user's long-term memory (facts + preferences + episodes, from AgentCore Memory's four built-in strategies) |
 | Build | **Knowledge Base** | Upload documents to the enterprise KB (PDF, TXT, MD, DOCX, CSV, ...); one-click Bedrock KB vectorization sync; each document is in one scope: the platform, a brand, or a user (by sub) |
-| Build | **Identity** | Registered-users table **and all user management**: create, promote/demote admin, delete. (These lived on Overview previously; consolidated here. Self-demotion and self-deletion stay disabled.) |
+| Build | **Identity** | Registered-users table **and all user management**: create, promote/demote admin, delete, and a **Brand admin of** column where a platform admin chooses the brands a user administers. (These lived on Overview previously; consolidated here. Self-demotion and self-deletion stay disabled.) |
 | **Deploy** | **Instance Type** | Compute class configuration (MicroVM today, EC2 planned) |
 | Deploy | **Sessions** | Per-login runtime sessions (user / kind / session ID / last active / 7-day tokens, **labelled with the owning agent**); Stop with one click; **Remote Shell** streams shell commands inside the runtime container — admin-only SSH-style debug console |
-| **Assess** | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles |
+| **Assess** | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles. The content guardrails on the gateways (prompt-attack and secrets screening of KB, web search and A2A delegations) are applied by `scripts/apply-guardrails.py`, not from this page; see [architecture §9.5.2](docs/architecture-and-design.md#952-guardrails-in-agentcore-policy) |
 | Assess | **Scenarios** | Every user's automations: trigger, live cron + timezone, and whether the last run worked. **Reconcile Schedules** reconciles EventBridge Scheduler; **Scenes as Code** exports/imports them as JSON |
 | Assess | **Observability** | Link to CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | Link to the AgentCore Evaluations console |
 | Assess | **Optimization** | AgentCore Optimization: recommendations, configuration bundles, target-based A/B tests, per-tenant entry environment. The target can be **any deployed agent** — the options come from the fleet, not a hardcoded list |
+
+> **Brand admins** (`brand-admin-<id>` groups) see 11 pages (Overview, Models, Skills, Prompt, Tool Policy, SubAgent Policy, Brands, Memories, Knowledge Base, Identity, Sessions), with pickers limited to their own brands and those brands' users; the registry, Optimization, Scenarios and the other platform pages are hidden, and the server answers 403 on their routes. See [architecture §9.4.4](docs/architecture-and-design.md#944-tiered-administration-platform-and-brand-admins).
 
 #### Agent operations dashboard (on Overview)
 
@@ -1093,8 +1100,9 @@ columns are explained in
 ./venv/bin/python scripts/measure-baseline.py --repeats 3 --label baseline   # 10 fixed prompts
 ./venv/bin/python scripts/ab-delegation-brief.py       # A/B: the delegation device brief
 ./venv/bin/python scripts/ab-parallel-delegation.py    # A/B: parallel delegation
-./venv/bin/python scripts/probe-routing.py             # where requests actually routed (spans)
+./venv/bin/python scripts/probe-routing.py             # where requests actually routed (spans); --as <email> probes as a test user (password in PROBE_USER_PASSWORD)
 ./venv/bin/python scripts/check-registry-wiring.py     # all four REGISTRY_ID consumers agree, registry usable
+GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <test user>  # guardrail block rate, false positives, latency
 ```
 
 What has been done:
@@ -1113,6 +1121,7 @@ What has been done:
 Grant a self-registered user access to this console, either way:
 
 - **Console**: Admin Console → Build → **Identity**, find the user and click `Make Admin`.
+- **Brand admin** (one brand only): on the same page, `Edit` in the **Brand admin of** column, pick the brands, save. Use a platform account with no brand binding; see [architecture §9.4.4](docs/architecture-and-design.md#944-tiered-administration-platform-and-brand-admins).
 - **CLI**:
 
   ```bash
@@ -1318,8 +1327,9 @@ The teardown script only deletes resources tracked in `agentcore-state.json`.
 
 ### Admin Console
 
-- **`Access Denied`** → logged-in user must belong to the `admin` Cognito group
-- **Admin API returns 403 `Forbidden: admin group required`** → same — JWT `cognito:groups` claim must contain `admin`
+- **`Access Denied`** → logged-in user must belong to the `admin` Cognito group, or to a `brand-admin-<id>` group of an active brand; sign in again after being made one
+- **Admin API returns 403 `Forbidden: admin group required`** → same — JWT `cognito:groups` claim must contain `admin` (or an active brand's `brand-admin-<id>`)
+- **Admin API returns 403 `Forbidden for a brand administrator: ...`** → a brand admin reached a platform-only route (registry, optimization, quota and budget, platform-layer writes, ...) or another brand; expected
 - **Skills not loading** → check `SKILLS_TABLE_NAME` env var on the AgentCore Runtime + DynamoDB permissions; hard-refresh the chatbot (`Ctrl+Shift+R`) to drop stale bundle. (Sessions showing user = "default" used to belong here: that was the fallback identity when the body carried no `userId`. Identity now comes only from the verified token and a request without one is refused, so `default` no longer appears.)
 
 ---
@@ -1330,7 +1340,7 @@ The teardown script only deletes resources tracked in `agentcore-state.json`.
 |----------|--------|
 | This README | Deployment, usage, local dev, cost estimation, troubleshooting |
 | [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | Architecture diagrams, component design, authentication model, voice-mode implementation details, **A2A identity forwarding and server-side skill enforcement**, **scene orchestration and scheduled execution**, **the Agents fleet page**, AgentCore CLI quirks, ops-dashboard and test-data design, API reference, MQTT schemas, technology choices |
-| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | Administrator runbook (Chinese): deploy loop, identity, permission management incl. grant verification and tool blast radius, quality evaluation, prompt optimization, skill approval pipeline, **the Agents fleet and per-agent prompts**, **scenes and scheduled automations**, session debugging, ops dashboard, the `cdk deploy` env-var trap |
+| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | Administrator runbook (Chinese): deploy loop, identity, **brand admins (tiered administration)**, permission management incl. grant verification and tool blast radius, **gateway content guardrails**, quality evaluation, prompt optimization, skill approval pipeline, **the Agents fleet and per-agent prompts**, **scenes and scheduled automations**, session debugging, ops dashboard, the `cdk deploy` env-var trap |
 | [`docs/agent-design-principles.md`](docs/agent-design-principles.md) | **Agent design principles** — Harness design, context engineering, prompt design. Every entry cites the code (`file:line`) and the number or bug that produced it; where a measurement contradicted the expectation, the expectation is named |
 | [`scripts/sim/README.md`](scripts/sim/README.md) | Simulated-users script: persona configuration, coverage, safety boundary, known gotchas |
 

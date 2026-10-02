@@ -47,6 +47,7 @@ import {
   listCognitoUsers,
   reconcileA2AGrants,
   repairA2AGrants,
+  unlessForbidden,
   updateUserA2APermissions,
 } from '../../api/adminApi';
 import {
@@ -59,6 +60,8 @@ import {
   narrows,
 } from '../../api/configLayers';
 import { useI18n } from '../../i18n';
+import { useRole } from '../../auth/RoleContext';
+import { allowedBrandsFor, isBrandAdmin, roleUsersOf } from '../../auth/roles';
 import { useBrands } from '../Brands/useBrands';
 import { buildScopeOptions, scopeLabel } from '../scopeOptions';
 
@@ -87,8 +90,15 @@ const SubAgentPolicyPage: React.FC<Props> = ({
 }) => {
   const { t } = useI18n();
   const { brands } = useBrands();
+  // A brand admin edits their brand's users only: there is no global entry for them,
+  // and the brand's own grants are on the Brands page. The page opens on the first
+  // of their users once the list arrives ("" until then).
+  const role = useRole();
+  const brandAdmin = isBrandAdmin(role);
+  const allowedBrands = allowedBrandsFor(role);
   const [users, setUsers] = useState<CognitoUserInfo[]>([]);
-  const [scope, setScope] = useState<string>(GLOBAL);
+  const [usersLoaded, setUsersLoaded] = useState(false);
+  const [scope, setScope] = useState<string>(brandAdmin ? '' : GLOBAL);
   const [agents, setAgents] = useState<A2AAvailableAgent[]>([]);
   const [catalogError, setCatalogError] = useState('');
   const [globalGrants, setGlobalGrants] = useState<Grants>({});
@@ -108,11 +118,13 @@ const SubAgentPolicyPage: React.FC<Props> = ({
 
   const loadUsers = useCallback(async () => {
     try {
-      setUsers(await listCognitoUsers());
+      setUsers(roleUsersOf(role, await listCognitoUsers()));
     } catch (err: any) {
       setError(err.message);
+    } finally {
+      setUsersLoaded(true);
     }
-  }, [setError]);
+  }, [setError, role]);
 
   /** Load the selected scope's grants, plus the layers above it for a user.
    *
@@ -133,7 +145,8 @@ const SubAgentPolicyPage: React.FC<Props> = ({
         setUserBrand('');
         setBrandGrants({});
       } else {
-        const g = own.globalGrants ?? (await getUserA2APermissions(GLOBAL)).a2aGrants;
+        const g = own.globalGrants
+          ?? (await unlessForbidden(getUserA2APermissions(GLOBAL), null))?.a2aGrants;
         setGlobalGrants(g || {});
         const brand = own.brand ?? users.find((u) => u.sub === target)?.brand ?? '';
         setUserBrand(brand);
@@ -155,7 +168,7 @@ const SubAgentPolicyPage: React.FC<Props> = ({
   }, [setError]);
 
   useEffect(() => { loadUsers(); }, [loadUsers]);
-  useEffect(() => { loadScope(scope); }, [scope, loadScope]);
+  useEffect(() => { if (scope) loadScope(scope); }, [scope, loadScope]);
 
   const labels = useMemo(() => ({
     platform: t('subagent.globalScope'),
@@ -166,9 +179,12 @@ const SubAgentPolicyPage: React.FC<Props> = ({
   // and the API refuses one it cannot resolve. Brand scopes are edited on the Brands
   // page, so they are not offered here.
   const scopeOptions = useMemo(
-    () => buildScopeOptions({ labels, brands, users, includeBrands: false }),
-    [labels, brands, users],
+    () => buildScopeOptions({ labels, brands, users, includeBrands: false, allowedBrands }),
+    [labels, brands, users, allowedBrands],
   );
+  useEffect(() => {
+    if (brandAdmin && !scope && scopeOptions.length) setScope(scopeOptions[0].value);
+  }, [brandAdmin, scope, scopeOptions]);
   const scopeName = scopeLabel(scope, labels, brands, users);
   const brandName = brands.find((b) => b.id === userBrand)?.displayName || userBrand;
 
@@ -337,13 +353,16 @@ const SubAgentPolicyPage: React.FC<Props> = ({
             description={t('subagent.scopeHint')}
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <Button
-                  iconName="refresh"
-                  loading={reconciling}
-                  onClick={() => runReconcile(false)}
-                >
-                  {t('subagent.reconcile')}
-                </Button>
+                {/* Reconcile sweeps every user in the pool: platform only. */}
+                {!brandAdmin && (
+                  <Button
+                    iconName="refresh"
+                    loading={reconciling}
+                    onClick={() => runReconcile(false)}
+                  >
+                    {t('subagent.reconcile')}
+                  </Button>
+                )}
                 <Button
                   variant="primary"
                   loading={saving}
@@ -364,7 +383,7 @@ const SubAgentPolicyPage: React.FC<Props> = ({
             <div style={{ maxWidth: 420 }}>
               <Select
                 selectedOption={
-                  scopeOptions.find((o) => o.value === scope) ?? scopeOptions[0]
+                  scopeOptions.find((o) => o.value === scope) ?? scopeOptions[0] ?? null
                 }
                 onChange={({ detail }) => setScope(detail.selectedOption.value as string)}
                 options={scopeOptions}
@@ -373,12 +392,17 @@ const SubAgentPolicyPage: React.FC<Props> = ({
             </div>
           </FormField>
 
+          {!scope && (
+            <CloudscapeBox color="text-body-secondary" padding="s">
+              {usersLoaded ? t('subagent.noBrandUsers') : <Spinner />}
+            </CloudscapeBox>
+          )}
           {scope === GLOBAL && (
             <CloudscapeBox color="text-body-secondary" fontSize="body-s">
               {t('subagent.brandsElsewhere')}
             </CloudscapeBox>
           )}
-          {scope !== GLOBAL && !loading && (
+          {!!scope && scope !== GLOBAL && !loading && (
             <CloudscapeBox color="text-body-secondary" fontSize="body-s">
               {userBrand
                 ? t('subagent.layersForUser', { brand: brandName })
@@ -386,13 +410,13 @@ const SubAgentPolicyPage: React.FC<Props> = ({
             </CloudscapeBox>
           )}
 
-          {scope !== GLOBAL && !loading && agents.length > 0 && (
+          {!!scope && scope !== GLOBAL && !loading && agents.length > 0 && (
             <CloudscapeBox color="text-body-secondary" fontSize="body-s">
               {t('subagent.overrideHint')}
             </CloudscapeBox>
           )}
 
-          {loading ? (
+          {!scope ? null : loading ? (
             <CloudscapeBox textAlign="center" padding="l"><Spinner /></CloudscapeBox>
           ) : agents.length === 0 ? (
             <CloudscapeBox color="text-body-secondary" padding="s">
@@ -481,7 +505,7 @@ const SubAgentPolicyPage: React.FC<Props> = ({
 
       {/* The preview exists because the checkbox tree cannot show replacement. A
           user with one skill ticked has been cut from four to one, not given one. */}
-      {scope !== GLOBAL && !loading && (
+      {!!scope && scope !== GLOBAL && !loading && (
         <Container
           header={
             <CloudscapeHeader variant="h3" description={t('subagent.previewHint')}>

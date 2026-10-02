@@ -27,6 +27,8 @@ import Spinner from '@cloudscape-design/components/spinner';
 import Tabs from '@cloudscape-design/components/tabs';
 import { GatewayTool, listGatewayTools } from '../../api/adminApi';
 import { useI18n } from '../../i18n';
+import { useRole } from '../../auth/RoleContext';
+import { isBrandAdmin, roleBrandsOf } from '../../auth/roles';
 import { useBrands } from './useBrands';
 import { BrandPersona } from './BrandPersona';
 import { BrandModel } from './BrandModel';
@@ -39,7 +41,12 @@ import ToolGrantsEditor from './ToolGrantsEditor';
 
 const BrandsPage: React.FC = () => {
   const { t } = useI18n();
-  const { brands, deviceCatalog, error, loading, reload } = useBrands();
+  const { brands: listed, deviceCatalog, error, loading, reload } = useBrands();
+  // GET /brands already returns only a brand admin's own brands; narrowing here too
+  // keeps an older backend from offering the others.
+  const role = useRole();
+  const brandAdmin = isBrandAdmin(role);
+  const brands = roleBrandsOf(role, listed);
   const [selectedId, setSelectedId] = useState('');
   const [tab, setTab] = useState('persona');
   const [tools, setTools] = useState<GatewayTool[]>([]);
@@ -190,7 +197,10 @@ const BrandsPage: React.FC = () => {
             {
               id: 'quota',
               label: t('brands.tab.quota'),
-              content: <BrandQuota key={brand.id} brand={brand} onSaved={() => void reload()} />,
+              // Quota and budget are platform decisions: a brand admin sees them, and
+              // the server refuses a PUT that carries them.
+              content: <BrandQuota key={brand.id} brand={brand} readOnly={brandAdmin}
+                                   onSaved={() => void reload()} />,
             },
           ]}
         />

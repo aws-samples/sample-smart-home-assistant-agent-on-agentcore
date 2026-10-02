@@ -99,7 +99,8 @@ export function TokenTrend({ spans, loading, theme, chartHeight }: Props) {
         { id: 'day', width: W_BADGE, header: t('dashboard.token.xDay'), cell: (p) => p.day.slice(0, 10) },
         { id: 'in', width: W_NUM, header: t('dashboard.token.input'), cell: (p) => p.inputTokens.toLocaleString() },
         { id: 'out', width: W_NUM, header: t('dashboard.token.output'), cell: (p) => p.outputTokens.toLocaleString() },
-        { id: 'p95', width: W_NUM, header: 'TTFT P95', cell: (p) => `${p.ttftP95.toFixed(0)}ms` },
+        { id: 'p95', width: W_NUM, header: 'TTFT P95',
+          cell: (p) => (typeof p.ttftP95 === 'number' ? `${p.ttftP95.toFixed(0)}ms` : '-') },
         { id: 'n', header: t('dashboard.token.calls'), cell: (p) => p.n },
       ]}
     />

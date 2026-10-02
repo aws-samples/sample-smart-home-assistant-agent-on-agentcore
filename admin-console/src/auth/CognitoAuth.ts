@@ -7,6 +7,7 @@ import {
 } from 'amazon-cognito-identity-js';
 import { jwtDecode } from 'jwt-decode';
 import { getConfig } from '../config';
+import { AdminRole, NO_ROLE, roleFromClaims } from './roles';
 
 function getUserPool(): CognitoUserPool {
   const config = getConfig();
@@ -64,8 +65,9 @@ export function signIn(username: string, password: string): Promise<AuthTokens> 
  * `email` is in `AutoVerifiedAttributes`.
  *
  * A new account can sign in here but will hit the "Access Denied" gate until an
- * administrator adds it to the `admin` group; until then the chatbot is the
- * usable surface. LoginPage says so on this form.
+ * administrator adds it to the `admin` group or makes it a brand administrator
+ * (`brand-admin-<id>`); until then the chatbot is the usable surface. LoginPage
+ * says so on this form.
  */
 export function signUp(email: string, password: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -175,13 +177,15 @@ export function refreshSession(): Promise<AuthTokens> {
   });
 }
 
-export async function getIsAdmin(): Promise<boolean> {
+/** The caller's console role from the idToken's `cognito:groups`: platform admin
+ *  (`admin`), brand admin (`brand-admin-<id>`), or none. Display only; the admin API
+ *  enforces every route from the same claim. */
+export async function getAdminRole(): Promise<AdminRole> {
   try {
     const token = await getIdToken();
-    const decoded = jwtDecode<CognitoIdTokenPayload>(token);
-    return decoded['cognito:groups']?.includes('admin') ?? false;
+    return roleFromClaims(jwtDecode<CognitoIdTokenPayload>(token));
   } catch {
-    return false;
+    return NO_ROLE;
   }
 }
 

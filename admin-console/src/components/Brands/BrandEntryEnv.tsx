@@ -15,9 +15,11 @@ import {
   EntryEnvironmentMode,
   PerUserPromptWillBeMaskedError,
   deleteTenantEnv,
+  getTenantEnv,
   listCognitoUsers,
   listTenantEnvs,
   putTenantEnv,
+  unlessForbidden,
 } from '../../api/adminApi';
 import { useI18n } from '../../i18n';
 import { ENTRY_MODES, INHERIT, entryModeLabelKey } from '../Optimization/entryModes';
@@ -44,14 +46,26 @@ export const BrandEntryEnv: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
     setLoading(true);
     try {
       const [envs, users] = await Promise.all([
-        listTenantEnvs(),
+        unlessForbidden(listTenantEnvs(), null),
         listCognitoUsers().catch(() => []),
       ]);
-      const mine = envs.brands.find((b) => b.brand === brand.id) || null;
+      let mine: BrandTenantEnv | null;
+      if (envs) {
+        mine = envs.brands.find((b) => b.brand === brand.id) || null;
+        const members = new Set(users.filter((u) => u.brand === brand.id).map((u) => u.sub));
+        setOwnRows(envs.users.filter((r) => r.userId && members.has(r.userId)).length);
+      } else {
+        // A brand administrator is not served the pool-wide list, only their brand's
+        // own row. A stored row reports `updatedAt` (even when null); "default" with
+        // no such key is no row at all, i.e. the brand inherits.
+        const one = await getTenantEnv(brand.scope);
+        mine = Object.prototype.hasOwnProperty.call(one, 'updatedAt')
+          ? { brand: brand.id, mode: one.mode, updatedAt: one.updatedAt, updatedBy: one.updatedBy }
+          : null;
+        setOwnRows(0);
+      }
       setRow(mine);
       setDraft(mine ? mine.mode : INHERIT);
-      const members = new Set(users.filter((u) => u.brand === brand.id).map((u) => u.sub));
-      setOwnRows(envs.users.filter((r) => r.userId && members.has(r.userId)).length);
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {

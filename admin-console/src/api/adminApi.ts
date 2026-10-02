@@ -1,5 +1,7 @@
 import { getIdToken } from '../auth/CognitoAuth';
+import { AdminRole, NO_ROLE, brandAdminRefusal } from '../auth/roles';
 import { getConfig } from '../config';
+import { translate } from '../i18n';
 import { brandScope, layerOf, Layer } from './configLayers';
 
 export interface SkillItem {
@@ -37,6 +39,63 @@ function getBaseUrl(): string {
   return url.endsWith('/') ? url.slice(0, -1) : url;
 }
 
+// ---------------------------------------------------------------------------
+// A brand administrator's refusals
+// ---------------------------------------------------------------------------
+
+/** The caller's role, set by App once it has read the idToken. Only consulted to
+ *  recognise a 403 the server sent without naming the role (roles.brandAdminRefusal). */
+let callerRole: AdminRole = NO_ROLE;
+
+export function setCallerRole(role: AdminRole): void {
+  callerRole = role;
+}
+
+/** The admin API refused a brand administrator (403 with `role: "brand-admin"`).
+ *
+ *  Its message is the console's own sentence, "not permitted for a brand
+ *  administrator", in the language on screen, so every page that shows `err.message`
+ *  says the same thing; the server's words are kept in `detail`. */
+export class AdminForbiddenError extends Error {
+  constructor(message: string, readonly detail: string, readonly brands: string[]) {
+    super(message);
+    this.name = 'AdminForbiddenError';
+  }
+}
+
+export function isForbidden(err: unknown): err is AdminForbiddenError {
+  return err instanceof AdminForbiddenError;
+}
+
+/** `fallback` when the server refuses a brand administrator, else the result (or
+ *  the error) as it is. For the reads a page only shows for context, such as the
+ *  platform layer above a brand: a brand admin is not served that layer, and losing
+ *  it must cost that one figure, not the page. */
+export async function unlessForbidden<T>(p: Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await p;
+  } catch (err) {
+    if (isForbidden(err)) return fallback;
+    throw err;
+  }
+}
+
+/** Every admin API request goes through here, so a brand administrator's 403 is one
+ *  typed error with one message rather than whatever each caller's fallback text
+ *  says. Anything else, including a 403 to a platform admin and every request that
+ *  is not to the admin API (an S3 presigned upload), is returned untouched. */
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, init);
+  if (res.status !== 403 || !url.startsWith(getBaseUrl())) return res;
+  const body = await res.clone().json().catch(() => ({}));
+  const refusal = brandAdminRefusal(res.status, body, callerRole);
+  if (!refusal) return res;
+  const message = refusal.detail
+    ? translate('roles.forbiddenDetail', { detail: refusal.detail })
+    : translate('roles.forbidden');
+  throw new AdminForbiddenError(message, refusal.detail, refusal.brands);
+}
+
 async function authHeaders(): Promise<Record<string, string>> {
   const token = await getIdToken();
   return {
@@ -47,7 +106,7 @@ async function authHeaders(): Promise<Record<string, string>> {
 
 export async function listSkills(userId: string = '__global__'): Promise<SkillItem[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills?userId=${encodeURIComponent(userId)}`,
     { headers }
   );
@@ -61,7 +120,7 @@ export async function listSkills(userId: string = '__global__'): Promise<SkillIt
 
 export async function getSkill(userId: string, skillName: string): Promise<SkillItem> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}`,
     { headers }
   );
@@ -74,7 +133,7 @@ export async function getSkill(userId: string, skillName: string): Promise<Skill
 
 export async function createSkill(skill: SkillInput): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/skills`, {
+  const res = await apiFetch(`${getBaseUrl()}/skills`, {
     method: 'POST',
     headers,
     body: JSON.stringify(skill),
@@ -91,7 +150,7 @@ export async function updateSkill(
   updates: Partial<Pick<SkillInput, 'description' | 'instructions' | 'allowedTools' | 'license' | 'compatibility' | 'metadata'>>
 ): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}`,
     {
       method: 'PUT',
@@ -107,7 +166,7 @@ export async function updateSkill(
 
 export async function deleteSkill(userId: string, skillName: string): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}`,
     { method: 'DELETE', headers }
   );
@@ -119,7 +178,7 @@ export async function deleteSkill(userId: string, skillName: string): Promise<vo
 
 export async function listUsers(): Promise<string[]> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/skills/users`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/skills/users`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to list users (${res.status})`);
@@ -193,7 +252,7 @@ function toBrandInfo(b: any): BrandInfo {
 /** GET /brands: the brands, and the device catalog their `deviceIds` pick from. */
 export async function getBrandsAndCatalog(): Promise<{ brands: BrandInfo[]; deviceCatalog: CatalogDevice[] }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/brands`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/brands`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({} as any));
     throw new Error(body.error || `Failed to list brands (${res.status})`);
@@ -246,7 +305,7 @@ export class BrandRateLimitError extends Error {
 
 export async function updateBrand(update: BrandUpdate): Promise<{ brand: BrandInfo; rateLimits?: RateLimitReport }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/brands`, {
+  const res = await apiFetch(`${getBaseUrl()}/brands`, {
     method: 'PUT',
     headers: { ...headers, 'Content-Type': 'application/json' },
     body: JSON.stringify(update),
@@ -313,11 +372,14 @@ export interface ModelCatalog {
  *
  *  Rides `GET /settings/{userId}?action=catalog` rather than a `/models/catalog`
  *  of its own: the admin Lambda's API Gateway resource policy is near its 20 KB
- *  cap (see cdk/lib/smarthome-stack.ts). `userId` is ignored by the handler. */
-export async function getModelCatalog(refresh = false): Promise<ModelCatalog> {
+ *  cap (see cdk/lib/smarthome-stack.ts). `userId` is ignored by the handler, but
+ *  the brand-admin route check reads any userId a request carries, so a brand
+ *  administrator asks under their own brand's scope, which that check always
+ *  accepts for them, rather than depend on `__global__` being readable. */
+export async function getModelCatalog(refresh = false, scope = '__global__'): Promise<ModelCatalog> {
   const headers = await authHeaders();
   const qs = `action=catalog${refresh ? '&refresh=1' : ''}`;
-  const res = await fetch(`${getBaseUrl()}/settings/__global__?${qs}`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/settings/${encodeURIComponent(scope || '__global__')}?${qs}`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `Failed to load model catalog (${res.status})`);
@@ -327,7 +389,7 @@ export async function getModelCatalog(refresh = false): Promise<ModelCatalog> {
 
 export async function getSettings(userId: string): Promise<UserSettings> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/settings/${encodeURIComponent(userId)}`,
     { headers }
   );
@@ -352,7 +414,7 @@ export async function updateSettings(
   }
 ): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/settings/${encodeURIComponent(userId)}`,
     {
       method: 'PUT',
@@ -449,7 +511,7 @@ export async function getAgentPrompt(
   agentType: AgentType
 ): Promise<PromptRecord & { userId: string; agentType: string }> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${promptSk(agentType)}`,
     { headers }
   );
@@ -462,7 +524,7 @@ export async function getAgentPrompt(
 
 export async function getAgentPrompts(userId: string): Promise<AgentPromptsResponse> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills?userId=${encodeURIComponent(userId)}&promptBundle=1`,
     { headers }
   );
@@ -481,7 +543,7 @@ export async function saveAgentPrompt(
   const headers = await authHeaders();
   // Use PUT on the specific path so the Lambda receives both userId and
   // skillName in pathParameters — simpler routing than POST /skills.
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${promptSk(agentType)}`,
     {
       method: 'PUT',
@@ -500,7 +562,7 @@ export async function deleteAgentPrompt(
   agentType: AgentType
 ): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${promptSk(agentType)}`,
     { method: 'DELETE', headers }
   );
@@ -524,6 +586,14 @@ export interface CognitoUserInfo {
   /** The brand the user is bound to (server-side binding, the source of the token's
    *  `brand` claim). "" when unbound, which reads only the platform layer. */
   brand?: string;
+  /** "platform" (member of `admin`), "brand" (of `adminBrands`) or "". Absent on a
+   *  backend that predates tiered administration; auth/roles.listedUserRole then
+   *  reads `groups`. */
+  adminRole?: 'platform' | 'brand' | '';
+  /** The active brands whose `brand-admin-<id>` group the user is in. Listed for a
+   *  platform admin too (their role stays "platform"), so the editor sees every
+   *  membership it would replace. */
+  adminBrands?: string[];
 }
 
 export interface GatewayTool {
@@ -587,7 +657,7 @@ export class ToolPolicyFailedError extends Error {
 
 export async function listSessions(): Promise<SessionInfo[]> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/sessions`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/sessions`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to list sessions (${res.status})`);
@@ -605,7 +675,7 @@ export async function listSkillFiles(
   skillName: string
 ): Promise<SkillFile[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}/files`,
     { headers }
   );
@@ -625,7 +695,7 @@ export async function getUploadUrl(
   contentType: string = 'application/octet-stream'
 ): Promise<{ uploadUrl: string; key: string }> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}/files/upload-url`,
     {
       method: 'POST',
@@ -657,7 +727,7 @@ export async function getDownloadUrl(
   filePath: string
 ): Promise<string> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}/files/download-url`,
     {
       method: 'POST',
@@ -679,7 +749,7 @@ export async function deleteSkillFile(
   filePath: string
 ): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/${encodeURIComponent(skillName)}/files?path=${encodeURIComponent(filePath)}`,
     { method: 'DELETE', headers }
   );
@@ -695,7 +765,7 @@ export async function deleteSkillFile(
 
 export async function listCognitoUsers(): Promise<CognitoUserInfo[]> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/users`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/users`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to list users (${res.status})`);
@@ -717,7 +787,7 @@ export interface CreatedCognitoUser {
  *  and rejects a brand the registry does not know). */
 export async function createCognitoUser(email: string, brand?: string): Promise<CreatedCognitoUser> {
   const headers = { ...(await authHeaders()), 'Content-Type': 'application/json' };
-  const res = await fetch(`${getBaseUrl()}/users`, {
+  const res = await apiFetch(`${getBaseUrl()}/users`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'create', email, ...(brand ? { brand } : {}) }),
@@ -731,7 +801,7 @@ export async function createCognitoUser(email: string, brand?: string): Promise<
 
 export async function addUserToAdminGroup(username: string): Promise<void> {
   const headers = { ...(await authHeaders()), 'Content-Type': 'application/json' };
-  const res = await fetch(`${getBaseUrl()}/users`, {
+  const res = await apiFetch(`${getBaseUrl()}/users`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'add-to-admin', username }),
@@ -744,7 +814,7 @@ export async function addUserToAdminGroup(username: string): Promise<void> {
 
 export async function removeUserFromAdminGroup(username: string): Promise<void> {
   const headers = { ...(await authHeaders()), 'Content-Type': 'application/json' };
-  const res = await fetch(`${getBaseUrl()}/users`, {
+  const res = await apiFetch(`${getBaseUrl()}/users`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'remove-from-admin', username }),
@@ -755,9 +825,26 @@ export async function removeUserFromAdminGroup(username: string): Promise<void> 
   }
 }
 
+/** POST /users {action: "set-brand-admin", userId, brands}: the brands a user (by
+ *  sub) administers, replaced whole; `[]` removes every one. Platform admins only:
+ *  the server adds and removes the `brand-admin-<id>` groups. */
+export async function setBrandAdmin(userId: string, brands: string[]): Promise<{ adminBrands?: string[] }> {
+  const headers = { ...(await authHeaders()), 'Content-Type': 'application/json' };
+  const res = await apiFetch(`${getBaseUrl()}/users`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ action: 'set-brand-admin', userId, brands }),
+  });
+  const body = await res.json().catch(() => ({} as any));
+  if (!res.ok) {
+    throw new Error(body.error || `Failed to set brand administrator (${res.status})`);
+  }
+  return body;
+}
+
 export async function deleteCognitoUser(username: string): Promise<void> {
   const headers = { ...(await authHeaders()), 'Content-Type': 'application/json' };
-  const res = await fetch(`${getBaseUrl()}/users`, {
+  const res = await apiFetch(`${getBaseUrl()}/users`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'delete', username }),
@@ -770,7 +857,7 @@ export async function deleteCognitoUser(username: string): Promise<void> {
 
 export async function listGatewayTools(): Promise<GatewayTool[]> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/tools`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/tools`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to list tools (${res.status})`);
@@ -785,7 +872,7 @@ const strings = (v: unknown): string[] =>
 /** Tool grants at a scope: `__global__`, `__brand_<id>__` or a user's sub. */
 export async function getUserPermissions(userId: string): Promise<ToolPermissions> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions`,
     { headers }
   );
@@ -826,7 +913,7 @@ export interface UserSkillPolicy {
 
 export async function getUserSkillPolicy(userId: string): Promise<UserSkillPolicy> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions?action=skills`,
     { headers }
   );
@@ -842,7 +929,7 @@ export async function updateUserSkillPolicy(
   disabledSkills: string[]
 ): Promise<UserSkillPolicy> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions?action=skills`,
     { method: 'PUT', headers, body: JSON.stringify({ disabledSkills }) }
   );
@@ -861,7 +948,7 @@ export async function updateUserPermissions(
   deniedTools: string[] = [],
 ): Promise<{ effective?: string[] }> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions`,
     {
       method: 'PUT',
@@ -912,7 +999,7 @@ export interface MemoryRecord {
 
 export async function listMemoryActors(): Promise<string[]> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/memories`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/memories`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to list memory actors (${res.status})`);
@@ -923,7 +1010,7 @@ export async function listMemoryActors(): Promise<string[]> {
 
 export async function getMemoryRecords(actorId: string): Promise<MemoryRecord[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/memories/${encodeURIComponent(actorId)}`,
     { headers }
   );
@@ -987,7 +1074,7 @@ export interface KBSyncJob {
 
 export async function getKBStatus(): Promise<KBStatus> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/knowledge-bases?action=status`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/knowledge-bases?action=status`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to get KB status (${res.status})`);
@@ -999,7 +1086,7 @@ export async function getKBStatus(): Promise<KBStatus> {
  *  `user:<sub>`). Every document carries its own scope, so `all` is a real view. */
 export async function listKBDocuments(scope: string): Promise<KBDocument[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/knowledge-bases?action=documents&scope=${encodeURIComponent(scope)}`,
     { headers }
   );
@@ -1019,7 +1106,7 @@ export async function getKBUploadUrl(
   contentType: string = 'application/octet-stream'
 ): Promise<{ uploadUrl: string; key: string } & KBScopeDesc> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/knowledge-bases`, {
+  const res = await apiFetch(`${getBaseUrl()}/knowledge-bases`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'upload-url', scope, filename, contentType }),
@@ -1044,7 +1131,7 @@ export async function uploadKBDocument(uploadUrl: string, file: File): Promise<v
 
 export async function deleteKBDocument(key: string): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/knowledge-bases`, {
+  const res = await apiFetch(`${getBaseUrl()}/knowledge-bases`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'delete', key }),
@@ -1057,7 +1144,7 @@ export async function deleteKBDocument(key: string): Promise<void> {
 
 export async function startKBSync(): Promise<{ ingestionJobId: string; status: string }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/knowledge-bases`, {
+  const res = await apiFetch(`${getBaseUrl()}/knowledge-bases`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ action: 'sync' }),
@@ -1071,7 +1158,7 @@ export async function startKBSync(): Promise<{ ingestionJobId: string; status: s
 
 export async function getKBSyncStatus(): Promise<{ status: string; jobs: KBSyncJob[] }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/knowledge-bases?action=sync-status`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/knowledge-bases?action=sync-status`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to get sync status (${res.status})`);
@@ -1095,7 +1182,7 @@ export interface RegistryRecord {
 
 export async function listRegistryRecords(status: string = 'APPROVED'): Promise<RegistryRecord[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?status=${encodeURIComponent(status)}`,
     { headers }
   );
@@ -1162,7 +1249,7 @@ export async function reviewRegistryRecord(
            scannedAt?: string; scannedBy?: string } | null;
 }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/registry/records${force ? '?force=true' : ''}`, {
+  const res = await apiFetch(`${getBaseUrl()}/registry/records${force ? '?force=true' : ''}`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ recordId, decision, reason }),
@@ -1238,7 +1325,7 @@ export async function scanSkillRecord(
   semantic = true,
 ): Promise<SkillScanReport> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=skill-scan`, {
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=skill-scan`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ recordId, semantic }),
@@ -1254,7 +1341,7 @@ export async function scanSkillRecord(
  *  request per row. */
 export async function listSkillScans(): Promise<Record<string, SkillScanReport>> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=skill-scan`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=skill-scan`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({} as any));
     throw new Error(body.error || `Failed to load scan reports (${res.status})`);
@@ -1273,7 +1360,7 @@ export async function importRegistryRecords(
   userId: string
 ): Promise<ImportRegistryRecordsResult> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/registry/import`, {
+  const res = await apiFetch(`${getBaseUrl()}/registry/import`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ recordIds, userId }),
@@ -1301,7 +1388,7 @@ export async function stopSession(sessionId: string, kind?: 'text' | 'voice'): P
   // text for backwards-compat if omitted.
   const headers = await authHeaders();
   const qs = kind ? `?kind=${encodeURIComponent(kind)}` : '';
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/sessions/${encodeURIComponent(sessionId)}/stop${qs}`,
     { method: 'POST', headers },
   );
@@ -1351,7 +1438,7 @@ export interface RegistryEventsResult {
  *  rather than "nothing happened". */
 export async function listRegistryEvents(): Promise<RegistryEventsResult> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=events`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=events`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({} as any));
     throw new Error(body.error || `Failed to list registry events (${res.status})`);
@@ -1484,7 +1571,7 @@ export async function listAgentFleet(): Promise<FleetAgent[]> {
   const headers = await authHeaders();
   // Same consolidated resource as the A2A actions — a new API Gateway path would
   // push the admin Lambda's resource policy past its 20KB cap.
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=fleet`, {
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=fleet`, {
     headers,
   });
   if (!res.ok) {
@@ -1533,7 +1620,7 @@ export async function listScenarios(): Promise<ScenarioRow[]> {
   const headers = await authHeaders();
   // Same consolidated resource as the fleet and A2A actions — a new API Gateway
   // path would push the admin Lambda's resource policy past its 20KB cap.
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=scenarios`, {
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=scenarios`, {
     headers,
   });
   if (!res.ok) {
@@ -1564,7 +1651,7 @@ export interface SyncSchedulesResult {
  */
 export async function syncScenarioSchedules(): Promise<SyncSchedulesResult> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?action=sync-schedules`,
     { method: 'POST', headers, body: JSON.stringify({}) }
   );
@@ -1610,7 +1697,7 @@ export interface SceneImportResult {
  */
 export async function exportScenes(userId: string): Promise<SceneExport> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?action=export-scenes&userId=${encodeURIComponent(userId)}`,
     { headers }
   );
@@ -1631,7 +1718,7 @@ export async function importScenes(
   userId: string, scenes: PortableScene[]
 ): Promise<SceneImportResult> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?action=import-scenes`,
     { method: 'POST', headers, body: JSON.stringify({ userId, scenes }) }
   );
@@ -1672,7 +1759,7 @@ export interface A2AConformanceRow {
  *  and the inventory should not get slower waiting for it. */
 export async function checkA2aConformance(): Promise<A2AConformanceRow[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?action=a2a-conformance`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({} as any));
@@ -1693,7 +1780,7 @@ export type A2aManifest = Record<string, unknown> & { manifestVersion: string };
 
 export async function getA2aManifest(): Promise<A2aManifest> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?action=a2a-manifest`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({} as any));
@@ -1706,7 +1793,7 @@ export async function listA2aAgents(): Promise<A2AAgentRecord[]> {
   const headers = await authHeaders();
   // Reuses /registry/records?action=a2a-list — consolidated on a single API
   // Gateway resource to stay under the admin Lambda's 20KB policy cap.
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=a2a-list`, {
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=a2a-list`, {
     headers,
   });
   if (!res.ok) {
@@ -1767,7 +1854,7 @@ export async function getUserA2APermissions(
   userId: string
 ): Promise<UserA2APermissions> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions?action=a2a`,
     { headers }
   );
@@ -1817,7 +1904,7 @@ export async function updateUserA2APermissions(
   a2aGrants: { [recordId: string]: string[] }
 ): Promise<A2AGroupSync | undefined> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions?action=a2a`,
     {
       method: 'PUT',
@@ -1869,7 +1956,7 @@ export async function listRegistrySkills(): Promise<{
   catalogError: string;
 }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/registry/records?action=skill-list`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/registry/records?action=skill-list`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({} as any));
     throw new Error(body.error || `Failed to list registry skills (${res.status})`);
@@ -1910,7 +1997,7 @@ export async function reconcileA2AGrants(
   userId = '__global__'
 ): Promise<A2AReconcileResult> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions?action=a2a-reconcile`,
     { headers }
   );
@@ -1926,7 +2013,7 @@ export async function repairA2AGrants(
   userId = '__global__'
 ): Promise<A2AGroupSync> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions?action=a2a-reconcile`,
     { method: 'PUT', headers }
   );
@@ -1941,7 +2028,7 @@ export async function listA2aGrantsForRecord(
   recordId: string
 ): Promise<A2AGrantSummary[]> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/registry/records?action=a2a-grants&recordId=${encodeURIComponent(recordId)}`,
     { headers }
   );
@@ -2063,7 +2150,7 @@ export interface OptABToggle {
 
 async function optFetch<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}${path}`, {
+  const res = await apiFetch(`${getBaseUrl()}${path}`, {
     method,
     headers: { ...headers, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
@@ -2174,7 +2261,7 @@ export interface BrandTenantEnv {
  *  brand, then `default`. */
 export async function listTenantEnvs(): Promise<{ users: TenantEnvOverride[]; brands: BrandTenantEnv[] }> {
   const headers = await authHeaders();
-  const res = await fetch(`${getBaseUrl()}/skills?tenantEnv=1`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/skills?tenantEnv=1`, { headers });
   if (!res.ok) {
     const body = await res.json();
     throw new Error(body.error || `Failed to list tenant environments (${res.status})`);
@@ -2190,7 +2277,7 @@ export async function listTenantEnvs(): Promise<{ users: TenantEnvOverride[]; br
 
 export async function getTenantEnv(userId: string): Promise<{ mode: EntryEnvironmentMode; updatedAt?: string; updatedBy?: string }> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills?tenantEnv=1&userId=${encodeURIComponent(userId)}`,
     { headers }
   );
@@ -2215,7 +2302,7 @@ export async function putTenantEnv(
   acknowledgeMaskedOverride = false,
 ): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/__tenant_env__`,
     {
       method: 'PUT',
@@ -2238,7 +2325,7 @@ export async function putTenantEnv(
 /** Clear a user's or a brand's entry environment, so it inherits again. */
 export async function deleteTenantEnv(userId: string): Promise<void> {
   const headers = await authHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/__tenant_env__`,
     { method: 'DELETE', headers }
   );
@@ -2358,8 +2445,10 @@ export interface DashboardRelease {
 export interface SpanTrendPoint {
   day: string;
   n: number;
-  ttftP95: number;
-  ttftP99: number;
+  // null in a brand administrator's response: a percentile cannot be split per
+  // brand, so the server takes the platform-wide figure out rather than mislabel it.
+  ttftP95: number | null;
+  ttftP99: number | null;
   inputTokens: number;
   outputTokens: number;
 }
@@ -2456,11 +2545,13 @@ export interface DashboardFastResponse {
   generatedAt: string;
   cached: boolean;
   cachedAt?: string;
-  health: DashboardHealth;
-  evaluations: DashboardEvaluations;
-  abComparison: DashboardAbComparison;
+  // The four panels below cover every brand by nature, so the server leaves them out
+  // of a brand administrator's response rather than leak platform-wide numbers.
+  health?: DashboardHealth;
+  evaluations?: DashboardEvaluations;
+  abComparison?: DashboardAbComparison;
   satisfaction: DashboardSatisfaction;
-  release: DashboardRelease;
+  release?: DashboardRelease;
   brand?: string | null;
   brandFilter?: DashboardBrandFilter | null;
 }
@@ -2487,7 +2578,7 @@ export async function getDashboardFast(
   const qs = new URLSearchParams({ range });
   if (refresh) qs.set('refresh', '1');
   if (brand) qs.set('brand', brand);
-  const res = await fetch(`${getBaseUrl()}/dashboard?${qs}`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/dashboard?${qs}`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `Failed to load dashboard (${res.status})`);
@@ -2505,7 +2596,7 @@ export async function getDashboardSpans(
   const qs = new URLSearchParams({ range, part: 'spans', dim });
   if (refresh) qs.set('refresh', '1');
   if (brand) qs.set('brand', brand);
-  const res = await fetch(`${getBaseUrl()}/dashboard?${qs}`, { headers });
+  const res = await apiFetch(`${getBaseUrl()}/dashboard?${qs}`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `Failed to load token metrics (${res.status})`);

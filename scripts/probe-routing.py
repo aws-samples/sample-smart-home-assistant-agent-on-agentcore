@@ -26,6 +26,7 @@ only auth InvokeAgentRuntime speaks. The token is also the agent's only source
 of identity; without it there is no user to open the Gateway as.
 
 Usage:  ./venv/bin/python scripts/probe-routing.py
+        PROBE_USER_PASSWORD=... ./venv/bin/python scripts/probe-routing.py --as user@example.com
 """
 import json, re, sys, time, urllib.error, urllib.parse, uuid
 import boto3
@@ -36,9 +37,17 @@ st = json.load(open("agentcore-state.json"))
 out = json.load(open("cdk-outputs.json")); o = out[next(iter(out))]
 
 cog = boto3.client("cognito-idp", region_name=REGION)
-_admin_user, _admin_password = admin_login(o, REGION)
+# `--as EMAIL` probes as a test user instead of the platform admin, with the
+# password in PROBE_USER_PASSWORD, so a run needs no access to the admin secret.
+# The user must hold the sub-agent grants (any brand user does by default).
+if "--as" in sys.argv:
+    import os
+    _user = sys.argv[sys.argv.index("--as") + 1]
+    _password = os.environ["PROBE_USER_PASSWORD"]
+else:
+    _user, _password = admin_login(o, REGION)
 tok = cog.initiate_auth(ClientId=o["UserPoolClientId"], AuthFlow="USER_PASSWORD_AUTH",
-    AuthParameters={"USERNAME": _admin_user, "PASSWORD": _admin_password}
+    AuthParameters={"USERNAME": _user, "PASSWORD": _password}
 )["AuthenticationResult"]["IdToken"]
 
 arn = st["runtimeArn"]

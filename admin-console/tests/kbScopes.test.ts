@@ -86,3 +86,19 @@ test('counts per token, legacy folders summed', () => {
     { scope: 'legacy', prefix: 'a@b.c', documentCount: 1 },
   ]), { platform: 2, 'user:sub-a': 1, legacy: 3 });
 });
+
+// --- A brand administrator's picker (auth/roles.ts) ---------------------------------
+
+test('a brand admin is offered their brand and its users only: no All, Platform or legacy', () => {
+  const opts = buildKBScopeOptions({
+    labels, brands, users, allowedBrands: ['aws-b'],
+    present: [
+      { scope: 'platform' },
+      { scope: 'brand', brand: 'aws-a' },
+      { scope: 'user', owner: 'sub-a' },
+      { scope: 'user', owner: 'gone-sub' },
+      { scope: 'legacy', prefix: '__shared__' },
+    ],
+  });
+  assert.deepEqual(opts.map((o) => o.value), ['brand:aws-b', 'user:sub-b']);
+});

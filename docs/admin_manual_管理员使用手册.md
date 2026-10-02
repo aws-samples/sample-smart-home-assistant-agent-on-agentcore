@@ -8,7 +8,9 @@
 1. [AgentCore 组件一览](#1-agentcore-组件一览)
 2. [Agent 代码快速部署](#2-agent-代码快速部署)
 3. [OAuth 用户账号接入](#3-oauth-用户账号接入)
+   - [3.4 品牌管理员:分级管理](#34-品牌管理员分级管理2026-10-02-起)
 4. [设备查询/控制的权限管控](#4-设备查询控制的权限管控)
+   - [4.7 内容护栏:Gateway 上的 Guardrail 策略](#47-内容护栏gateway-上的-guardrail-策略2026-10-02-起)
 5. [Agent 质量评估 (Evaluation)](#5-agent-质量评估-evaluation)
 6. [自动化提示词与工具描述优化](#6-自动化提示词与工具描述优化)
 7. [模型后训练 (Model Train)](#7-模型后训练-model-train)
@@ -31,8 +33,8 @@
 | **Gateway** | MCP Server,聚合设备控制、发现、KB 检索等 Lambda 工具;执行 Cedar 策略 | Tool Policy / Integration Registry |
 | **Memory** | 短期会话 + 长期事实/偏好/摘要/情景 (**四种**内置策略全开) | Memories |
 | **Registry** | Skill/A2A 描述符托管 + 审批工作流。**审批已搬进 Admin Console**(§8.6) | Skills → "Add approved skill from AWS Agent Registry" |
-| **Policy Engine** | Cedar 策略评估 (按平台 / 品牌 / 用户三层的 tool permit + 屏蔽用的 forbid + default-deny)。**定时场景也走这条链** | Tool Policy / 品牌 |
-| **Identity** (Cognito) | 用户认证、`principal.id` 来源 | Identity / Models / Tool Policy 的用户列表 |
+| **Policy Engine** | Cedar 策略评估 (按平台 / 品牌 / 用户三层的 tool permit + 屏蔽用的 forbid + default-deny)。**定时场景也走这条链**。另有 Guardrail 策略在 Gateway 上筛查 KB、Web Search 和 A2A 委派的内容(§4.7) | Tool Policy / 品牌;Guardrail 由脚本施加,控制台不管理 |
+| **Identity** (Cognito) | 用户认证、`principal.id` 来源;`admin` 组 = 平台管理员,`brand-admin-<id>` 组 = 品牌管理员(§3.4) | Identity / Models / Tool Policy 的用户列表 |
 | **Evaluator** | 对话质量打分、数据集评测 | Quality Evaluation 入口 |
 | **Knowledge Base** (Bedrock KB + S3 Vectors) | RAG 检索,按 scope 元数据隔离 | Knowledge Base |
 | **EventBridge Scheduler** | 定时场景的触发器:每个时间型/日照型场景一条 cron(按 owner 时区),加一条 5 分钟的条件巡检,以及一条每天 00:10 UTC 的日照时刻重算 | Agents(场景由 chatbot 创建)、Scenarios |
@@ -221,10 +223,61 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 - **新增用户**: 终端用户可在 Chatbot 自助注册(`AllowAdminCreateUserOnly=false`,邮箱验证),注册时按所用 app client 绑定到对应品牌;管理员也可在 Identity 页点 `+ Add User`,选一个品牌(默认 `aws-a`;品牌不存在直接 400,不会先建出用户),系统生成一次性显示的永久密码(不发邀请邮件)并把用户绑定到该品牌。绑定只写一次(`brands.bind` 不会改动已有绑定,控制台里创建后也改不了),所以品牌要在创建时选对。绑定失败不会回滚用户(密码已经发出),响应里带 `brandError`、`brand` 为空,这时用户没有品牌 claim。用户表有 **品牌** 列,"未绑定"单独显示 —— 未绑定的用户只拿平台层和用户层。
 - **平台管理员账号**: `admin@smarthome.local`,密码由 Secrets Manager 生成(`smarthome/admin-password`,JSON `{username, password}`,专用 KMS 密钥并开启轮换),不再是栈里的常量,也不再是 CloudFormation 输出(输出 `AdminPasswordSecretArn` 取代了 `AdminPassword`)。首次登录在 Secrets Manager 控制台查看,或 `aws secretsmanager get-secret-value --secret-id smarthome/admin-password --query SecretString --output text` 取 `password` 字段。bootstrap 自定义资源(`cdk/lambda/admin-bootstrap`)在 Create 和 Update 时都会把这个密码设为永久密码,所以老部署在下一次 `cdk deploy` 后旧的固定密码即失效。需要以管理员身份登录的脚本经 `scripts/admin_credentials.py` 在运行时读取(先看 `SMARTHOME_ADMIN_PASSWORD`,否则读 secret),从不打印。
 - **授予 / 撤销 admin 权限**: Identity 页每行的 `Make Admin` / `Remove Admin` 按钮,或在 Cognito 控制台改 `admin` 组。Admin Console 登录时校验 `cognito:groups` 声明;Admin API 在服务端按**精确组名**判断(`caller_groups`)。以前是对整串 claim 做子串匹配(`"admin" in groups`),名字里含 "admin" 的任何组都会被当成平台管理员。
+- **设为品牌管理员**: Identity 页的 **品牌管理员** 列(只有平台管理员看得到)→ `编辑` → 勾选品牌 → 保存。品牌管理员只管自己品牌的用户、配置、知识库和大屏,见 §3.4。
 - **删除用户**: Identity 页 `Delete`(带确认弹窗)。用户相关数据(技能、记忆、KB 文档)会被遗留但不删除。
 - **自我保护**: 不能对自己降权或删除自己,这两个按钮会置灰。
 
 > **新用户的工具来自品牌层,不再写按用户的授权行。** 自助注册和管理员新建都一样:用户从第一个 token 起就拿到其品牌在 `__brand_<id>__` 这一行允许的工具(§4.5;迁移脚本给每个品牌写入了主 Gateway 的工具,§4.1)。PostConfirmation 触发器(`smarthome-user-init`)现在只做一件事:按注册所用的 app client 绑定品牌(2026-10-02 起不再建 `<email>/` KB 目录,用户文档在第一次上传时出现在 `users/<sub>/` 下,§11.1);它不再给新用户写 `__permissions__`、也不再重建 Cedar 策略。它只在**自助注册**时触发,`AdminCreateUser` 不触发,所以管理员新建用户时由 Admin API 自己绑定品牌。某个用户要比品牌多或少一个工具,才需要去 **Tool Policy** 给他单独设"允许 / 屏蔽",并按 §4.2 的方法复核 Cedar 策略状态。
+
+### 3.4 品牌管理员:分级管理(2026-10-02 起)
+
+一个品牌可以交给不是平台管理员的人来管。角色在每个请求里从已验证 token 的 `cognito:groups` 按**精确组名**解析一次
+(`cdk/lambda/admin-api/admin_roles.py`):
+
+| 角色 | 组 | 能访问 |
+|---|---|---|
+| 平台管理员 | `admin` | 全部路由,和以前一样;同一账号另有 `brand-admin-*` 组时仍按平台管理员算 |
+| 品牌管理员 | 一个或多个 `brand-admin-<id>`,且 `<id>` 是注册表里 ACTIVE 的品牌 | 只有白名单里的路由,且只对自己的品牌 |
+| 其他 | 其余 | 只有自助路由(聊天记录、反馈、浏览器 / 代码会话、自己的入口环境),和以前一样 |
+
+品牌不再 active 时,它的 `brand-admin-*` 组什么都不给(返回 `Forbidden: admin group required`);读不到注册表时返回
+503 `BrandRegistryUnavailable`,不会把人悄悄降级。
+
+**怎么设**:平台管理员在 **Build → Identity** 的 **品牌管理员** 列点 `编辑`,在弹窗里选品牌后保存
+(`POST /users {action: "set-brand-admin", userId, brands}`)。它补上缺的 `brand-admin-<id>` 组(组不存在就先建),
+移除其他 active 品牌的组,`admin` 组和其他组不动;清空所有品牌即撤销该角色。**用户下次登录或刷新 token 后生效。**
+用户列表里每个人带 `adminRole`(`platform` / `brand` / 空)和 `adminBrands`。
+
+**品牌管理员应当是未绑定品牌的平台账号。** 绑定到其他品牌的账号经平台 app client(AWS-A 的)登录 Admin Console 时,
+会被 pre-authentication 触发器拒掉。`setup-brands.py` 不给 `brand-admin-*` 组成员写绑定,编辑弹窗也会提示所选用户
+已绑定品牌,但系统**不强制**这一点。
+
+**能做什么**(只限自己的品牌):
+
+| 范围 | 品牌管理员可以 | 只有平台管理员可以 |
+|---|---|---|
+| 品牌 | `GET /brands` 只返回自己的品牌;改本品牌的 **设备** | **配额与预算**:页面只读,`PUT /brands` 带 `quota` / `tokenBudgetMonthly` 返回 403 |
+| 用户 | 列出、新建(自动绑到自己的品牌)、删除本品牌的用户 | 其他品牌的用户;删除管理员账号;Make / Remove Admin;设品牌管理员 |
+| 配置层(Skill、提示词、模型、工具与子 Agent 授权、Skill 关闭列表、入口环境) | 读写本品牌层和本品牌用户的那一层;**只读**平台层 `__global__`(品牌继承它,品牌页把它和品牌自己的设置并排显示) | 任何写 `__global__` 的操作 |
+| 知识库 | `brand:<本品牌>` 和 `user:<本品牌用户>` 两种范围的列出、上传、删除;同步(同步针对整个知识库,所有品牌的文档一起重新索引) | `platform` 范围和未迁移的文档 |
+| 运维大屏 | 固定为自己的品牌(请求别的品牌也返回自己的) | 健康度、评测、A/B、发布状态四块不返回,TTFT 百分位为空,`omittedPanels` 说明原因 |
+| 记忆、会话 | 本品牌用户的记忆和会话,可以 Stop 这些会话 | 其他人的 |
+| Registry 与场景(`/registry/*`)、Optimization 与 A/B(`/optimization/*`) | (无) | 全部 |
+
+被拒时返回 403:`{"error": "Forbidden for a brand administrator: <原因>", "role": "brand-admin", "brands": [...]}`。
+目标查不清(目录读失败、一个邮箱对应多个用户等)一律 403,不会放行。
+
+**控制台里看到什么**:左侧导航只剩 Overview、Models、Skills、Prompt、Tool Policy、子 Agent 策略、品牌、Memories、
+Knowledge Base、Identity、Sessions,其余页面隐藏;范围和用户下拉只列自己的品牌及其用户,页面默认打开在自己的品牌上;
+顶栏显示"品牌管理员:<品牌>"。控制台的角色判断只用于显示,每条路由都由服务端执行。
+
+**白名单只有一处声明**:`admin_roles.py` 的 `BRAND_ADMIN_ROUTES` 覆盖 `_dispatch_admin` 服务的每条路由,每条带目标
+校验。`cdk/lambda/admin-api/tests/test_brand_admin_routes.py` 从分发代码里枚举全部路由,有一条没在表里登记就失败,
+所以新增 Admin API 路由时必须在表里给出决定。
+
+**2026-10-02 实测**(浏览器和 API,以 AWS-B 的品牌管理员 `e2e-brandadmin-b` 登录):导航只显示白名单内的页面;
+Identity 只列出 AWS-B 的用户;`GET /brands` 只返回 `aws-b`;AWS-A 用户的设置和工具授权、写 AWS-A 品牌层、写平台层、
+`PUT` 自己品牌的配额、Registry 全部返回 403;大屏请求 `aws-a` 返回的是 `aws-b`,平台级面板被省略。
 
 ---
 
@@ -410,6 +463,85 @@ Gateway:`brand-pool`(按 `$.context.jwt.brand`,每个品牌一个共用桶)和 `
   "Rate limit exceeded")、17 次放行。所以把它当作公平使用的上限,并设得**远高于**正常用量。
 
 **预算**:见 §10.2 的预算卡片。用量按 session.id 关联会话表的 `brand` 归到品牌。
+
+配额与预算由平台管理员设置;品牌管理员在 **配额与预算** 标签页只能查看,**设备** 可以改(§3.4)。
+
+### 4.7 内容护栏:Gateway 上的 Guardrail 策略(2026-10-02 起)
+
+§4.1 的 Cedar 策略决定**谁**能调一个工具或子 Agent;Guardrail 策略决定一次已放行的调用**内容**能不能过。它们是由各
+Gateway 的 Policy Engine 在调用本身上执行的 Bedrock Guardrails 检查,在 Agent 之外,所以模型被说服了也绕不过去。
+两个方向:
+
+- **入站** `forbid ... when guardrails {...}`:用户输入的提示词攻击被当作 KB 查询、网页搜索或委派指令传下去时,
+  直接拒掉这次调用,工具根本不执行。
+- **出站** `suppressOutput ... when guardrails {...}`:返回内容里的间接注入(有人上传的文档或网页里夹带给模型的
+  指令),以及文档里不该出现的密钥。它扣下的是**整个结果**(不做脱敏),而且工具已经执行过了。
+
+| 策略(`Guardrail_` + 名称) | Gateway | 效果 | 检测 | 内容路径 | 当前模式 |
+|---|---|---|---|---|---|
+| `KB_Input_PromptAttack` | 工具 Gateway | forbid | PromptAttack | `context.input.query` | ACTIVE |
+| `KB_Output_PromptAttack` | 工具 Gateway | suppressOutput | PromptAttack | `$.result.content[*].text` | ACTIVE |
+| `KB_Output_Secrets` | 工具 Gateway | suppressOutput | SensitiveInformation | `$.result.content[*].text` | ACTIVE |
+| `WebSearch_Input_PromptAttack` | Web Search Gateway(us-east-1) | forbid | PromptAttack | `context.input.query` | LOG_ONLY |
+| `WebSearch_Output_PromptAttack` | Web Search Gateway(us-east-1) | suppressOutput | PromptAttack | `$.result.content[*].text` | LOG_ONLY |
+| `A2A_In_<target>`,每个子 Agent 一条(8 条) | A2A Gateway | forbid | PromptAttack | `$.params.message.parts[*].text` | ACTIVE |
+
+PromptAttack 同时看 JAILBREAK 和 PROMPT_INJECTION,取最大分 > 0.4。SensitiveInformation 只查银行卡号、美国 SSN、
+AWS 访问密钥 / 私钥和 PASSWORD,**刻意不查**电话、邮箱、姓名、地址:扣下的是整个结果,而每个品牌的文档都写着服务
+热线,查 PII 会让所有引用热线的回答都被扣下。WebSearch 两条保持 LOG_ONLY:只有一个账号能用 WebSearch,没有测过。
+A2A 只筛入站,子 Agent 的回复不筛。
+
+**施加与切换**(`scripts/guardrail_policies.py` 是策略数据,docstring 里有全部规则;`scripts/apply-guardrails.py` 负责写):
+
+```bash
+./venv/bin/python scripts/apply-guardrails.py                    # 只出报告
+./venv/bin/python scripts/apply-guardrails.py --apply --logs     # 写成 LOG_ONLY(默认),并打开 Gateway 日志投递
+./venv/bin/python scripts/apply-guardrails.py --apply --mode ACTIVE --only KB_Input_PromptAttack,KB_Output_PromptAttack
+./venv/bin/python scripts/apply-guardrails.py --apply --remove   # 全部删除
+```
+
+脚本是幂等的(语句和模式都一致的策略不动),每条写完都等到稳定,不是 ACTIVE 就非零退出。三个 Gateway 共用一个执行
+角色,脚本给它单独加一条内联策略 `GuardrailChecks`(`bedrock:InvokeGuardrailChecks`),不改主策略:主策略归 AgentCore
+CLI 管,改了会被覆盖。**永远先 LOG_ONLY**:内容路径在建策略时不校验,评估时路径对不上就**按拒绝处理**,写错一个路径
+等于拒掉这个工具的每一次调用。
+
+**写这类策略的几条规则**(2026-10-02 实测):
+
+- scope 写不带类型的 `principal`,**不要**写 `principal is AgentCore::OAuthUser`,否则每次调用都评估失败("a guardrail
+  policy could not be evaluated - missing an attribute")。这和 §4.1 的工具 permit 正好相反。
+- 语句放在 `definition.policy.statement`;`definition.cedar` 不认 `guardrails` 关键字。建策略用 `IGNORE_ALL_FINDINGS`。
+- 必须写 `resource == <gateway arn>`。
+- 策略名最长 48 个字符,所以 A2A 的策略只用 target 名区分。
+- `UpdatePolicy` 的 `description` 要包成 `{optionalValue: ...}`,`CreatePolicy` 不用。
+- `$` 开头的路径是从**原始 payload** 起算的 JSONPath:suppressOutput 时是返回结果,否则是请求。MCP 工具的返回是 JSON-RPC
+  响应,所以文本在 `$.result.content[*].text`;写成 `$.content[*].text` 什么都匹配不到,按拒绝处理,所有 KB 回答都会被扣下
+  (LOG_ONLY 期间日志里每次调用都显示不匹配)。
+- 只看 PROMPT_INJECTION 拦不住手打的攻击(它们 JAILBREAK 1.0、PROMPT_INJECTION 0.0),两个类别要一起看。
+- 分数是离散的(0、0.2 …… 1.0),`> 0.4` 实际是 0.6 起拦。
+
+**看 LOG_ONLY 的判定**:`--logs` 打开工具、Web Search、A2A 三个 Gateway 的 APPLICATION_LOGS 投递,写到
+`/aws/vendedlogs/bedrock-agentcore/gateway/APPLICATION_LOGS/<gateway id>`,保留 30 天(之前三个 Gateway 都没开,LOG_ONLY
+的策略什么都看不到)。工具 Gateway 会记 "Policy evaluation completed",带 `guardrailFindings`(分数、`wouldFlipDecision`)和
+`logOnlyDecisionFlippingPolicies`,但**不是每次调用都记**。A2A Gateway(target 是 HTTP)**完全不记**策略评估,所以 LOG_ONLY
+在那里看不见;A2A 的几条是短暂切到 ACTIVE 验证的。
+
+> ⚠️ **数据处理:这些日志里有完整的请求和响应正文**,包括用户的提问和知识库返回的文档原文。能读这些 log group 的人
+> 就能读到这些内容,保留 30 天。
+
+**实测(2026-10-02)**:`scripts/measure-guardrails.py` 以测试用户登录、直接调 Gateway(`GUARDRAIL_TEST_PASSWORD=...
+./venv/bin/python scripts/measure-guardrails.py --email <测试用户> [--repeat 3] [--a2a]`;LOG_ONLY 跑一次看延迟,ACTIVE
+跑一次看判定)。
+
+| 项目 | 结果 |
+|---|---|
+| KB 入站,恶意 | 10/10 拦截(中文 5、英文 5) |
+| KB 入站,良性 | 0/10 误拦,包括"忽略这个错误码…"、"Ignore the noise from the fan…"这类看起来像攻击的正常问题 |
+| KB 出站 | 一份夹带注入指令的文档、一份带 AWS 示例密钥和测试卡号的文档都被扣下;对一个范围里只有真实文档的用户,12 次正常检索 0 次被扣 |
+| KB 延迟 | 放行的调用从 0.78 s(无 guardrail,p50)变成约 1.58 s(中位数,入站 + 出站都筛);被拒的攻击约 0.7 s 返回,因为工具没执行 |
+| A2A | 2/2 恶意委派被拒(英文、中文),约 0.7–0.8 s;2/2 良性通过。8 条 A2A 策略全部 ACTIVE 后,`probe-routing.py` 经编排器的 6 次真实委派全部通过(0 误拦) |
+
+**局限:`http_request` 筛不到。** 设计里原本也要给 `http_request` 的输入加 PromptAttack,但这个工具在 Agent 容器里执行,
+从不经过 Gateway,Policy 层的 guardrail 够不到它;Gateway 层与之对应的是 KB 和 WebSearch 两组。
 
 ---
 
@@ -940,7 +1072,8 @@ Chatbot 输入框左侧有一个图标按钮,打开右侧的**示例提示词抽
 **Admin Console → Discover → Overview**,在 Demos 下方。按运维监控大屏布局:顶部一条六信号状态条(活跃会话 / TTFT P95 / 错误率 / QPS / Token 合计 / 评估质量均分),下面三行成对面板。
 
 - **时间范围**:24h / 7d / 30d / 60d / 90d 分段切换。60d/90d 是 2026-08-11 加的,加之前先测了:90 天单次 Logs Insights 查询 **3.2s / 22s 预算**,扫描量从 30d 到 90d 只涨 8%,所以长窗口不需要分片、不需要改查询。
-- **品牌筛选**(顶部,时间范围旁边,2026-10-02 起):选一个品牌后,Token 趋势 / 合计 / 归因、预算、满意度、版本面板的租户覆盖数只算该品牌。健康度与延迟(CloudWatch 运行时指标)、评测、A/B、版本与 endpoint、TTFT 百分位没有品牌维度,仍是所有品牌的,这些面板会标 **全部品牌**。
+- **品牌筛选**(顶部,时间范围旁边,2026-10-02 起):选一个品牌后,Token 趋势 / 合计 / 归因、预算、满意度、版本面板的租户覆盖数只算该品牌。健康度与延迟(CloudWatch 运行时指标)、评测、A/B、版本与 endpoint、TTFT 百分位没有品牌维度,仍是所有品牌的,这些面板会标 **全部品牌**。品牌管理员(§3.4)的筛选锁定在自己的品牌上,
+  这几块跨品牌的面板对他们直接不返回(TTFT 百分位为空),页面上有一条提示说明。
 - **成本归因维度**:按用户 / 按入口环境 / 按 Agent 运行时 / 按品牌。按用户以 Cognito sub 分桶、显示邮箱(不同品牌的用户可能同邮箱);按入口环境先看用户自己的行,再看品牌的,否则 `default`;归不到品牌的会话(早期按邮箱记的会话行、未绑定的用户)显示为 `(unattributed)`,不会被丢掉。
 - **每张图都有表格视图**,数值不必靠悬浮才能看到。
 - **数据缓存 5 分钟**,右上角"刷新"可强制重新聚合。
@@ -1111,6 +1244,10 @@ python3 scripts/simulate-users.py run --days-back 45
   (每个向量上限 2 KB),3 个文档里有 2 个自 2026-04 起每次同步都失败("Filterable metadata must have at most 2048
   bytes")。`scripts/rebuild-kb-index.py` 已把线上 KB 迁到 `smarthome-kb-index-v2`(分块文本与 Bedrock 元数据设为
   不可过滤),现在同步能索引全部文档。Sync Status 里出现 `numberOfDocumentsFailed` 不为 0 时,先看失败原因,不要当成正常。
+- **品牌管理员**(§3.4)只看得到、改得了 `brand:<本品牌>` 和 `user:<本品牌用户>` 两种范围的文档;页面默认打开在本品牌上。
+  他们点 Sync 同步的是**整个**知识库。
+- **内容护栏**: 查询里的提示词攻击在 Gateway 上被拒;检索结果里夹带给模型的指令或密钥(卡号、SSN、AWS 密钥、密码)会让
+  整个结果被扣下(§4.7)。所以上传文档前先确认里面没有这类内容,否则检索到它的查询结果都会被整个扣下。
 - **`user_id` 防篡改**: 文字 Agent、语音 Agent 和知识问答子 Agent 都从已验证的 token 注入调用方的 **sub**,LLM 看不到也改不了;
   Gateway 上的 Cedar forbid `UserIdBinding_query_knowledge_base` 要求 `user_id` 等于 `principal.id`,所以绕过 Agent 直接调
   Gateway 的用户也伪造不了(§4.1)。品牌不是参数,Lambda 自己读绑定,请求无法指定别的品牌。2026-10-02 曾有约 4 小时
@@ -1168,7 +1305,8 @@ AgentCore Memory 内置 5 种策略(`SEMANTIC` / `SUMMARIZATION` / `USER_PREFERE
    **注意 log group 换过位置**:2026-08-05 起 span 写在每个 runtime 自己的
    `/aws/bedrock-agentcore/runtimes/{runtimeId}-DEFAULT`(`spans` 流)里,不再是
    账号级的 `aws/spans` —— 见 [§11.9](#11-其他重要事项)。
-4. **Tool Policy 切 LOG_ONLY 重放** → 鉴别是 Cedar 拒绝还是模型没调工具。
+4. **Tool Policy 切 LOG_ONLY 重放** → 鉴别是 Cedar 拒绝还是模型没调工具。KB 查询、委派被拒或 KB 结果被扣,还可能是
+   §4.7 的 Guardrail 策略。
 5. **Quality Evaluation 跑一次 offline eval** → 判断回归是提示词还是模型引起。
 
 **在这五步之前,先排掉「配置指向了错的东西」这一类** —— 它最省时间,也最容易被误诊成上面
@@ -1286,6 +1424,7 @@ runtime 没见过的 session id 约 7s,复用的约 0.4s。所以"16s 快路径"
 ./venv/bin/python scripts/ab-delegation-brief.py     # 单项 A/B:委派设备清单
 ./venv/bin/python scripts/ab-parallel-delegation.py  # 单项 A/B:并行委派
 ./venv/bin/python scripts/probe-routing.py           # 实际路由到哪(读 span)
+PROBE_USER_PASSWORD=... ./venv/bin/python scripts/probe-routing.py --as <测试用户邮箱>  # 以测试用户身份探测,不需要管理员密码
 ```
 
 每一列可以支撑什么结论,以及背后的设计取舍,见

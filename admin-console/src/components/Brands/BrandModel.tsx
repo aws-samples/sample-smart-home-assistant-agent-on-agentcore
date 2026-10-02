@@ -13,6 +13,7 @@ import {
   CatalogModel,
   getModelCatalog,
   getSettings,
+  unlessForbidden,
   updateSettings,
 } from '../../api/adminApi';
 import { mostSpecific } from '../../api/configLayers';
@@ -32,6 +33,9 @@ export const BrandModel: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
   const [catalogDefault, setCatalogDefault] = useState('');
   const [catalogError, setCatalogError] = useState('');
   const [platformModel, setPlatformModel] = useState('');
+  // A brand administrator is not served the platform's settings; the page then says
+  // the platform layer is hidden instead of claiming it is "not set".
+  const [platformHidden, setPlatformHidden] = useState(false);
   const [draft, setDraft] = useState('');
   const [saved, setSaved] = useState('');
   const [loading, setLoading] = useState(true);
@@ -44,7 +48,9 @@ export const BrandModel: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
     try {
       // The catalog first: a save must carry the endpoint that serves the model.
       try {
-        const cat = await getModelCatalog();
+        // Under the brand's own scope: the handler ignores it, and the brand-admin
+        // route check always accepts a brand admin's own brand.
+        const cat = await getModelCatalog(false, brand.scope);
         setCatalog(cat.models || []);
         setCatalogDefault(cat.defaultModelId || '');
         setCatalogError(cat.catalogError || '');
@@ -52,8 +58,12 @@ export const BrandModel: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
         setCatalog([]);
         setCatalogError(err?.message || String(err));
       }
-      const [platform, own] = await Promise.all([getSettings('__global__'), getSettings(brand.scope)]);
-      setPlatformModel(platform.modelId || '');
+      const [platform, own] = await Promise.all([
+        unlessForbidden(getSettings('__global__'), null),
+        getSettings(brand.scope),
+      ]);
+      setPlatformHidden(platform === null);
+      setPlatformModel(platform?.modelId || '');
       setDraft(own.modelId || '');
       setSaved(own.modelId || '');
     } catch (err: any) {
@@ -114,7 +124,7 @@ export const BrandModel: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
           )}
           <FormField
             label={t('models.textModelLabel')}
-            description={t('brands.model.platformIs', {
+            description={platformHidden ? t('roles.platformLayerHidden') : t('brands.model.platformIs', {
               model: platformModel || (catalogDefault
                 ? t('brands.model.envDefault', { model: catalogDefault })
                 : t('models.notSet')),

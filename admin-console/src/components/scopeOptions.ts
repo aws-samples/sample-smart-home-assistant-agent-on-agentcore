@@ -54,7 +54,13 @@ function brandName(brands: ScopeBrand[], id: string | undefined): string {
  *  `userKeys`, when given, lists the user scopes to offer (the Skills page offers the
  *  keys that have rows); otherwise every user is offered, keyed by sub. A key with no
  *  matching user is still offered under its raw value: it is a row that exists, and
- *  hiding it would hide data from the admin who came to clean it up. */
+ *  hiding it would hide data from the admin who came to clean it up.
+ *
+ *  `allowedBrands`, when given, is a brand administrator's brands (auth/roles.ts):
+ *  the platform scope is never offered, only those brands are, and only users bound
+ *  to one of them, so a raw key whose user is unknown is left out too (its brand
+ *  cannot be told). The server refuses anything else; this keeps the picker from
+ *  offering what it would refuse. */
 export function buildScopeOptions(opts: {
   labels: ScopeLabels;
   brands: ScopeBrand[];
@@ -62,8 +68,11 @@ export function buildScopeOptions(opts: {
   includePlatform?: boolean;
   includeBrands?: boolean;
   userKeys?: string[];
+  allowedBrands?: string[];
 }): ScopeOption[] {
-  const { labels, brands, users, includePlatform = true, includeBrands = true, userKeys } = opts;
+  const { labels, users, includeBrands = true, userKeys, allowedBrands } = opts;
+  const includePlatform = (opts.includePlatform ?? true) && !allowedBrands;
+  const brands = allowedBrands ? opts.brands.filter((b) => allowedBrands.includes(b.id)) : opts.brands;
   const out: ScopeOption[] = [];
   if (includePlatform) out.push({ value: PLATFORM, label: labels.platform });
   if (includeBrands) {
@@ -80,6 +89,7 @@ export function buildScopeOptions(opts: {
     if (seen.has(key)) continue;
     seen.add(key);
     const u = users.find((x) => x.sub === key || x.email === key || x.username === key);
+    if (allowedBrands && !(u?.brand && allowedBrands.includes(u.brand))) continue;
     const tag = brandName(brands, u?.brand);
     userOptions.push(u
       ? { value: key, label: userLabel(u), ...(tag ? { labelTag: tag } : {}) }

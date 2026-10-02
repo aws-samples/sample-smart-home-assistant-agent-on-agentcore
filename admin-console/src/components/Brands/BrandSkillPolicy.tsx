@@ -12,6 +12,7 @@ import {
   SkillItem,
   getUserSkillPolicy,
   listSkills,
+  unlessForbidden,
   updateUserSkillPolicy,
 } from '../../api/adminApi';
 import { useI18n } from '../../i18n';
@@ -31,6 +32,9 @@ export const BrandSkillPolicy: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
   const resizable = useResizableTables();
   const [platformSkills, setPlatformSkills] = useState<SkillItem[]>([]);
   const [brandSkillCount, setBrandSkillCount] = useState(0);
+  // A brand administrator may not be served the platform's skill list; the table is
+  // then empty for a reason the page states, not because the platform has none.
+  const [platformHidden, setPlatformHidden] = useState(false);
   const [disabled, setDisabled] = useState<string[]>([]);
   const [saved, setSaved] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -42,11 +46,12 @@ export const BrandSkillPolicy: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
     setLoading(true);
     try {
       const [globals, own, policy] = await Promise.all([
-        listSkills('__global__'),
+        unlessForbidden(listSkills('__global__'), null),
         listSkills(brand.scope),
         getUserSkillPolicy(brand.scope),
       ]);
-      setPlatformSkills([...globals].sort((a, b) => a.skillName.localeCompare(b.skillName)));
+      setPlatformHidden(globals === null);
+      setPlatformSkills([...(globals || [])].sort((a, b) => a.skillName.localeCompare(b.skillName)));
       setBrandSkillCount(own.length);
       setDisabled(policy.disabledSkills || []);
       setSaved(policy.disabledSkills || []);
@@ -102,6 +107,9 @@ export const BrandSkillPolicy: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
         <CloudscapeBox color="text-body-secondary">
           {t('brands.skills.ownCount', { n: brandSkillCount, brand: brand.displayName })}
         </CloudscapeBox>
+        {platformHidden && (
+          <CloudscapeBox color="text-body-secondary">{t('roles.platformLayerHidden')}</CloudscapeBox>
+        )}
         <Table
           variant="embedded"
           contentDensity="compact"

@@ -137,6 +137,12 @@ NOT_BRAND_FILTERABLE = {
 TTFT_NOT_FILTERABLE = ("TTFT percentiles cannot be recombined per brand from "
                        "per-session rows; they are for all brands")
 
+# What a BRAND administrator (admin_roles.py) is not shown at all. A platform admin
+# filtering by brand gets these panels labelled as all-brands; a brand admin would be
+# reading platform-wide numbers, so they are removed instead. Keyed like
+# `brandFilter.notFiltered`: a top-level panel, or `spans.ttft`.
+BRAND_ADMIN_OMITTED = {**NOT_BRAND_FILTERABLE, "spans.ttft": TTFT_NOT_FILTERABLE}
+
 # The satisfaction card's bucket for votes on turns that consulted nothing: the
 # orchestrator answered from its own model, with no A2A specialist and no tool.
 # Phrased as a statement about the turn, not as a null marker — the previous
@@ -1659,6 +1665,63 @@ def _brand_filter_note(brand, part):
     return {"brand": brand,
             "filtered": ["satisfaction", "release.tenantOverrides"],
             "notFiltered": dict(NOT_BRAND_FILTERABLE)}
+
+
+def for_brand_admin(payload: dict, brands) -> dict:
+    """A brand-filtered payload with everything all-brands taken out, for a brand admin.
+
+    The caller (admin_roles.py) has already forced `brand=` to one of `brands`, so the
+    filtered panels hold that brand only. Removed, and listed in `omittedPanels`
+    ({panel: reason}):
+      fast   `health`, `evaluations`, `abComparison`, `release` (whole panels);
+             `satisfaction.byBrand` keeps only `brands` (it lists every brand and the
+             unattributed bucket otherwise)
+      spans  the TTFT percentiles, set to null: `spans.trend[].ttftP95|ttftP99` and
+             `spans.totals.ttftP95Ms|ttftP99Ms` (`spans.ttftOmitted: true`);
+             `budget.brands` keeps only `brands` and `unattributedTokens` goes
+    `brandFilter` then names only what is in the payload.
+    """
+    out = dict(payload)
+    brands = set(brands or ())
+    omitted = {}
+    if out.get("part") == "spans":
+        spans = out.get("spans")
+        if isinstance(spans, dict):
+            spans = dict(spans)
+            if isinstance(spans.get("trend"), list):
+                spans["trend"] = [{**p, "ttftP95": None, "ttftP99": None}
+                                  for p in spans["trend"] if isinstance(p, dict)]
+            if isinstance(spans.get("totals"), dict):
+                spans["totals"] = {**spans["totals"], "ttftP95Ms": None, "ttftP99Ms": None}
+            spans["ttftOmitted"] = True
+            spans.pop("ttftAllBrands", None)
+            out["spans"] = spans
+        budget = out.get("budget")
+        if isinstance(budget, dict):
+            budget = {k: v for k, v in budget.items() if k != "unattributedTokens"}
+            budget["brands"] = [b for b in budget.get("brands") or []
+                                if isinstance(b, dict) and b.get("brand") in brands]
+            out["budget"] = budget
+        omitted["spans.ttft"] = BRAND_ADMIN_OMITTED["spans.ttft"]
+    else:
+        for panel in ("health", "evaluations", "abComparison", "release"):
+            out.pop(panel, None)
+            omitted[panel] = BRAND_ADMIN_OMITTED[panel]
+        sat = out.get("satisfaction")
+        if isinstance(sat, dict) and isinstance(sat.get("byBrand"), list):
+            out["satisfaction"] = {**sat, "byBrand": [
+                b for b in sat["byBrand"] if isinstance(b, dict) and b.get("brand") in brands]}
+    note = out.get("brandFilter")
+    if isinstance(note, dict):
+        out["brandFilter"] = {
+            **note,
+            "filtered": [f for f in note.get("filtered") or []
+                         if f.split(".")[0] not in omitted],
+            "notFiltered": {k: v for k, v in (note.get("notFiltered") or {}).items()
+                            if k not in omitted},
+        }
+    out["omittedPanels"] = omitted
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -30,7 +30,9 @@ import {
  *
  * Empty means none. It is never sent as 0, which on a gateway blocks every request.
  */
-export const BrandQuota: React.FC<{ brand: BrandInfo; onSaved: () => void }> = ({ brand, onSaved }) => {
+export const BrandQuota: React.FC<{ brand: BrandInfo; onSaved: () => void; readOnly?: boolean }> = ({
+  brand, onSaved, readOnly = false,
+}) => {
   const { t } = useI18n();
   const [draft, setDraft] = useState<QuotaDraft>(() => draftFrom(brand));
   const [saving, setSaving] = useState(false);
@@ -79,17 +81,18 @@ export const BrandQuota: React.FC<{ brand: BrandInfo; onSaved: () => void }> = (
         <CloudscapeHeader
           variant="h2"
           description={t('brands.quota.hint')}
-          actions={
+          actions={readOnly ? undefined : (
             <Button variant="primary" loading={saving} disabled={!update} onClick={() => void save()}>
               {t('models.save')}
             </Button>
-          }
+          )}
         >
           {t('brands.quota.title', { brand: brand.displayName })}
         </CloudscapeHeader>
       }
     >
       <SpaceBetween size="l">
+        {readOnly && <Alert type="info">{t('brands.quota.readOnly')}</Alert>}
         {saved && <Alert type="success" dismissible onDismiss={() => setSaved('')}>{saved}</Alert>}
         {error && (
           <Alert type="error" dismissible onDismiss={() => { setError(''); setFailed([]); }}
@@ -113,7 +116,7 @@ export const BrandQuota: React.FC<{ brand: BrandInfo; onSaved: () => void }> = (
               description={t('brands.quota.rpmHint', { current: current(brand.quota?.requestsPerMinute) })}
               errorText={fieldError('requestsPerMinute')}
             >
-              <Input inputMode="numeric" value={draft.requestsPerMinute}
+              <Input inputMode="numeric" value={draft.requestsPerMinute} readOnly={readOnly}
                      placeholder={t('brands.quota.nonePlaceholder')}
                      onChange={set('requestsPerMinute')} />
             </FormField>
@@ -126,7 +129,7 @@ export const BrandQuota: React.FC<{ brand: BrandInfo; onSaved: () => void }> = (
               warningText={!fieldError('perUserRequestsPerMinute') && perUserExceedsPool(draft)
                 ? t('brands.quota.perUserAbovePool') : undefined}
             >
-              <Input inputMode="numeric" value={draft.perUserRequestsPerMinute}
+              <Input inputMode="numeric" value={draft.perUserRequestsPerMinute} readOnly={readOnly}
                      placeholder={t('brands.quota.nonePlaceholder')}
                      onChange={set('perUserRequestsPerMinute')} />
             </FormField>
@@ -142,7 +145,7 @@ export const BrandQuota: React.FC<{ brand: BrandInfo; onSaved: () => void }> = (
               description={t('brands.quota.budgetHint', { current: current(brand.tokenBudgetMonthly) })}
               errorText={fieldError('tokenBudgetMonthly')}
             >
-              <Input inputMode="numeric" value={draft.tokenBudgetMonthly}
+              <Input inputMode="numeric" value={draft.tokenBudgetMonthly} readOnly={readOnly}
                      placeholder={t('brands.quota.nonePlaceholder')}
                      onChange={set('tokenBudgetMonthly')} />
             </FormField>

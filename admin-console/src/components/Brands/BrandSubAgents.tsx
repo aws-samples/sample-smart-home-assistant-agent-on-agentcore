@@ -14,6 +14,7 @@ import {
   A2AAvailableAgent,
   BrandInfo,
   getUserA2APermissions,
+  unlessForbidden,
   updateUserA2APermissions,
 } from '../../api/adminApi';
 import {
@@ -60,7 +61,11 @@ export const BrandSubAgents: React.FC<{ brand: BrandInfo }> = ({ brand }) => {
       setSaved(own.a2aGrants || {});
       // The brand response carries the platform's grants; read them separately only
       // from a backend that does not.
-      setPlatform(own.globalGrants ?? (await getUserA2APermissions('__global__')).a2aGrants ?? {});
+      // A brand administrator is not served `__global__`; without the platform layer
+      // the preview treats it as empty rather than failing the section.
+      setPlatform(own.globalGrants
+        ?? (await unlessForbidden(getUserA2APermissions('__global__'), null))?.a2aGrants
+        ?? {});
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {

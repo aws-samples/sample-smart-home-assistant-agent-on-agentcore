@@ -28,6 +28,8 @@ import { ReleaseTable } from './ReleaseTable';
 import { SatisfactionCards } from './SatisfactionCards';
 import { stamp } from './format';
 import { useI18n } from '../../i18n';
+import { useRole } from '../../auth/RoleContext';
+import { dashboardBrand, isBrandAdmin, roleBrandsOf } from '../../auth/roles';
 import { useBrands } from '../Brands/useBrands';
 
 interface Props {
@@ -79,7 +81,14 @@ export function DashboardSection({ theme }: Props) {
   const { t } = useI18n();
   const [range, setRange] = useState<DashboardRange>('7d');
   const [dim, setDim] = useState<DashboardDim>('user');
-  const [brand, setBrand] = useState<string>(ALL_BRANDS);
+  // A brand administrator's filter is locked to their brand(s): there is no "All
+  // brands" for them, and the server forces the same. The panels that cover every
+  // brand by nature (health, evaluations, A/B, release) are not returned to them,
+  // so they are not drawn either.
+  const role = useRole();
+  const brandAdmin = isBrandAdmin(role);
+  const [requestedBrand, setBrand] = useState<string>(ALL_BRANDS);
+  const brand = dashboardBrand(role, requestedBrand);
   const { brands } = useBrands();
 
   const [fast, setFast] = useState<DashboardFastResponse | undefined>();
@@ -112,10 +121,15 @@ export function DashboardSection({ theme }: Props) {
   // Under a brand filter, the panels the backend could not scope wear this badge
   // instead of silently showing every brand's numbers under one brand's name.
   const allBrandsNote = brand ? t('dashboard.brandFilter.allBrands') : undefined;
-  const brandOptions = [
-    { value: ALL_BRANDS, label: t('dashboard.brandFilter.all') },
-    ...brands.map((b) => ({ value: b.id, label: b.displayName || b.id, description: b.id })),
-  ];
+  const brandOptions = brandAdmin
+    ? role.brands.map((id) => {
+        const b = roleBrandsOf(role, brands).find((x) => x.id === id);
+        return { value: id, label: b?.displayName || id, description: id };
+      })
+    : [
+        { value: ALL_BRANDS, label: t('dashboard.brandFilter.all') },
+        ...brands.map((b) => ({ value: b.id, label: b.displayName || b.id, description: b.id })),
+      ];
 
   return (
     <Container
@@ -158,18 +172,20 @@ export function DashboardSection({ theme }: Props) {
               selectedOption={brandOptions.find((o) => o.value === brand) ?? brandOptions[0]}
               onChange={({ detail }) => setBrand((detail.selectedOption.value as string) ?? ALL_BRANDS)}
               options={brandOptions}
+              disabled={brandAdmin && brandOptions.length <= 1}
               ariaLabel={t('dashboard.filter.brand')}
             />
           </div>
         </SpaceBetween>
 
-        {brand && (
+        {brand && !brandAdmin && (
           <Alert type="info">
             {t('dashboard.brandFilter.scoped', {
               brand: brands.find((b) => b.id === brand)?.displayName || brand,
             })}
           </Alert>
         )}
+        {brandAdmin && <Alert type="info">{t('dashboard.brandFilter.brandAdminNote')}</Alert>}
 
         {error && (
           <Alert type="error" dismissible onDismiss={() => setError('')}>
@@ -188,6 +204,7 @@ export function DashboardSection({ theme }: Props) {
             {/* The strip's numbers are fleet-wide; the breakdown under it says
                 which runtime each one came from. Same card, because it is the
                 same question one level down. */}
+            {!brandAdmin && (
             <Container
               header={allBrandsNote ? (
                 <SpaceBetween direction="horizontal" size="xs">
@@ -206,6 +223,7 @@ export function DashboardSection({ theme }: Props) {
               />
               <FleetTable runtimes={fast?.health?.runtimes} loading={fastLoading} />
             </Container>
+            )}
 
             {/* Time series gets the wide cell; the meter stack is naturally narrow. */}
             <Grid
@@ -229,6 +247,7 @@ export function DashboardSection({ theme }: Props) {
 
             {/* Quality beside release state: "did it get worse?" and "what
                 changed?" are the two halves of the same investigation. */}
+            {!brandAdmin && (
             <Grid
               gridDefinition={[
                 { colspan: { default: 12, s: 6 } },
@@ -250,6 +269,7 @@ export function DashboardSection({ theme }: Props) {
                 <ReleaseTable release={fast?.release} loading={fastLoading} />
               </Panel>
             </Grid>
+            )}
 
             <Grid
               gridDefinition={[

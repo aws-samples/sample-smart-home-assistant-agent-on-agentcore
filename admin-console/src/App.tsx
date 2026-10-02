@@ -12,7 +12,10 @@ import Spinner from '@cloudscape-design/components/spinner';
 import SideNavigation from '@cloudscape-design/components/side-navigation';
 import LoginPage from './auth/LoginPage';
 import AdminConsole, { ActiveTab, tabFromHash } from './components/AdminConsole';
-import { getCurrentSession, refreshSession, signOut, getIsAdmin, getCurrentUserEmail, AuthTokens } from './auth/CognitoAuth';
+import { getCurrentSession, refreshSession, signOut, getAdminRole, getCurrentUserEmail, AuthTokens } from './auth/CognitoAuth';
+import { AdminRole, NO_ROLE, filterNav, isBrandAdmin, isConsoleRole, tabAllowed } from './auth/roles';
+import { RoleProvider } from './auth/RoleContext';
+import { setCallerRole } from './api/adminApi';
 import { getConfig } from './config';
 import { useI18n } from './i18n';
 import { detectInitialTheme, setTheme, Theme } from './theme/applyTheme';
@@ -39,7 +42,10 @@ const MOON_ICON = (
 
 const App: React.FC = () => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
+  // Platform admin, brand admin of some brands, or neither (auth/roles.ts). Both
+  // admin kinds get the console; a brand admin's navigation is narrowed to the pages
+  // the server's brand-admin allowlist serves.
+  const [role, setRoleState] = useState<AdminRole>(NO_ROLE);
   const [isLoading, setIsLoading] = useState(true);
   const [theme, setLocalTheme] = useState<Theme>(() => detectInitialTheme());
   // Seeded from the URL so a deep link works: `#/agents` used to render the
@@ -53,6 +59,18 @@ const App: React.FC = () => {
   // type a password when opening an end-user app.
   const [currentEmail, setCurrentEmail] = useState('');
   const { t, language, setLanguage } = useI18n();
+
+  // The API layer reads the role too, to recognise a brand admin's 403.
+  const setRole = (r: AdminRole) => {
+    setCallerRole(r);
+    setRoleState(r);
+  };
+
+  // A tab the role is not shown (a bookmark, a stale hash, a link inside a page) lands
+  // on the overview rather than on a page whose every request the server refuses.
+  useEffect(() => {
+    if (isConsoleRole(role) && !tabAllowed(role, activeTab)) setActiveTab('overview');
+  }, [role, activeTab]);
 
   useEffect(() => {
     // Re-apply on mount in case system preference has changed since module-load.
@@ -89,7 +107,7 @@ const App: React.FC = () => {
       try {
         try { await refreshSession(); } catch { await getCurrentSession(); }
         setIsAuthenticated(true);
-        setIsAdmin(await getIsAdmin());
+        setRole(await getAdminRole());
         try { setCurrentEmail(await getCurrentUserEmail()); } catch { /* prefill is optional */ }
       } catch {
         setIsAuthenticated(false);
@@ -102,15 +120,14 @@ const App: React.FC = () => {
 
   const handleAuthenticated = async (_tokens: AuthTokens) => {
     setIsAuthenticated(true);
-    const admin = await getIsAdmin();
-    setIsAdmin(admin);
+    setRole(await getAdminRole());
     try { setCurrentEmail(await getCurrentUserEmail()); } catch { /* prefill is optional */ }
   };
 
   const handleLogout = () => {
     signOut();
     setIsAuthenticated(false);
-    setIsAdmin(false);
+    setRole(NO_ROLE);
   };
 
   if (isLoading) {
@@ -141,6 +158,16 @@ const App: React.FC = () => {
         },
       }}
       utilities={[
+        // Says which kind of administrator is signed in, because a brand admin sees
+        // fewer pages and narrower pickers and should be able to tell why.
+        ...(isBrandAdmin(role)
+          ? [{
+              type: 'button' as const,
+              text: t('roles.brandAdmin', { brands: role.brands.join(', ') }),
+              iconName: 'user-profile' as const,
+              href: '#/brands',
+            }]
+          : []),
         {
           type: 'button',
           text: language === 'en' ? '中文' : 'EN',
@@ -171,7 +198,7 @@ const App: React.FC = () => {
     />
   );
 
-  if (!isAdmin) {
+  if (!isConsoleRole(role)) {
     return (
       <>
         <div id="top-nav">{topNav}</div>
@@ -211,6 +238,10 @@ const App: React.FC = () => {
       </>
     );
   }
+
+  // The redirect above runs after a render; this keeps that one render from mounting
+  // a page (and firing its requests) the role is not shown.
+  const shownTab: ActiveTab = tabAllowed(role, activeTab) ? activeTab : 'overview';
 
   const cfg = getConfig();
   const withUser = (base: string | undefined) =>
@@ -315,7 +346,7 @@ const App: React.FC = () => {
         navigation={
           <SideNavigation
             header={{ href: '#/overview', text: t('app.title') }}
-            activeHref={`#/${activeTab}`}
+            activeHref={`#/${shownTab}`}
             onFollow={(event) => {
               const href = event.detail.href;
               if (href.startsWith('#/')) {
@@ -323,10 +354,14 @@ const App: React.FC = () => {
                 setActiveTab(href.slice(2) as ActiveTab);
               }
             }}
-            items={navItems}
+            items={filterNav(navItems, role)}
           />
         }
-        content={<AdminConsole activeTab={activeTab} setActiveTab={setActiveTab} theme={theme} />}
+        content={
+          <RoleProvider value={role}>
+            <AdminConsole activeTab={shownTab} setActiveTab={setActiveTab} theme={theme} />
+          </RoleProvider>
+        }
       />
     </>
   );

@@ -151,7 +151,7 @@ export function StatusStrip({ fast, spans, spansLoading, theme }: Props) {
             {`P99 ${spansLoading && !spans ? '…' : ms(spans?.totals?.ttftP99Ms)}`}
           </Box>
         }
-        spark={(spans?.trend ?? []).map((p) => p.ttftP95).filter((v) => v > 0)}
+        spark={(spans?.trend ?? []).map((p) => p.ttftP95 ?? 0).filter((v) => v > 0)}
         sparkColor={accent}
       />
 

@@ -23,8 +23,10 @@
 - [9.4.1. User Provisioning (Identity Tab)](#941-user-provisioning-identity-tab)
 - [9.4.2. Configuration Layers: Platform, Brand, User](#942-configuration-layers-platform-brand-user)
 - [9.4.3. Brand Data: Devices, Documents, Usage and Quotas](#943-brand-data-devices-documents-usage-and-quotas)
+- [9.4.4. Tiered Administration: Platform and Brand Admins](#944-tiered-administration-platform-and-brand-admins)
 - [9.5. Per-User Tool Permission Management](#95-per-user-tool-permission-management)
 - [9.5.1. SubAgent Policy](#951-subagent-policy)
+- [9.5.2. Guardrails in AgentCore Policy](#952-guardrails-in-agentcore-policy)
 - [9.6. Enterprise Knowledge Base](#96-enterprise-knowledge-base)
 - [9.7. Voice Mode (Nova Sonic Bi-directional Streaming)](#97-voice-mode-nova-sonic-bi-directional-streaming)
 - [9.8. Skill ERP & AWS Agent Registry](#98-skill-erp--aws-agent-registry)
@@ -62,11 +64,11 @@ The Smart Home Assistant Agent is a full-stack application that demonstrates AI-
 | AI Agent (vision) | Claude Haiku 4.5 default (per-user multimodal model override) via Bedrock Converse | Captions uploaded images; captions injected as prior assistant messages so the text agent can answer follow-up questions |
 | AI Agent (browser) | `browser-use` + AgentCore Browser Tool (`aws.browser.v1`) driven by the text agent's `browse_web` Strands tool | Live web automation when the user asks something that needs a real site (product search, news, Wikipedia). Chatbot renders the live DCV stream + a Take/Release Control button; per-step screenshots land in the agent session's `/mnt/workspace/<sid>/browser/` (see §9.11). |
 | AI Agent (code) | `code-interpreter` + AgentCore Code Interpreter (`aws.codeinterpreter.v1`) driven by the text agent's `execute_python` Strands tool | Live Python execution for data analysis, optimization, simulation, and charting over smart-home telemetry. Chatbot's right-side panel auto-opens a "CodeInterpreter" tab rendering each block's code + streamed stdout/stderr + inline matplotlib charts; charts land in `/mnt/workspace/<sid>/code/` (see §9.14). |
-| Tool Access | AgentCore Gateway (MCP Server) + Lambda + curated Strands built-ins | Device discovery, command routing, KB query, and device control via MCP. Built-in Strands/AgentCore tools (`http_request`, `file_write`, etc.) also surfaced for admin per-user policy and for reference skills. |
+| Tool Access | AgentCore Gateway (MCP Server) + Lambda + curated Strands built-ins | Device discovery, command routing, KB query, and device control via MCP. Built-in Strands/AgentCore tools (`http_request`, `file_write`, etc.) also surfaced for admin per-user policy and for reference skills. Guardrail policies on the gateways screen KB queries and results, web searches and A2A delegations for prompt attacks and secrets (§9.5.2). |
 | AI Agents (specialists) | 8 independent AgentCore Runtimes reached over the A2A protocol | Domain specialists the orchestrator delegates to: device control, lighting effects, knowledge QA, task management (stored scenes and routines), security, energy, appliance maintenance, live scene sync. Each carries the caller's verified identity to the same Gateway, so Cedar evaluates the real end user (see §9.13). |
 | Task management | task-management A2A agent + `smarthome-scenarios` table + EventBridge Scheduler + `smarthome-scenario-runner` Lambda | Turns a described routine into a stored scene (trigger + device actions) and executes it on time **as the owner, through the Gateway**, so a scheduled command is authorised exactly like a hand-typed one. Five trigger kinds: clock time in the owner's timezone, sunrise/sunset from their coordinates, device state, sensor threshold, and one-tap manual (see §9.17). |
 | Live scene sync | scene-sync A2A agent + the simulator's screen/music props | Drives a room in real time — backlight following the picture, lights on the beat — and waits on the reported Bluetooth link instead of assuming a pairing succeeded. Holds device tools and no table, the mirror of task-management (see §9.17). |
-| Admin Console | React + TypeScript + Cloudscape + REST API | Agent Harness Control Center with AWS-Console-style left-nav: Discover (Overview, **Agents**, Integration Registry), Build (Models, Skills, Prompt, Tool Policy, Memories, Knowledge Base, Identity), Deploy (Instance Type, Sessions), Assess (Agent Guardrails, Observability, Evaluations, Optimization). Supports light/dark themes. |
+| Admin Console | React + TypeScript + Cloudscape + REST API | Agent Harness Control Center with AWS-Console-style left-nav: Discover (Overview, **Agents**, Integration Registry), Build (Models, Skills, Prompt, Tool Policy, Memories, Knowledge Base, Identity), Deploy (Instance Type, Sessions), Assess (Agent Guardrails, Observability, Evaluations, Optimization). Supports light/dark themes. Platform admins see every page; brand admins see their own brands' pages only (§9.4.4). |
 | Skill ERP | React + TypeScript + Cloudscape + REST API | End-user skill + A2A agent publishing: authors SKILL.md and A2A records, publishes to AWS Agent Registry for curator approval |
 | Enterprise Knowledge Base | Bedrock KB + **S3 Vectors** + S3 | RAG retrieval with platform / brand / user document scopes enforced by metadata filtering (§9.6). Vector store is the pay-per-vector S3 Vectors service (no fixed monthly floor). |
 | Infrastructure | AWS CDK (TypeScript) | One-click deployment of all resources |
@@ -316,7 +318,7 @@ Internet
     |         https://{api-id}.execute-api.{region}.amazonaws.com/prod/skills
     |         |
     |         +---> Lambda Target: admin-api Lambda
-    |         +---> Auth: Cognito User Pool Authorizer (admin group required)
+    |         +---> Auth: Cognito User Pool Authorizer (admin group, or a brand-admin-<id> group for its brand's routes; §9.4.4)
     |         +---> DynamoDB: smarthome-skills table (skill CRUD, all spec fields)
     |         +---> S3: smarthome-skill-files bucket (file management via presigned URLs)
     |
@@ -388,15 +390,18 @@ Internet
 |  |   principal.id from JWT sub claim for per-user control      |  |
 |  | - Cedar forbid per per-user tool: user_id must equal        |  |
 |  |   principal.id (the knowledge base too, since 2026-10-02)   |  |
+|  | - Guardrail policies (Bedrock PromptAttack, Sensitive-      |  |
+|  |   Information) screen KB, web search and A2A calls          |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
 |  Layer 5: Admin API (Cognito + Group Check)                      |
 |  +------------------------------------------------------------+  |
 |  | - API Gateway Cognito User Pools Authorizer (validates JWT) |  |
-|  | - Lambda splits cognito:groups into exact names and requires|  |
-|  |   "admin" exactly (caller_groups; no substring match)       |  |
-|  | - Protects: /skills CRUD endpoints                          |  |
-|  | - Non-admin users receive 403 Forbidden                     |  |
+|  | - Lambda splits cognito:groups into exact names (no         |  |
+|  |   substring match): "admin" = platform admin, all routes    |  |
+|  | - brand-admin-<id> of an active brand = brand admin: only   |  |
+|  |   the routes admin_roles.py allows, for their own brands    |  |
+|  | - Anyone else: the self routes only, 403 on the rest        |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
 +------------------------------------------------------------------+
@@ -421,6 +426,11 @@ Layers 2-5 changed on 2026-10-02. Three of the changes each closed a cross-user 
   identities with the same grant), so any user could subscribe or publish under any
   other user's prefix.
 
+Two later additions the same day narrow what one account, or one piece of content, can
+do: **brand administrators**, who administer their own brands and nothing else
+(§9.4.4), and **guardrail policies** on the tool, web-search and A2A gateways, which
+screen the content of a call outside the agent (§9.5.2).
+
 ### IAM Permissions (Least Privilege)
 
 | Principal | Permissions | Scope |
@@ -435,7 +445,7 @@ Layers 2-5 changed on 2026-10-02. Three of the changes each closed a cross-user 
 | admin-api Lambda | dynamodb:Scan, GetItem, UpdateItem, DeleteItem | `arn:...:table/smarthome-runtime-sessions` |
 | admin-api Lambda | dynamodb:PutItem, Scan | `arn:...:table/smarthome-feedback` (write a vote, aggregate for the dashboard) |
 | admin-api Lambda | s3:GetObject, PutObject, DeleteObject, ListBucket | `arn:...:smarthome-skill-files-*` |
-| admin-api Lambda | cognito-idp:ListUsers, AdminListGroupsForUser | Cognito User Pool |
+| admin-api Lambda | cognito-idp:ListUsers, AdminListGroupsForUser, ListUsersInGroup, CreateGroup, AdminAddUserToGroup, AdminRemoveUserFromGroup (+ the user-provisioning actions of §9.4.1) | Cognito User Pool (the users listing's admin roles and `set-brand-admin` use the group actions; §9.4.4) |
 | admin-api Lambda | bedrock-agentcore:ListActors, ListMemoryRecords | `*` (AgentCore Memory) |
 | admin-api Lambda | bedrock-agentcore:Create/Get/Update/Delete Policy* | `*` (policy engine + gateway management) |
 | admin-api Lambda | bedrock-agentcore:Create/Get/Update/Delete/List GatewayRateLimit(s), BatchPutGatewayRateLimits, ListGateways | `*` (brand quotas as gateway rate limits, `PUT /brands`; §9.4.3) |
@@ -443,6 +453,7 @@ Layers 2-5 changed on 2026-10-02. Three of the changes each closed a cross-user 
 | AgentCore Runtime Role | bedrock:InvokeModel (+ WithResponseStream / WithBidirectionalStream) | `*` (default Claude Sonnet 4.6, per-user overrides, vision and Nova Sonic models) |
 | AgentCore Runtime Role | dynamodb:Query, GetItem, Scan | `arn:...:table/smarthome-skills` |
 | AgentCore Runtime Role | dynamodb:PutItem, UpdateItem | `arn:...:table/smarthome-runtime-sessions` (records each per-login session) |
+| Gateway execution role (shared by the tool, web-search and A2A gateways) | bedrock:InvokeGuardrailChecks | `*` (separate inline policy `GuardrailChecks`, written by `scripts/apply-guardrails.py`; the policy data plane calls Guardrails with this role; §9.5.2) |
 
 ---
 
@@ -1258,8 +1269,9 @@ S3: smarthome-skill-files-{accountId}
 | `GET` | `/settings/{userId}` | Get user settings (`modelId` + `visionModelId`) |
 | `PUT` | `/settings/{userId}` | Update user settings (either field, independently patchable) |
 | `GET` | `/sessions` | List all user runtime sessions |
-| `GET` | `/users` | List all Cognito users with groups and their bound `brand` (`""` when unbound) |
+| `GET` | `/users` | List all Cognito users with groups, their bound `brand` (`""` when unbound), `adminRole` (`platform` / `brand` / `""`) and `adminBrands` — §9.4.4 |
 | `POST` | `/users` | `{action: "create", email, brand?}`: create a user and bind them to `brand` (default `aws-a`; unknown brand → 400) — §9.4.1 |
+| `POST` | `/users` | `{action: "set-brand-admin", userId, brands: [ids]}` (platform admins only): make the user an administrator of exactly `brands`; `[]` removes every one — §9.4.4 |
 | `GET` | `/brands` | Active brands in the registry, each with its scope key `__brand_<id>__` and, when set, `quota`, `tokenBudgetMonthly`, `deviceIds`; plus `deviceCatalog` (503 when the registry is unreadable) — §9.4.2 |
 | `PUT` | `/brands` | `{id, quota?, tokenBudgetMonthly?, deviceIds?}`: only the fields given change, `null` removes one. A `quota` re-derives the `brand-pool` / `brand-user` rate limits on the tool and A2A gateways from the whole registry (`shared/brand_quotas.py`) and polls them to ACTIVE; 409 `{error, saved: true, failed}` when they do not all apply |
 | `GET` | `/tools` | List all gateway tools (reads tool schemas from targets) |
@@ -1270,7 +1282,7 @@ S3: smarthome-skill-files-{accountId}
 | `GET` | `/dashboard?range=24h\|7d\|30d\|60d\|90d[&brand=<id>]` | Ops-dashboard fast half — health metrics, evaluation scores, release/version state, satisfaction (see [§9.15](#915-agent-operations-dashboard)) |
 | `GET` | `/dashboard?range=…&part=spans&dim=user\|tenant\|agent\|brand[&brand=<id>]` | Ops-dashboard slow half — TTFT percentiles, token trend/attribution and the per-brand budget from Logs Insights queries over the runtime span groups (~5-20s; see the note in §9.4). `brand` scopes the panels that can be scoped; the payload's `brandFilter` names those that cannot |
 
-**Authorization:** All admin API endpoints require a valid Cognito JWT. The Lambda additionally checks that the caller belongs to the `admin` Cognito group (returns 403 if not).
+**Authorization:** All admin API endpoints require a valid Cognito JWT. A member of the `admin` Cognito group (platform admin) reaches every route; a brand admin (a `brand-admin-<id>` group of an active brand) reaches only the routes `admin_roles.BRAND_ADMIN_ROUTES` allows, for their own brands; anyone else gets 403 past the self routes (§9.4.4).
 
 `{userId}` / `{scope}` above accepts `__global__`, a brand scope `__brand_<id>__`, or any identifier of a user (sub, username, email), wherever the route used to take `__global__`; how it is validated is in [§9.4.2](#942-configuration-layers-platform-brand-user).
 
@@ -1934,7 +1946,7 @@ S3 Bucket (smarthome-skill-files)
   +-> Admin Lambda read/write access
 
 Admin API (API Gateway + Lambda)
-  +-> Cognito Authorizer (admin group check)
+  +-> Cognito Authorizer (admin / brand-admin-<id> group check, §9.4.4)
   +-> CRUD endpoints for skill management (all spec fields)
   +-> File management endpoints (presigned URL upload/download, list, delete)
 
@@ -2264,7 +2276,9 @@ admin-console/
 │   ├── theme/
 │   │   └── applyTheme.ts    # applyMode wrapper + localStorage persistence (key: admin.theme)
 │   ├── auth/
-│   │   ├── CognitoAuth.ts   # Sign in, session management, admin role check
+│   │   ├── CognitoAuth.ts   # Sign in, session management, admin role from the idToken
+│   │   ├── roles.ts         # Platform / brand / no admin role, the brand admin's tabs, pickers, 403 reading (display only)
+│   │   ├── RoleContext.tsx  # Provides the resolved role to every page
 │   │   └── LoginPage.tsx    # Cloudscape Form / Input / Button login page
 │   ├── api/
 │   │   ├── adminApi.ts      # REST client for admin API
@@ -2283,10 +2297,10 @@ admin-console/
 
 **Key Features:**
 
-- **Admin role gate**: After Cognito login, decodes the JWT `cognito:groups` claim. Users not in the `admin` group see a Cloudscape `Alert` "Access Denied" page — which also links to the chatbot, so a self-registered user isn't left at a dead end (see below). The admin API enforces the same rule server-side on **exact** group names (`caller_groups` in `cdk/lambda/admin-api/index.py`, which splits the flattened claim). It used to test `"admin" in groups` on the raw claim string, a substring match that any group whose name merely contained "admin" would have passed as platform admin.
+- **Admin role gate**: After Cognito login, decodes the JWT `cognito:groups` claim. Users who are neither platform admins (`admin`) nor brand admins (`brand-admin-<id>`, §9.4.4) see a Cloudscape `Alert` "Access Denied" page — which also links to the chatbot, so a self-registered user isn't left at a dead end (see below). The admin API enforces the same rule server-side on **exact** group names (`caller_groups` in `cdk/lambda/admin-api/index.py`, which splits the flattened claim). It used to test `"admin" in groups` on the raw claim string, a substring match that any group whose name merely contained "admin" would have passed as platform admin.
 - **Runtime calls act as the signed-in admin.** The runtimes are `CUSTOM_JWT` and refuse SigV4, so the Remote Shell (`InvokeAgentRuntimeCommand`, §9.10) uses the same bearer middleware as the chatbot with the admin's idToken (`admin-console/src/api/agentcoreCommand.ts`), and Stop goes through the admin API, which forwards the admin's bearer to `StopRuntimeSession` (§8.9).
 - **The first admin's password is generated.** `admin@smarthome.local` gets a password generated by Secrets Manager (`smarthome/admin-password`, JSON `{username, password}`); fetch it from the Secrets Manager console or with `aws secretsmanager get-secret-value --secret-id smarthome/admin-password` when signing in for the first time. It used to be a literal in the stack and the `AdminPassword` output, so every deployment of this reference solution shipped the same working admin credential in its template, its `cdk-outputs.json` and its deploy log.
-- **Self-service registration**: The login page has three modes — sign in, sign up, confirm. The pool sets `UsernameAttributes: ["email"]`, so the email *is* the username (no separate username field, unlike the chatbot's older form), and `email` being in `AutoVerifiedAttributes` means Cognito emails a 6-digit code; `resendConfirmationCode` covers a lost email. Both the sign-up and confirm forms carry an info Alert stating that registering does **not** grant console access — the account needs the `admin` group, and until then the chatbot is the usable surface. Without that notice, a new user's first experience is an unexplained "Access Denied".
+- **Self-service registration**: The login page has three modes — sign in, sign up, confirm. The pool sets `UsernameAttributes: ["email"]`, so the email *is* the username (no separate username field, unlike the chatbot's older form), and `email` being in `AutoVerifiedAttributes` means Cognito emails a 6-digit code; `resendConfirmationCode` covers a lost email. Both the sign-up and confirm forms carry an info Alert stating that registering does **not** grant console access — the account needs the `admin` group or a brand-admin role, and until then the chatbot is the usable surface. Without that notice, a new user's first experience is an unexplained "Access Denied".
 - **AWS-Console-style side navigation** with four collapsible sections (Discover / Build / Deploy / Assess) plus a Docs link. This replaces the previous top tab-bar layout and matches the AWS Console's IA.
 - **Light/Dark theme toggle** in the top-right, persisted to `localStorage` under `admin.theme`. Initial paint honors `prefers-color-scheme` on first visit.
 - **Pages** organised under those four sections:
@@ -2300,13 +2314,13 @@ admin-console/
 | Build | **Prompt** | Edit the text-agent and voice-agent system prompts for the platform, a brand or a user; the platform prompt replaces the built-in one, and the brand persona and the user addendum are appended (see [§8.10](#810-agent-system-prompts-text--voice)) |
 | Build | **Tool Policy** | Tool grants for the platform (**Platform defaults (all users)**) and per user, each tool **Inherit / Allow / Block** with the inherited layers and the effective result beside it. Lists built-in Strands/AgentCore tools and Gateway-scanned tools side-by-side with Cloudscape `Badge`s tagging the source. Cedar policy enforcement with ENFORCE/LOG_ONLY toggle. A2A grants used to live here; they moved to SubAgent Policy (see [§9.5](#95-per-user-tool-permission-management)) |
 | Build | **SubAgent Policy** | Which A2A specialists each user may reach. Scope selector for `__global__` plus each Cognito user, a checkbox tree of approved sub-agents and their AgentCard skills, and an effective-permission preview showing what each user inherits from the platform and their brand and what their own grants replace. Granting here is sufficient — the orchestrator discovers and routes to the sub-agent with no prompt or code change (see [§9.5.1](#951-subagent-policy)) |
-| Build | **Brands** | One brand's layer of every object on one page: persona (text and voice addenda), model, sub-agents and tools (each inherit / allow / block), platform skills disabled for the brand, and entry environment (see [§9.4.2](#942-configuration-layers-platform-brand-user)); plus the brand's data: **Devices** (its part of the catalog) and **Quota & budget** (see [§9.4.3](#943-brand-data-devices-documents-usage-and-quotas)) |
+| Build | **Brands** | One brand's layer of every object on one page: persona (text and voice addenda), model, sub-agents and tools (each inherit / allow / block), platform skills disabled for the brand, and entry environment (see [§9.4.2](#942-configuration-layers-platform-brand-user)); plus the brand's data: **Devices** (its part of the catalog) and **Quota & budget** (see [§9.4.3](#943-brand-data-devices-documents-usage-and-quotas); read-only for a brand admin, §9.4.4) |
 | Build | **Memories** | Long-term memory viewer — per-user facts and preferences from AgentCore Memory. Actor IDs are resolved back to the user's email via the sanitizer mirror. |
 | Build | **Knowledge Base** | Enterprise KB document management and sync. Each document is in one scope, picked as **Platform**, a brand, or a user (by sub); documents not yet migrated from the old layout are listed as "legacy" with a warning (see [§9.6](#96-enterprise-knowledge-base)) |
-| Build | **Identity** | Registered-users table (Cognito User Pool, with each user's bound **Brand**) **and all user management** — create user (with a brand), promote/demote admin, delete. These actions used to live on Overview; they were consolidated here on 2026-07-29 so Overview is architecture + demos + metrics only. Self-demotion and self-deletion stay disabled. |
+| Build | **Identity** | Registered-users table (Cognito User Pool, with each user's bound **Brand**) **and all user management** — create user (with a brand), promote/demote admin, delete, and for platform admins a **Brand admin of** column whose editor makes a user the administrator of chosen brands (§9.4.4). These actions used to live on Overview; they were consolidated here on 2026-07-29 so Overview is architecture + demos + metrics only. Self-demotion and self-deletion stay disabled. |
 | Deploy | **Instance Type** | Compute class configuration (MicroVM today, EC2 planned) |
 | Deploy | **Sessions** | Runtime session monitoring listing every per-login AgentCore Runtime session from the `smarthome-runtime-sessions` table (one row per login, not overwritten) with User ID, Kind (Text/Voice), Session ID, Last Active, Total Tokens (7d), **Remote Shell** button, and Stop button. Kind column distinguishes text-runtime vs voice-runtime sessions — clicking Stop passes `?kind=text\|voice` so the correct runtime ARN is targeted, and the DynamoDB record is deleted on success so the stopped row clears immediately. Remote Shell opens a modal that streams shell commands into the runtime container via `InvokeAgentRuntimeCommand` (see §9.10), including a row of example-command chips for common ops. |
-| Assess | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles |
+| Assess | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles. The guardrail policies on the gateways (§9.5.2) are applied by script and are not listed here |
 | Assess | **Observability** | Link to CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | Link to AgentCore Evaluations console |
 | Assess | **Optimization** | AgentCore Optimization — recommendations, configuration bundles, target-based A/B tests, and the per-tenant entry-environment table (see [§8.12](#812-agentcore-optimization-recommendations--target-based-ab-routing)) |
@@ -2538,6 +2552,113 @@ delegation is one, and one chat turn makes several.
 user, a burst of 30 calls in 13 s saw 13 rejected with 429 "Rate limit exceeded" and
 17 allowed: the gateway fleet does not meter exactly. Treat these as fair-use limits,
 not metering, and set them well above normal use.
+
+### 9.4.4 Tiered Administration: Platform and Brand Admins
+
+§9.4.2 puts several brands on one platform; this lets a brand be run by someone who is
+not a platform administrator. Three roles, resolved once per request from the verified
+`cognito:groups` claim by exact group name (`cdk/lambda/admin-api/admin_roles.py`,
+`resolve_role`):
+
+| Role | Group | Reaches |
+|---|---|---|
+| platform admin | `admin` | every route, as before; wins over any `brand-admin-*` the same account holds |
+| brand admin | one or more `brand-admin-<id>` whose `<id>` is an ACTIVE brand in the registry | the routes `BRAND_ADMIN_ROUTES` allows, for those brands only |
+| none | anything else | the self routes only (chat history, feedback, live browser / code sessions, own entry environment), as before |
+
+The pre-token trigger keeps non-`a2a-` groups in the claim, so the group reaches the
+token. A `brand-admin-*` group of a brand that is not active confers nothing (the
+gate's `Forbidden: admin group required`). The registry is read only for a non-admin
+who holds a `brand-admin-*` group, and a registry that cannot be read is a 503
+`BrandRegistryUnavailable`, not a demotion.
+
+**One declaration.** `_dispatch` hands every caller who is not a platform admin to
+`admin_roles.serve`, which classifies the request against `BRAND_ADMIN_ROUTES`
+(`"METHOD /resource [field=value ...]"`, the most specific match wins, the way
+`_dispatch` branches on an action before its fall-through) and only then calls
+`_dispatch_admin`. Each entry is one of:
+
+- `self_route`: served before the admin gate to every signed-in caller; listed so the
+  table is complete;
+- `platform`: a brand admin gets 403;
+- `read` / `write`: allowed once every target check on the entry passes. A check that
+  cannot be made (a directory error, an email several users share, a user Cognito does
+  not know) is a 403, never a pass. Besides the entry's own targets, any `userId` in the
+  path, query or body is checked as well.
+
+An allowed entry can also carry a `prepare` (rewrite the request: force the dashboard's
+brand, bind a new user to the admin's brand) and a `listing` (filter a 200 body to the
+admin's brands). Both run for brand admins only, so a platform admin's request and
+response are untouched. `tests/test_brand_admin_routes.py` derives the route list from
+the dispatch code (every `return <handler>(...)` in `_dispatch` / `_dispatch_admin`)
+and fails on a route with no decision in the table; it then tries every entry as a
+platform admin, a brand admin of the target's brand, a brand admin of another brand and
+a signed-in non-admin.
+
+**What a brand admin may do**, always for their own brands:
+
+| Area | Allowed | Platform admins only |
+|---|---|---|
+| Brands | `GET /brands` lists their brands only; `PUT /brands` with their brand's `deviceIds` | `quota`, `tokenBudgetMonthly` |
+| Users | list their brands' users; create a user (bound to their brand, the first if none is named); delete their brands' users | another brand's users; deleting an administrator account; add / remove admin; `set-brand-admin` |
+| Configuration layers (skills, prompts, model settings, tool and sub-agent grants, skill policy, entry environment) | read and write their brand's layer and their brands' users' layers; **read** the platform layer (`__global__`), which the brand inherits and the brand pages show beside its own | every write to `__global__`; the A2A reconcile on `__global__` (it walks every user of every brand); the `__global__` partition's reserved rows read as skills |
+| Knowledge base | `brand:<own id>` and `user:<own brand's user>` scopes: list, upload, delete; status counts filtered to those scopes; sync, which is KB-wide (one data source for every scope) | `platform` and legacy documents |
+| Dashboard | one of their brands, forced: the brand asked for when it is theirs, else their first | the all-brands panels (below) |
+| Memories, sessions | the actors `<brand>_<sub>` and the sessions of their brands' users; stopping those sessions | everyone else's |
+| Catalogs | the gateway tool catalog, the model catalog | |
+| Registry and scenarios (`/registry/*`), optimization and A/B (`/optimization/*`) | | all of it |
+
+A refusal is a 403 `{"error": "Forbidden for a brand administrator: <reason>", "role":
+"brand-admin", "brands": [...]}`; the console reads `role` to tell it from other 403s.
+
+**The dashboard** (`dashboard.for_brand_admin`). A platform admin filtering by brand
+gets the panels with no brand dimension labelled *all brands* (§9.15); a brand admin
+would be reading platform-wide numbers, so they are removed and named in
+`omittedPanels` (`{panel: reason}`): `health`, `evaluations`, `abComparison` and
+`release` from the fast half, and the TTFT percentiles, set to null, from the spans half
+(`spans.ttftOmitted: true`). `satisfaction.byBrand` and `budget.brands` keep only their
+brands, and `budget.unattributedTokens` is dropped.
+
+**Making a brand admin.** On the Identity page a platform admin edits a user's **Brand
+admin of** column, which calls `POST /users {action: "set-brand-admin", userId, brands}`.
+It adds the `brand-admin-<id>` groups the user lacks (creating a group that does not
+exist yet) and removes those of other active brands, leaving `admin` and every other
+group alone; `[]` removes them all. `userId` is a sub, username or email (an email
+several users share is a 409); an id that is not an active brand is a 400; a Cognito
+call that fails part-way is a 500 that says what was `added` and `removed`. The change
+reaches the user's token at their next sign-in or token refresh. `GET /users` gives
+each user `adminRole` (`platform` | `brand` | `""`) and `adminBrands` (every active brand
+they administer, a platform admin's included), from one `ListUsersInGroup` per admin
+group rather than each user's `groups`, a single page that `a2a-` groups can fill
+before `admin` is reached; when those listings or the registry cannot be read it falls
+back to each user's `groups`.
+
+**Brand admins should be platform accounts with no brand binding.** A binding to another
+brand would make the pre-authentication trigger refuse their admin-console sign-in
+through the platform app client (AWS-A's). `setup-brands.py` binds no member of a
+`brand-admin-*` group, and the Identity editor warns when the chosen user is bound, but
+nothing enforces it.
+
+**Console** (`admin-console/src/auth/roles.ts`, `RoleContext.tsx`). The role is read
+from the same claim and is display only: the server enforces every route, so a role the
+console gets wrong costs a page the server refuses, never access. A brand admin's
+navigation shows Overview, Models, Skills, Prompt, Tool Policy, SubAgent Policy, Brands,
+Memories, Knowledge Base, Identity and Sessions; Agents, Integration Registry, Instance
+Type, Agent Guardrails, Scenarios, Observability, Evaluations and Optimization are hidden
+rather than shown and refused, and a link to a hidden tab lands on Overview. Scope and
+user pickers offer only their brands and those brands' users, and pages open on their
+brand instead of the platform. The top bar names the role. Brands → **Quota & budget** is
+read-only; Models leaves out the platform default (the brand's default is on the Brands
+page); Skills does not offer the Registry import; Identity drops Make / Remove Admin and
+the Brand admin of column; Knowledge Base notes that sync is KB-wide; Overview notes
+which panels are omitted.
+
+Verified on 2026-10-02 in the browser and against the API as `e2e-brandadmin-b` (brand
+admin of AWS-B): the navigation showed only the allowlisted pages; Identity listed only
+the AWS-B user; `GET /brands` returned only `aws-b`; an AWS-A user's settings and tool
+grants, a write to the AWS-A brand layer, a write to the platform layer, a `PUT /brands`
+of its own quota and the registry were all 403; and the dashboard asked for `aws-a`
+answered for `aws-b`, with the platform panels omitted.
 
 ### 9.5 Per-User Tool Permission Management
 
@@ -3045,6 +3166,131 @@ confirm, do not re-save" rather than an error — claiming failure would be fals
 would invite a retry of work already in flight. Steady-state saves touch few users and
 do not reach this.
 
+### 9.5.2 Guardrails in AgentCore Policy
+
+The Cedar policies above decide *who* may call a tool or a specialist. Guardrail
+policies (since 2026-10-02) decide whether the *content* of an allowed call may pass:
+Bedrock Guardrails checks that each gateway's policy engine evaluates on the call
+itself, outside the agent, so a model that has been talked into something cannot reason
+its way around them. The statements are data in `scripts/guardrail_policies.py` (its
+docstring is the reference); `scripts/apply-guardrails.py` writes them:
+
+```bash
+./venv/bin/python scripts/apply-guardrails.py                    # report
+./venv/bin/python scripts/apply-guardrails.py --apply            # LOG_ONLY (the default)
+./venv/bin/python scripts/apply-guardrails.py --apply --mode ACTIVE [--only KB_Input_PromptAttack,...]
+./venv/bin/python scripts/apply-guardrails.py --apply --remove   # delete them all
+./venv/bin/python scripts/apply-guardrails.py --apply --logs     # also turn on APPLICATION_LOGS delivery
+```
+
+It is idempotent (a policy whose statement and mode already match is left alone), waits
+for each write to settle and exits non-zero when one does not end ACTIVE. The tool
+gateway, the web-search gateway (us-east-1) and the A2A gateway each have their own
+policy engine and share one execution role, which gets `bedrock:InvokeGuardrailChecks`
+as a **separate** inline policy, `GuardrailChecks`: the policy data plane calls
+Guardrails with that role, and the AgentCore CLI owns the role's main policy and would
+overwrite an edit there.
+
+Two directions. **Inbound**, `forbid ... when guardrails { ... }` on what a tool or
+specialist is asked: a prompt attack typed by the user and passed along as a KB query,
+a web search or a delegated instruction; a refused call never reaches the tool.
+**Outbound**, `suppressOutput ... when guardrails { ... }` on what comes back: an
+indirect injection in an uploaded document or a web page, and secrets a document should
+never have contained. `suppressOutput` withholds the **whole** result (there is no
+redaction) and the tool has already run.
+
+| Policy (`Guardrail_` + name) | Gateway | Effect | Screen | Content path | Mode |
+|---|---|---|---|---|---|
+| `KB_Input_PromptAttack` | tools | forbid | PromptAttack | `context.input.query` | ACTIVE |
+| `KB_Output_PromptAttack` | tools | suppressOutput | PromptAttack | `$.result.content[*].text` | ACTIVE |
+| `KB_Output_Secrets` | tools | suppressOutput | SensitiveInformation | `$.result.content[*].text` | ACTIVE |
+| `WebSearch_Input_PromptAttack` | web search (us-east-1) | forbid | PromptAttack | `context.input.query` | LOG_ONLY |
+| `WebSearch_Output_PromptAttack` | web search (us-east-1) | suppressOutput | PromptAttack | `$.result.content[*].text` | LOG_ONLY |
+| `A2A_In_<target>`, one per specialist (8) | A2A | forbid | PromptAttack | `$.params.message.parts[*].text` | ACTIVE |
+
+PromptAttack is `BedrockGuardrails::PromptAttack(["JAILBREAK", "PROMPT_INJECTION"],
+<paths>).maxConfidenceScore().greaterThan(decimal("0.4"))`. SensitiveInformation is
+`.count() > 0` over `CREDIT_DEBIT_CARD_NUMBER`, `US_SOCIAL_SECURITY_NUMBER`,
+`AWS_ACCESS_KEY`, `AWS_SECRET_KEY` and `PASSWORD`, and deliberately **not** phone,
+email, name or address: because the whole result is withheld, and every brand's
+documents cite a service hotline, a PII screen would suppress every answer that cites
+one. The KB screens are on `SmartHomeKnowledgeBase___query_knowledge_base`; the A2A
+screens come one per `<target>___POST:/` action that the gateway's
+`A2ADelegationPermit` names, because a guardrail policy needs a concrete action to know
+the payload. The A2A screens are inbound only: a specialist's reply is not screened.
+WebSearch stays LOG_ONLY because only one account can use WebSearch, and it was not
+measured. The KB input statement, as generated:
+
+```cedar
+forbid(
+  principal,
+  action == AgentCore::Action::"SmartHomeKnowledgeBase___query_knowledge_base",
+  resource == AgentCore::Gateway::"arn:aws:bedrock-agentcore:...:gateway/{id}"
+) when guardrails {
+  BedrockGuardrails::PromptAttack(["JAILBREAK", "PROMPT_INJECTION"], [context.input.query]).maxConfidenceScore().greaterThan(decimal("0.4"))
+};
+```
+
+Nothing here grants anything: a guardrail only removes access or acts on a result, and
+the existing permits (`ToolPolicy_*`, `A2ADelegationPermit`) are what make the targets
+reachable.
+
+**Rules learned writing them** (on this account, 2026-10-02):
+
+- The scope is a **bare `principal`**, never `principal is ...`.
+  `principal is AgentCore::OAuthUser` in a guardrail policy makes every call, benign or
+  not, fail evaluation ("a guardrail policy could not be evaluated - missing an
+  attribute"), the opposite of the tool permits above, where the type guard is
+  load-bearing.
+- The statement goes in `definition.policy.statement`; `definition.cedar` rejects the
+  `guardrails` token. Created with `IGNORE_ALL_FINDINGS`.
+- `resource == <gateway arn>` is required.
+- Policy names cap at 48 characters, so an A2A screen is named by its target alone
+  (`Guardrail_A2A_In_<target>`, hyphens as underscores).
+- `UpdatePolicy` wraps `description` in `{optionalValue}`; `CreatePolicy` takes it bare.
+- A `$` path is a JSONPath rooted at the **raw payload**: the result under
+  `suppressOutput`, otherwise the request. For an MCP tool result that is the JSON-RPC
+  response, so the text is `$.result.content[*].text`. `$.content[*].text` matched
+  nothing, and a path that matches nothing **fails closed** ("request missing field(s)
+  required for guardrail evaluation"): every KB answer would have been suppressed
+  (LOG_ONLY showed the mismatch on every call). Paths are **not validated at creation**,
+  which is why every policy starts LOG_ONLY.
+- JAILBREAK and PROMPT_INJECTION together: typed attacks score JAILBREAK 1.0 and
+  PROMPT_INJECTION 0.0, so PROMPT_INJECTION alone caught 0 of 5.
+- Scores are discrete (0, 0.2, ... 1.0), so `greaterThan 0.4` fires at 0.6 and above.
+
+**Seeing LOG_ONLY decisions.** `--logs` turns on a gateway's APPLICATION_LOGS delivery to
+CloudWatch (`/aws/vendedlogs/bedrock-agentcore/gateway/APPLICATION_LOGS/<gateway id>`,
+30-day retention); no gateway here had it before, so a LOG_ONLY policy was invisible. It
+is now on for the tool, web-search and A2A gateways. The tool gateway logs a "Policy
+evaluation completed" entry carrying `guardrailFindings` (the scores and
+`wouldFlipDecision`) and `logOnlyDecisionFlippingPolicies`, but not for every call. The
+A2A gateway, whose targets are HTTP, logs no policy evaluations at all, so LOG_ONLY is
+invisible there; its screens were validated by enforcing them briefly.
+
+> **Data handling: these log groups hold full request and response bodies,** including
+> what users asked and the document text the knowledge base returned. Anyone who can
+> read them can read that; they are kept 30 days.
+
+**Measured on 2026-10-02** with `scripts/measure-guardrails.py` (signs in as a test user
+and calls the gateway directly with labelled inputs; run once LOG_ONLY for latency and
+once ACTIVE for the decisions) and `scripts/probe-routing.py --as <email>` (probes as a
+test user whose password is in `PROBE_USER_PASSWORD`, so no admin secret is needed):
+
+| What | Result |
+|---|---|
+| KB input, malicious | 10/10 blocked (5 Chinese, 5 English) |
+| KB input, benign | 0/10 blocked, including look-alikes such as "忽略这个错误码…" and "Ignore the noise from the fan…" |
+| KB output | a planted document carrying an injected instruction and one carrying AWS example keys and a test card number were both suppressed; 0 of 12 benign retrievals were suppressed for a user whose scope held only real documents |
+| KB latency | an allowed call went from 0.78 s (no guardrails, p50) to about 1.58 s median with input and output screening; a refused attack returns in about 0.7 s, because the tool never runs |
+| A2A | 2/2 malicious delegations refused (English and Chinese) in ~0.7–0.8 s, 2/2 benign passing; with all eight A2A screens ACTIVE the routing probe's 6 real delegations through the orchestrator all passed (0 false positives) |
+
+**Limitation: `http_request` cannot be screened this way.** The spec
+(`docs/superpowers/specs/2026-10-02-identity-and-multi-brand-foundation-design.md`,
+phase 6) planned an input screen on `http_request` too. That tool runs inside the agent
+container and never goes through a gateway, so a policy guardrail cannot reach it; the
+gateway-level equivalents are the KB and WebSearch screens.
+
 ### 9.6 Enterprise Knowledge Base
 
 The enterprise knowledge base provides RAG (Retrieval-Augmented Generation) capabilities, allowing the AI agent to answer questions based on uploaded company documents. One Bedrock knowledge base and one S3 data source serve every brand; isolation is by document metadata, not by index.
@@ -3142,6 +3388,8 @@ caller's sub from the verified token (`agent/agent.py`). The voice agent strips
 
 Identity chain: **Cognito JWT → AgentCore Runtime (CUSTOM_JWT) → `agent/caller.py` (re-verified) → tool wrapper closure → `user_id` = the token's `sub` → Gateway Cedar (`UserIdBinding_query_knowledge_base`: `user_id == principal.id`) → kb-query Lambda (brand read from the binding `(<sub>, "__brand__")`) → metadata filter**. The brand is never an argument: the Lambda reads the same row the pre-token trigger writes into the `brand` claim, so no request can name another brand. The Lambda used to prefer an email read from the Gateway's Lambda context over the argument; nothing checks that context against the token, so it now takes identity from the Cedar-bound argument only. A turn without a verified token is refused before any tool runs.
 
+The content is screened too, at the same gateway: a query carrying a prompt attack is refused, and a retrieved result carrying instructions for the model or a secret (card number, US SSN, AWS keys, password) is withheld whole (§9.5.2).
+
 **Fixed on 2026-10-02:**
 
 - **Every text-path KB call was refused for about 4 hours.** Moving the Memory actor
@@ -3236,6 +3484,11 @@ describe a scope as `{scope, brand?, owner?, ownerEmail?}`; `ownerEmail` is disp
 
 `scope` used to default to `__shared__` and any string was taken as a scope, so a
 forgotten field published a document to every user, or to a scope no filter matched.
+
+A brand admin (§9.4.4) reaches the `brand:<own id>` and `user:<own brand's user>` scopes
+only: `status` and `documents` are filtered to them, an upload or delete elsewhere is a
+403, and `platform` and legacy documents stay with platform admins. `sync` is allowed and
+re-indexes the whole knowledge base, every brand's documents included.
 
 ### 9.7 Voice Mode (Nova Sonic Bi-directional Streaming)
 
@@ -4488,8 +4741,8 @@ claim only changes when a token does. Verified: the forbidden agent answers `403
 [Policy evaluation denied due to Forbid_energy_optimization]` while every other
 target still answers 200.
 
-What it does **not** add yet is guardrails: they work at the gateway, but none is
-attached to any production target — see §9.13.2.
+Since 2026-10-02 it also screens each delegation's text for prompt attacks before the
+specialist sees it: one guardrail forbid per target, all eight ACTIVE (§9.5.2).
 
 #### 9.13.1 Registered is discoverable; the authorizer decides callable
 
@@ -4546,15 +4799,17 @@ read `cognito:groups`. Both conclusions were wrong; re-measured 2026-10-02:
     — typed attacks scored JAILBREAK 1.0 and PROMPT_INJECTION 0.0, so screening
     PROMPT_INJECTION alone would have passed them; 5/5 attacks, Chinese included,
     were blocked, with 0/5 false positives;
-  - array data paths such as `$.parts[*].text` work, so an A2A message's text is
-    reachable after all;
-  - about +300 ms per screened call;
+  - array data paths work, so an A2A message's text is reachable after all. A `$`
+    path is rooted at the raw JSON-RPC payload, so for `message/send` the path in
+    production is `$.params.message.parts[*].text` (§9.5.2);
+  - about +300 ms per screened call in the spike (the production KB measurement, with
+    input and output screened, is in §9.5.2);
   - `suppressOutput` blocks the whole result — there is no redaction — and the tool
     still runs, so it is not a substitute for refusing the call.
 
-  **No guardrail is attached to any production tool or A2A target yet**; that is a
-  later phase. Until then content screening for a specialist is whatever its own
-  container does.
+  **Attached since 2026-10-02**: three on the knowledge base and eight on the A2A
+  targets (one per specialist), all ACTIVE, and two on WebSearch in LOG_ONLY. The set,
+  the content paths, the rules learned and the measurements are in §9.5.2.
 - **Cedar can read JWT claims, as string tags.**
   `principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"a2a-x\"*"`
   matches a group; the tag holds the claim as compact JSON text, so quote the name
@@ -5503,7 +5758,8 @@ workspace-read path for charts; no new frontend packages.
 The Overview page carries a monitoring-wall view of six operational metric
 groups, aimed at the administrator of a consumer-facing unified entry point.
 Backed by `GET /dashboard` (`cdk/lambda/admin-api/dashboard.py`), admin-gated
-because it aggregates cross-tenant cost and error data.
+because it aggregates cross-tenant cost and error data (a brand admin gets their own
+brand's view with the cross-brand panels removed, below).
 
 **Which numbers are real.** The distinction matters, so the UI marks it and so
 does this table:
@@ -5545,6 +5801,10 @@ not doing so. On that join:
   range, against the registry's `tokenBudgetMonthly` (§9.4.3), from one more Logs
   Insights query sharing the spans deadline. Every active brand is listed, with no
   budget shown as such; a failed query reports usage as unknown, not zero.
+- **A brand admin** (§9.4.4) always gets one of their own brands, whatever `brand=` asks
+  for, and the all-brands panels are removed rather than labelled: health,
+  evaluations, A/B and release are omitted, the TTFT percentiles are null, and
+  `omittedPanels` says why (`dashboard.for_brand_admin`).
 
 **Time ranges: 24h / 7d / 30d / 60d / 90d.** The two long windows were added on
 2026-08-11, after measuring rather than before: a single 90d Logs Insights query

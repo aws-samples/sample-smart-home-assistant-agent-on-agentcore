@@ -177,6 +177,57 @@ bash scripts/02-build-frontends.sh && bash scripts/04-cdk-deploy.sh
   某个品牌传一份文档并同步, 只有该品牌的用户能查到。各项机制见
   [管理员手册 §4.6 / §11.1](admin_manual_管理员使用手册.md#46-品牌数据设备配额与预算2026-10-02-起)。
 
+**2026-10-02 第三轮改动(品牌管理员, 分级管理)只动 admin API 和控制台:**
+
+```bash
+# 在仓库根目录执行
+# 1. CDK: admin API(admin_roles.py 的品牌路由白名单、set-brand-admin、用户列表的 adminRole / adminBrands、
+#    仪表盘的 for_brand_admin)、控制台(按角色收窄导航和下拉、Identity 页的"品牌管理员"列)
+bash scripts/02-build-frontends.sh && bash scripts/04-cdk-deploy.sh
+# 2. 设品牌管理员: 控制台 Build → Identity → "品牌管理员"列 → 编辑, 或
+#    POST /users {"action": "set-brand-admin", "userId": "<sub|email>", "brands": ["aws-b"]}
+```
+
+- admin Lambda 已有的 Cognito 权限(`CreateGroup`、`ListUsersInGroup`、`AdminAddUserToGroup` /
+  `AdminRemoveUserFromGroup`)够用, 这一轮不改 IAM。
+- 品牌管理员用**未绑定品牌**的平台账号: 绑定到别的品牌的账号经平台 app client(AWS-A 的)登录控制台会被
+  pre-authentication 拒掉。系统不强制这一点, `setup-brands.py` 也不给 `brand-admin-*` 组成员写绑定。
+- 角色在 token 里, 设完要**重新登录**才生效。
+- 验证: 以品牌管理员登录, 左侧导航只剩白名单页面, Identity 只列本品牌用户, Integration Registry 和 Optimization
+  不出现; 用他的 token 调 `GET /registry/records` 应得 403 `{"role": "brand-admin", ...}`, `GET /dashboard?brand=<别的品牌>`
+  应返回他自己的品牌且带 `omittedPanels`。机制见
+  [管理员手册 §3.4](admin_manual_管理员使用手册.md#34-品牌管理员分级管理2026-10-02-起)。
+
+**2026-10-02 第四轮改动(Guardrail 策略)不部署代码, 只在三个 Gateway 的 Policy Engine 上写策略。永远先 LOG_ONLY:**
+
+```bash
+# 在仓库根目录执行
+# 1. 先看报告: 三个 Gateway、各自的 engine、共用的执行角色, 以及每条策略会 create / update 什么
+./venv/bin/python scripts/apply-guardrails.py
+# 2. 写成 LOG_ONLY(默认), 给执行角色加内联策略 GuardrailChecks, 并打开 APPLICATION_LOGS 投递(30 天)
+./venv/bin/python scripts/apply-guardrails.py --apply --logs
+# 3. 以测试用户测一遍, 再到工具 Gateway 的 APPLICATION_LOGS 里看 guardrailFindings / wouldFlipDecision
+GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <测试用户>
+# 4. 逐条切 ACTIVE: KB 三条与 A2A 八条(名字照第 1 步的报告); WebSearch 两条保持 LOG_ONLY
+./venv/bin/python scripts/apply-guardrails.py --apply --mode ACTIVE \
+    --only KB_Input_PromptAttack,KB_Output_PromptAttack,KB_Output_Secrets,A2A_In_<target>,...
+# 5. 再测判定, 并确认真实委派没被误拦(以测试用户探测, 不需要管理员密码; 该用户要有子 Agent 授权, 品牌用户默认都有)
+GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <测试用户> --a2a
+PROBE_USER_PASSWORD=... ./venv/bin/python scripts/probe-routing.py --as <测试用户>
+```
+
+- 第 2 步不能跳: 内容路径在建策略时不校验, 评估时对不上就按拒绝处理, 一条写错的 ACTIVE 策略会拒掉(出站的是扣下)这个工具的每一次调用。
+- **重跑恢复的是已定的模式。** 每条护栏的目标模式记在 `scripts/guardrail_policies.py`(`Guardrail.mode`: KB 三条与 A2A 八条为 ACTIVE, WebSearch 两条为 LOG_ONLY), 不带 `--mode` 的 `--apply` 按它恢复;
+  `--mode` 只用于临时覆盖(如先 LOG_ONLY 观察), 测完要把结论写回 `mode`。
+- A2A Gateway 的 target 是 HTTP, **完全不记**策略评估, LOG_ONLY 在那里看不见: 这几条只能短暂切 ACTIVE, 用 `--a2a` 和
+  `probe-routing.py` 验证, 有误拦就退回 LOG_ONLY。
+- 出站那两行要先在测试用户自己的 KB 范围里放两份测试文档(一份夹带注入指令, 一份带示例密钥和测试卡号), 测完删掉。
+- A2A 的策略按 Gateway 上 `A2ADelegationPermit` 列出的 `<target>___POST:/` 逐条生成, 新的 target 进了这条 permit 之后
+  要再跑一次才会有它的那条。
+- ⚠️ `--logs` 打开的日志里有**完整的请求和响应正文**(用户的提问、知识库返回的文档原文)。
+- 2026-10-02 的实测结果、策略清单和规则见
+  [管理员手册 §4.7](admin_manual_管理员使用手册.md#47-内容护栏gateway-上的-guardrail-策略2026-10-02-起)。
+
 下文用到的 `$ID_TOKEN` 是**管理员**的 idToken。管理员密码由 Secrets Manager 生成
 (`smarthome/admin-password`), 不在 `cdk-outputs.json` 里; 用仓库里的 helper 取 token, 密码不会经过
 shell 或终端输出:
@@ -657,6 +708,12 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 | pre-token 日志里出现 `TOKEN SIZE: cognito:groups ... bytes` | claim 超过 1,024 字节(多半是大量按 skill 的部分授权); 语音客户端拒收 base64url 后超过 4096 字符的 token, 最先坏的是语音 | 改成按整个子 Agent 授权(全授权会折叠成一个 `.*`); trigger 只告警, 不会删组 |
 | `deprecate` 之后想恢复, 一切操作都被拒 | `DEPRECATED` 是终态(记录仍以 `DEPRECATED` 列出, 但无法再变更状态; 要清掉用 `delete_registry_record`) | 只能重建记录 → 新 recordId → 把授权逐条迁过去。临时停用请用 `reject` |
 | Skill ERP 提交了, 「Registry 动态」面板 30 秒后还是空的 | 规则没匹配(看 `list-rules`), 或 admin Lambda 的 `REGISTRY_ID` 是 PLACEHOLDER 导致事件被当作"别的 registry"丢弃(日志 `ignored registry`), 或面板显示的是黄色"读取失败"而不是空 | 按上一节三步查; 面板把"读不到"和"没有事件"分开显示, 先看是哪一种 |
+| 刚写了 guardrail 策略, KB 的每次调用都被拒或每个回答都被扣 | 内容路径对不上(建策略时不校验, 评估时按拒绝处理)。MCP 工具结果的路径是 `$.result.content[*].text`, 不是 `$.content[*].text` | 先退回 LOG_ONLY(`apply-guardrails.py --apply --only <名字>`), 改 `scripts/guardrail_policies.py` 的路径再写 |
+| guardrail 策略对每次调用都评估失败, 报 "a guardrail policy could not be evaluated - missing an attribute" | scope 写了 `principal is AgentCore::OAuthUser` | guardrail 策略的 scope 只写 `principal` |
+| A2A 的 guardrail 设成 LOG_ONLY, 日志里一条评估都看不到 | A2A Gateway(HTTP target)不记策略评估 | 正常; 短暂切 ACTIVE 验证 |
+| 品牌管理员登录控制台失败, 报错里带 "This account cannot sign in to this app." | 账号绑定了别的品牌, pre-authentication 按平台 app client(AWS-A)拒绝 | 品牌管理员用未绑定品牌的平台账号 |
+| 品牌管理员登录后仍是 "Access Denied" | token 是设角色之前签发的(控制台按 token 里的 `cognito:groups` 判断) | 重新登录 |
+| 品牌管理员能进控制台, 但每个页面都 403 `Forbidden: admin group required` | `brand-admin-<id>` 的 `<id>` 不是注册表里 ACTIVE 的品牌, 这个组什么都不给 | 在 `GET /brands` 里确认品牌; 用 Identity 页重新设置 |
 | 一次 `cdk deploy` 之后 sweep 报 `registryId failed to satisfy constraint` | admin Lambda 的 `REGISTRY_ID` 被重置成 PLACEHOLDER(**改了 CDK 声明的 environment 才会触发**, 只改代码不会) | 按名字合并恢复环境变量, 再跑 `scripts/check-registry-wiring.py` 确认 exit 0。完整核对步骤见[管理员手册 §11.8](admin_manual_管理员使用手册.md#11-其他重要事项) |
 
 ---

@@ -4,7 +4,7 @@
 被授权使用;不照着做,失败是**静默的**,而且有两个方向。
 
 日期：2026-08-15(第二版:接口面收窄到三样);2026-10-02 修订:manifest 2.0,全授权的调用方带
-`a2a-<cardName>.*`(§3.1),只列 per-skill group 的 authorizer 改为拦截(§5)
+`a2a-<cardName>.*`(§3.1),只列 per-skill group 的 authorizer 改为拦截(§5),经 A2A gateway 的委派先过内容筛查(§6)
 
 ---
 
@@ -224,6 +224,13 @@ group,授权数据不用动。
   会按 manifest 的 `gateway.targetNameTemplate`(= 你的卡名)给你建一个 `passthrough` target,
   然后把卡的 `url` 改成 `gateway.targetUrlTemplate` 填好的地址。
   reconcile 按 **runtime 而不是 target 名字**匹配已有 target,所以重复跑不会建出重复项。
+- **进了 gateway,委派内容会先被筛查(2026-10-02 起)。** 平台在 A2A gateway 上给每个 target 挂一条 guardrail
+  forbid(`Guardrail_A2A_In_<target>`):`message/send` 的全部文本(`$.params.message.parts[*].text`)先过 Bedrock
+  Guardrails 的 PromptAttack(JAILBREAK + PROMPT_INJECTION,最大分 > 0.4),命中就在 gateway 上拒掉,你的容器收不到
+  这次调用,自己的日志里也就没有它(A2A gateway 也不记策略评估)。只筛**入站**,你的回复不筛;卡 `url` 直接指向自己
+  runtime 的 agent 不经过这一层。策略按 gateway 的 `A2ADelegationPermit` 列出的 target 逐条生成,由平台跑
+  `scripts/apply-guardrails.py` 写入,新 target 要等平台重跑一次。实测:2/2 恶意委派被拒(约 0.7–0.8 s),2/2 良性
+  通过;8 条全部 ACTIVE 时,经编排器的 6 次真实委派全部通过。它只拦提示词攻击,委派文本里的其他内容仍由你的容器处理。
 - **Dashboard 统计。** 不再需要有人把你的 runtime ARN 加进 `DASHBOARD_EXTRA_RUNTIME_ARNS`。
   白名单现在从 Registry 的 APPROVED 记录推导(卡的 `url` → runtime ARN),APPROVED 就在里面。
 

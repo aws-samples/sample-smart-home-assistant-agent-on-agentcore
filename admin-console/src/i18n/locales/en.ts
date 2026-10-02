@@ -140,8 +140,34 @@ const en: Record<string, string> = {
   'evaluations.openConsole': 'Open Evaluations console',
 
   'app.accessDenied': 'Access Denied',
-  'app.accessDeniedMsg': 'You must be a member of the <strong>admin</strong> group to use this console.',
-  'app.accessDeniedNext': 'Your account is registered but does not have admin permission yet. Ask an administrator to add you to the admin group. In the meantime you can use the chatbot directly — no end-user capability requires admin rights.',
+  'app.accessDeniedMsg': 'You must be a member of the <strong>admin</strong> group, or a brand administrator, to use this console.',
+  'app.accessDeniedNext': 'Your account is registered but does not have admin permission yet. Ask an administrator to add you to the admin group or make you a brand administrator. In the meantime you can use the chatbot directly — no end-user capability requires admin rights.',
+
+  // Roles: platform administrator (the admin group) and brand administrator
+  // (brand-admin-<id> groups). The server enforces both; these only label them.
+  'roles.forbidden': 'Not permitted for a brand administrator.',
+  'roles.forbiddenDetail': 'Not permitted for a brand administrator: {detail}',
+  'roles.platformAdmin': 'Platform administrator',
+  'roles.brandAdmin': 'Brand administrator: {brands}',
+  'roles.pageNotPermitted': 'This page is not available to a brand administrator.',
+  'roles.platformLayerHidden': 'The platform layer is not shown to a brand administrator, so only what your brand sets is listed here.',
+  'identity.colBrandAdmin': 'Brand admin of',
+  'identity.brandAdminNone': 'None',
+  'identity.brandAdminPlatform': 'Platform admin',
+  'identity.brandAdminEdit': 'Edit',
+  'identity.brandAdminTitle': 'Brand administrator: {user}',
+  'identity.brandAdminHint': 'A brand administrator manages only the brands chosen here: their users, the brand configuration, its knowledge base and its dashboard. Quota, budget and every platform setting stay with platform administrators. Clear every brand to remove the role.',
+  'identity.brandAdminLabel': 'Administers',
+  'identity.brandAdminPlaceholder': 'Choose brands',
+  'identity.brandAdminBoundNote': 'This user is bound to {brand} as an end user. Brand administrators are meant to be platform accounts with no brand binding.',
+  'identity.brandAdminPlatformNote': 'This user is a platform administrator, which already covers every brand. The brand role only applies once they leave the admin group.',
+  'identity.brandAdminSaved': '{user} now administers {brands}. It takes effect when they next sign in.',
+  'identity.brandAdminRemoved': '{user} no longer administers any brand. It takes effect when they next sign in.',
+  'brands.quota.readOnly': 'Quota and budget are set by a platform administrator; they are shown here read-only.',
+  'dashboard.brandFilter.brandAdminNote': 'Fleet health, evaluations, A/B tests and release state cover every brand, so they are shown to platform administrators only.',
+  'subagent.noBrandUsers': 'No users are bound to your brand yet. Brand-wide grants are on the Brands page.',
+  'models.brandAdminHint': "Your brand's default model is set on the Brands page; this page sets a model per user.",
+  'kb.syncKbWide': "Sync re-indexes the whole knowledge base, every brand's documents included.",
 
   // Login
   'login.title': 'Admin Console',
@@ -168,7 +194,7 @@ const en: Record<string, string> = {
   'login.confirm.sent': 'A verification code was sent to {email}. Check your inbox (and spam folder).',
   'login.confirm.done': 'Email verified. You can sign in now.',
   'login.adminNotice.header': 'This console requires admin permission',
-  'login.adminNotice.body': 'You can sign in once registered, but this console is only open to members of the admin group — ask an administrator to grant you access. Until then you can use the chatbot directly; every end-user capability (smart home conversation, device control, knowledge base) works without admin rights.',
+  'login.adminNotice.body': 'You can sign in once registered, but this console is only open to members of the admin group and to brand administrators — ask an administrator to grant you access. Until then you can use the chatbot directly; every end-user capability (smart home conversation, device control, knowledge base) works without admin rights.',
   'login.adminNotice.openChatbot': 'Open Chatbot',
   'login.adminNotice.opensNewTab': 'Opens in a new tab',
 

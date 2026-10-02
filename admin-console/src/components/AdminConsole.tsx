@@ -17,6 +17,8 @@ import {
   createCognitoUser,
   addUserToAdminGroup,
   removeUserFromAdminGroup,
+  setBrandAdmin,
+  unlessForbidden,
   deleteCognitoUser,
   listGatewayTools,
   getModelCatalog,
@@ -114,9 +116,15 @@ import Table from '@cloudscape-design/components/table';
 import Textarea from '@cloudscape-design/components/textarea';
 import Toggle from '@cloudscape-design/components/toggle';
 import Modal from '@cloudscape-design/components/modal';
+import Multiselect from '@cloudscape-design/components/multiselect';
 import ExpandableSection from '@cloudscape-design/components/expandable-section';
 import { getConfig } from '../config';
 import { getCurrentUserEmail } from '../auth/CognitoAuth';
+import { useRole } from '../auth/RoleContext';
+import {
+  allowedBrandsFor, defaultScopeFor, isBrandAdmin, listedAdminBrands, listedUserRole, normaliseBrandList,
+  roleBrandsOf, roleUsersOf, sameBrandList, tabAllowed,
+} from '../auth/roles';
 import { useI18n } from '../i18n';
 import SubAgentPolicyPage from './SubAgentPolicy/SubAgentPolicyPage';
 import { PromptEditorCard, promptSeed } from './PromptEditorCard';
@@ -370,6 +378,11 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
   const [catalogError, setCatalogError] = useState('');
   const { t } = useI18n();
   const { brands } = useBrands();
+  // A brand admin has no platform default to edit (their brand's is on the Brands
+  // page) and asks for the catalog under their brand's scope.
+  const role = useRole();
+  const brandAdmin = isBrandAdmin(role);
+  const catalogScope = brandAdmin ? defaultScopeFor(role) : PLATFORM_SCOPE;
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -378,7 +391,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
       // comes from here — a save must not write a modelId with no endpoint beside
       // it just because the catalog had not arrived yet.
       try {
-        const cat = await getModelCatalog();
+        const cat = await getModelCatalog(false, catalogScope);
         setCatalog(cat.models || []);
         setCatalogDefaultId(cat.defaultModelId || '');
         setCatalogError(cat.catalogError || '');
@@ -387,13 +400,15 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
         setCatalogError(err.message || String(err));
       }
 
-      const globalSettings = await getSettings('__global__');
-      setGlobalModelId(globalSettings.modelId || '');
-      setSavedGlobalModelId(globalSettings.modelId || '');
-      setGlobalVisionModelId(globalSettings.visionModelId || '');
-      setSavedGlobalVisionModelId(globalSettings.visionModelId || '');
+      if (!brandAdmin) {
+        const globalSettings = await getSettings('__global__');
+        setGlobalModelId(globalSettings.modelId || '');
+        setSavedGlobalModelId(globalSettings.modelId || '');
+        setGlobalVisionModelId(globalSettings.visionModelId || '');
+        setSavedGlobalVisionModelId(globalSettings.visionModelId || '');
+      }
 
-      const cognitoUsers = await listCognitoUsers();
+      const cognitoUsers = roleUsersOf(role, await listCognitoUsers());
       setUsers(cognitoUsers);
 
       const models: Record<string, string> = {};
@@ -418,7 +433,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
     } finally {
       setLoading(false);
     }
-  }, [setError]);
+  }, [setError, brandAdmin, catalogScope, role]);
 
   useEffect(() => { loadData(); }, [loadData]);
 
@@ -494,6 +509,9 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
         </Alert>
       )}
 
+      {brandAdmin && <Alert type="info">{t('models.brandAdminHint')}</Alert>}
+
+      {!brandAdmin && (
       <Container
         header={
           <CloudscapeHeader
@@ -505,7 +523,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
                 onClick={async () => {
                   clearMessages();
                   try {
-                    const cat = await getModelCatalog(true);
+                    const cat = await getModelCatalog(true, catalogScope);
                     setCatalog(cat.models || []);
                     setCatalogDefaultId(cat.defaultModelId || '');
                     setCatalogError(cat.catalogError || '');
@@ -564,6 +582,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
           </Button>
         </SpaceBetween>
       </Container>
+      )}
 
       <Table
         header={
@@ -996,7 +1015,11 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
 }) => {
   const { t } = useI18n();
   const { brands } = useBrands();
-  const [selectedScope, setSelectedScope] = useState<string>(PLATFORM_SCOPE);
+  // A brand admin opens on their brand: the platform's prompt is not theirs to edit,
+  // and the picker does not offer it.
+  const role = useRole();
+  const allowedBrands = allowedBrandsFor(role);
+  const [selectedScope, setSelectedScope] = useState<string>(() => defaultScopeFor(role) || PLATFORM_SCOPE);
   const [prompts, setPrompts] = useState<AgentPromptsResponse | null>(null);
   const [textDraft, setTextDraft] = useState('');
   const [voiceDraft, setVoiceDraft] = useState('');
@@ -1088,9 +1111,9 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
 
   // Users are offered by sub: an email can belong to users of two brands, and the
   // API refuses one it cannot resolve to a single user.
-  const scopeSelectOptions = buildScopeOptions({ labels, brands, users: cognitoUsers });
+  const scopeSelectOptions = buildScopeOptions({ labels, brands, users: cognitoUsers, allowedBrands });
   const selectedScopeOption =
-    scopeSelectOptions.find((o) => o.value === selectedScope) ?? scopeSelectOptions[0];
+    scopeSelectOptions.find((o) => o.value === selectedScope) ?? scopeSelectOptions[0] ?? null;
 
   return (
     <SpaceBetween size="l">
@@ -1356,7 +1379,13 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
   // Scopes that hold documents, as the API describes them (kbScopes.ts). The picker
   // adds the empty ones an admin can upload to: Platform, every brand, every user.
   const [scopes, setScopes] = useState<KBScopeInfo[]>([]);
-  const [selectedScope, setSelectedScope] = useState<string>(KB_ALL);
+  // A brand admin is served only their brand's and their users' documents, so the
+  // page opens on their brand rather than on All.
+  const role = useRole();
+  const brandAdmin = isBrandAdmin(role);
+  const allowedBrands = allowedBrandsFor(role);
+  const [selectedScope, setSelectedScope] = useState<string>(
+    () => (brandAdmin && role.brands[0] ? `brand:${role.brands[0]}` : KB_ALL));
   const [documents, setDocuments] = useState<KBDocument[]>([]);
   const [loading, setLoading] = useState(false);
   const [docsLoading, setDocsLoading] = useState(false);
@@ -1477,16 +1506,18 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
   // Platform, then every brand, then every user (by sub), then whatever the bucket
   // holds that neither list knows, then the not-yet-migrated documents.
   const scopeSelectOptions = buildKBScopeOptions({
-    labels: kbLabels, brands, users: cognitoUsers, present: scopes,
+    labels: kbLabels, brands, users: cognitoUsers, present: scopes, allowedBrands,
   });
   const selectedScopeOption =
-    scopeSelectOptions.find((o) => o.value === selectedScope) ?? scopeSelectOptions[0];
+    scopeSelectOptions.find((o) => o.value === selectedScope) ?? scopeSelectOptions[0] ?? null;
   const scopeCounts = kbScopeCounts(scopes);
   const totalDocuments = scopes.reduce((n, s) => n + (s.documentCount || 0), 0);
   // The summary row: All, Platform, then only the scopes that hold documents, so a
   // pool with hundreds of users does not render a button per empty user.
   const summaryItems = scopeSelectOptions.filter(
-    (o) => o.value === KB_ALL || o.value === KB_PLATFORM || scopeCounts[o.value],
+    (o) => o.value === KB_ALL || o.value === KB_PLATFORM || scopeCounts[o.value]
+      // A brand admin's own brand is always a button, documents or not.
+      || (brandAdmin && o.value.startsWith('brand:')),
   );
   const canUpload = isUploadScope(selectedScope);
 
@@ -1524,9 +1555,13 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
               </Button>
             ))}
           </SpaceBetween>
-          {scopeCounts[KB_LEGACY] ? (
+          {scopeCounts[KB_LEGACY] && !brandAdmin ? (
             <Alert type="warning">{t('kb.legacyHint')}</Alert>
           ) : null}
+          {/* Sync is the one KB action a brand admin takes for everyone. */}
+          {brandAdmin && (
+            <CloudscapeBox fontSize="body-s" color="text-body-secondary">{t('kb.syncKbWide')}</CloudscapeBox>
+          )}
         </SpaceBetween>
       </Container>
 
@@ -2367,12 +2402,19 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   // brand itself switched off: the user's policy cannot switch those back on,
   // because the brand list and the user list are both subtracted.
   const [inheritedFrom, setInheritedFrom] = useState<Record<string, Layer>>({});
+  // True when the server refused the platform list (a brand administrator): the
+  // inherited list is then only the brand's, and the page says so.
+  const [platformSkillsHidden, setPlatformSkillsHidden] = useState(false);
   const [brandDisabledSkills, setBrandDisabledSkills] = useState<string[]>([]);
   const [disabledSkills, setDisabledSkills] = useState<string[]>([]);
   const [savedDisabledSkills, setSavedDisabledSkills] = useState<string[]>([]);
   const [skillPolicySaving, setSkillPolicySaving] = useState(false);
+  // A brand administrator has no platform scope: every page opens on their brand.
+  const role = useRole();
+  const brandAdmin = isBrandAdmin(role);
+  const allowedBrands = allowedBrandsFor(role);
   const [userIds, setUserIds] = useState<string[]>(['__global__']);
-  const [selectedUserId, setSelectedUserId] = useState('__global__');
+  const [selectedUserId, setSelectedUserId] = useState(() => defaultScopeFor(role) || PLATFORM_SCOPE);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -2386,10 +2428,20 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   const [deleteUserTarget, setDeleteUserTarget] = useState<{ username: string; email: string } | null>(null);
   const [createdUser, setCreatedUser] = useState<{ email: string; password: string } | null>(null);
   // The brand a new user is bound to. AWS-A is the platform-password brand, which is
-  // the only kind of account this form can create.
-  const [newUserBrand, setNewUserBrand] = useState(DEFAULT_BRAND);
+  // the only kind of account this form can create. A brand admin creates users of
+  // their own brand only (the server forces it), so the form starts on theirs.
+  const defaultNewUserBrand = brandAdmin ? (role.brands[0] || DEFAULT_BRAND) : DEFAULT_BRAND;
+  const [newUserBrand, setNewUserBrand] = useState(defaultNewUserBrand);
+  // Identity page, platform admins only: the user whose brand-admin role is being
+  // edited, and the brands ticked for them.
+  const [brandAdminTarget, setBrandAdminTarget] = useState<CognitoUserInfo | null>(null);
+  const [brandAdminDraft, setBrandAdminDraft] = useState<string[]>([]);
+  const [savingBrandAdmin, setSavingBrandAdmin] = useState(false);
+  const [brandAdminError, setBrandAdminError] = useState('');
   const { t } = useI18n();
   const { brands } = useBrands();
+  // The brands this admin may pick from: all of them, or a brand admin's own.
+  const roleBrands = useMemo(() => roleBrandsOf(role, brands), [role, brands]);
 
   useEffect(() => {
     getCurrentUserEmail().then(setCurrentEmail).catch(() => setCurrentEmail(''));
@@ -2462,6 +2514,37 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
       setError(err.message);
     } finally {
       setDeletingUser('');
+    }
+  };
+
+  const openBrandAdminEditor = (user: CognitoUserInfo) => {
+    setBrandAdminDraft(listedAdminBrands(user));
+    setBrandAdminError('');
+    setBrandAdminTarget(user);
+  };
+
+  const brandDisplay = (id: string) => brands.find((b) => b.id === id)?.displayName || id;
+
+  const handleSaveBrandAdmin = async () => {
+    if (!brandAdminTarget) return;
+    const target = brandAdminTarget;
+    const next = normaliseBrandList(brandAdminDraft);
+    const who = target.email || target.username;
+    clearMessages();
+    setBrandAdminError('');
+    setSavingBrandAdmin(true);
+    try {
+      await setBrandAdmin(target.sub, next);
+      setSuccess(next.length
+        ? t('identity.brandAdminSaved', { user: who, brands: next.map(brandDisplay).join(', ') })
+        : t('identity.brandAdminRemoved', { user: who }));
+      setBrandAdminTarget(null);
+      await loadCognitoUsers();
+    } catch (err: any) {
+      // In the modal, beside the choice that failed, rather than behind it.
+      setBrandAdminError(err.message);
+    } finally {
+      setSavingBrandAdmin(false);
     }
   };
 
@@ -2575,6 +2658,9 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
 
   // Users tab
   const [cognitoUsers, setCognitoUsers] = useState<CognitoUserInfo[]>([]);
+  // What the tables list. The server already narrows a brand admin's listing to
+  // their brands' users; narrowing here too keeps an older backend from showing more.
+  const visibleUsers = useMemo(() => roleUsersOf(role, cognitoUsers), [role, cognitoUsers]);
   // Where each user is, keyed by Cognito sub. Timezone decides when a
   // time-triggered scene actually fires; the coordinates are what make a
   // sunrise/sunset trigger computable. Edited in a modal off the Identity table
@@ -2625,7 +2711,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
         // because that is the only place the inherited part can be switched off.
         const brandKey = brandScope(selectedUserBrand);
         const [globals, policy, brandSkills, brandPolicy] = await Promise.all([
-          listSkills(PLATFORM_SCOPE),
+          unlessForbidden(listSkills(PLATFORM_SCOPE), null),
           getUserSkillPolicy(selectedUserId),
           brandKey ? listSkills(brandKey) : Promise.resolve([] as SkillItem[]),
           brandKey
@@ -2634,7 +2720,8 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
         ]);
         const merged = new Map<string, SkillItem>();
         const from: Record<string, Layer> = {};
-        for (const g of globals) { merged.set(g.skillName, g); from[g.skillName] = 'platform'; }
+        setPlatformSkillsHidden(globals === null);
+        for (const g of globals || []) { merged.set(g.skillName, g); from[g.skillName] = 'platform'; }
         for (const b of brandSkills) { merged.set(b.skillName, b); from[b.skillName] = 'brand'; }
         setGlobalSkillsForPolicy([...merged.values()].sort((a, b) => a.skillName.localeCompare(b.skillName)));
         setInheritedFrom(from);
@@ -2772,7 +2859,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   const loadCognitoUsers = useCallback(async () => {
     setUsersLoading(true);
     try {
-      const [users, tools] = await Promise.all([listCognitoUsers(), listGatewayTools()]);
+      // The tool list only decorates the Tool Policy editor: a failure there (or a
+      // route the server does not serve this admin) must not cost the user list.
+      const [users, tools] = await Promise.all([
+        listCognitoUsers(),
+        listGatewayTools().catch(() => [] as GatewayTool[]),
+      ]);
       setCognitoUsers(users);
       setGatewayTools(tools);
       // Location settings, keyed by sub for the table and read and written by sub
@@ -3315,6 +3407,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
     }
   };
 
+  // App routes a role only to the tabs it is shown; this is the backstop for a
+  // caller that does not, so a refused page is a sentence, not a wall of 403s.
+  if (!tabAllowed(role, activeTab)) {
+    return <Alert type="warning">{t('roles.pageNotPermitted')}</Alert>;
+  }
+
   return (
     <div className="admin-console">
       {/* Agents (fleet + per-agent detail). A self-contained component rather
@@ -3382,7 +3480,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                     {t('overview.refresh')}
                   </Button>
                   <Button variant="primary"
-                          onClick={() => { setNewUserEmail(''); setNewUserBrand(DEFAULT_BRAND); setShowAddUserModal(true); }}>
+                          onClick={() => { setNewUserEmail(''); setNewUserBrand(defaultNewUserBrand); setShowAddUserModal(true); }}>
                     {t('overview.addUser')}
                   </Button>
                 </SpaceBetween>
@@ -3393,7 +3491,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
           }
           loading={usersLoading}
           loadingText={t('users.loadingUsers')}
-          items={cognitoUsers}
+          items={visibleUsers}
           trackBy="sub"
           {...resizable<CognitoUserInfo>('identity-users', [
             { id: 'email', width: W_EMAIL, header: t('users.colEmail'), cell: (u) => u.email || u.username },
@@ -3413,6 +3511,34 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               header: t('users.colGroups'),
               cell: (u) => <GroupsCell groups={u.groups} t={t} />,
             },
+            // Platform admins only: who administers which brand. A brand admin's
+            // list holds only their brand's end users, and granting the role is a
+            // platform decision (POST /users set-brand-admin refuses anyone else).
+            ...(brandAdmin ? [] : [{
+              id: 'brandAdmin', width: W_BADGE,
+              header: t('identity.colBrandAdmin'),
+              minWidth: 160,
+              cell: (u: CognitoUserInfo) => {
+                const platformAdmin = listedUserRole(u).kind === 'platform';
+                const held = listedAdminBrands(u);
+                return (
+                  <SpaceBetween direction="horizontal" size="xs" alignItems="center">
+                    {platformAdmin && <Badge color="red">{t('identity.brandAdminPlatform')}</Badge>}
+                    {held.length > 0 && (
+                      <SpaceBetween direction="horizontal" size="xxs">
+                        {held.map((b) => <BrandBadge key={b} brand={b} brands={brands} />)}
+                      </SpaceBetween>
+                    )}
+                    {!platformAdmin && held.length === 0 && (
+                      <CloudscapeBox color="text-body-secondary">{t('identity.brandAdminNone')}</CloudscapeBox>
+                    )}
+                    <Button variant="inline-link" onClick={() => { clearMessages(); openBrandAdminEditor(u); }}>
+                      {t('identity.brandAdminEdit')}
+                    </Button>
+                  </SpaceBetween>
+                );
+              },
+            }]),
             {
               id: 'created', width: W_DATE,
               header: t('identity.colCreated'),
@@ -3458,7 +3584,9 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                 const isSelf = u.email && currentEmail && u.email.toLowerCase() === currentEmail.toLowerCase();
                 return (
                   <SpaceBetween direction="horizontal" size="xxs">
-                    {isAdmin ? (
+                    {/* The admin group is the platform's; a brand admin neither grants
+                        nor revokes it. */}
+                    {brandAdmin ? null : isAdmin ? (
                       <Button
                         disabled={!!isSelf}
                         loading={demotingUser === u.username}
@@ -3562,6 +3690,56 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
             </FormField>
           </SpaceBetween>
         </Modal>
+        <Modal
+          visible={!!brandAdminTarget}
+          onDismiss={() => !savingBrandAdmin && setBrandAdminTarget(null)}
+          header={t('identity.brandAdminTitle', {
+            user: brandAdminTarget?.email || brandAdminTarget?.username || '',
+          })}
+          footer={
+            <CloudscapeBox float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" disabled={savingBrandAdmin} onClick={() => setBrandAdminTarget(null)}>
+                  {t('overview.cancel')}
+                </Button>
+                <Button
+                  variant="primary"
+                  loading={savingBrandAdmin}
+                  disabled={!brandAdminTarget
+                    || sameBrandList(brandAdminDraft, listedAdminBrands(brandAdminTarget))}
+                  onClick={handleSaveBrandAdmin}
+                >
+                  {t('models.save')}
+                </Button>
+              </SpaceBetween>
+            </CloudscapeBox>
+          }
+        >
+          {brandAdminTarget && (
+            <SpaceBetween size="m">
+              {brandAdminError && <Alert type="error">{brandAdminError}</Alert>}
+              <CloudscapeBox variant="p">{t('identity.brandAdminHint')}</CloudscapeBox>
+              {listedUserRole(brandAdminTarget).kind === 'platform' && (
+                <Alert type="info">{t('identity.brandAdminPlatformNote')}</Alert>
+              )}
+              {brandAdminTarget.brand && (
+                <Alert type="info">
+                  {t('identity.brandAdminBoundNote', { brand: brandDisplay(brandAdminTarget.brand) })}
+                </Alert>
+              )}
+              <FormField label={t('identity.brandAdminLabel')}>
+                <Multiselect
+                  selectedOptions={brandAdminDraft.map((id) => ({ value: id, label: brandDisplay(id) }))}
+                  onChange={({ detail }) => setBrandAdminDraft(
+                    detail.selectedOptions.map((o) => o.value as string).filter(Boolean))}
+                  options={brands.map((b) => ({ value: b.id, label: b.displayName || b.id, description: b.id }))}
+                  placeholder={t('identity.brandAdminPlaceholder')}
+                  disabled={savingBrandAdmin}
+                />
+              </FormField>
+            </SpaceBetween>
+          )}
+        </Modal>
         </SpaceBetween>
       )}
 
@@ -3654,10 +3832,10 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
         // Platform, each brand, then the user keys that have rows. Brand scopes are
         // here so a brand-only skill can be imported and edited like any other.
         const userScopeOptions = buildScopeOptions({
-          labels: skillScopeLabels, brands, users: cognitoUsers, userKeys: userIds,
+          labels: skillScopeLabels, brands, users: cognitoUsers, userKeys: userIds, allowedBrands,
         });
         const skillsLayer = layerOf(selectedUserId);
-        const selectedUserOption = userScopeOptions.find((o) => o.value === selectedUserId) ?? userScopeOptions[0];
+        const selectedUserOption = userScopeOptions.find((o) => o.value === selectedUserId) ?? userScopeOptions[0] ?? null;
         const registryTargetOption = userScopeOptions.find((o) => o.value === registryTargetUser) ?? userScopeOptions[0];
         return (
       <>
@@ -3678,10 +3856,13 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
         {/* No local "Create Skill" here on purpose: a skill is registered and
             reviewed in AgentCore Registry, and this console imports the approved
             record. A second creation path produces skills with no registry
-            record behind them, which is what the Registry is for. */}
-        <Button variant="primary" onClick={handleOpenRegistryModal}>
-          {t('registry.addFromRegistry')}
-        </Button>
+            record behind them, which is what the Registry is for. The registry is
+            a platform surface, so a brand admin is not offered the import. */}
+        {!brandAdmin && (
+          <Button variant="primary" onClick={handleOpenRegistryModal}>
+            {t('registry.addFromRegistry')}
+          </Button>
+        )}
       </SpaceBetween>
 
       {/* Inherited global skills, with the per-user OFF switch. Skills are global
@@ -3713,6 +3894,11 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
             </CloudscapeHeader>
           }
         >
+          {platformSkillsHidden && (
+            <CloudscapeBox color="text-body-secondary" padding={{ bottom: 's' }}>
+              {t('roles.platformLayerHidden')}
+            </CloudscapeBox>
+          )}
           {globalSkillsForPolicy.length === 0 ? (
             <CloudscapeBox color="text-body-secondary">{t('skills.noGlobalSkills')}</CloudscapeBox>
           ) : (
@@ -4466,15 +4652,18 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                 minWidth: 220,
                 cell: (s) => (
                   <SpaceBetween direction="horizontal" size="xs">
-                    <Button
-                      onClick={() => setShellTarget({
-                        userId: s.userId,
-                        sessionId: s.sessionId,
-                        kind: s.kind ?? 'text',
-                      })}
-                    >
-                      {t('sessions.shell')}
-                    </Button>
+                    {/* A shell runs commands on the shared runtime: platform only. */}
+                    {!brandAdmin && (
+                      <Button
+                        onClick={() => setShellTarget({
+                          userId: s.userId,
+                          sessionId: s.sessionId,
+                          kind: s.kind ?? 'text',
+                        })}
+                      >
+                        {t('sessions.shell')}
+                      </Button>
+                    )}
                     <Button onClick={() => handleStopSession(s.sessionId, s.kind)}>
                       {t('sessions.stop')}
                     </Button>
@@ -4519,6 +4708,8 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
           {error && <Alert type="error" dismissible onDismiss={() => setError('')}>{error}</Alert>}
           {success && <Alert type="success" dismissible onDismiss={() => setSuccess('')}>{success}</Alert>}
 
+          {/* The policy engine's mode is one switch for every brand: platform only. */}
+          {!brandAdmin && (
           <Container header={<CloudscapeHeader variant="h3">{t('users.policyEngine')}</CloudscapeHeader>}>
             <SpaceBetween direction="horizontal" size="s">
               <div style={{ minWidth: 180 }}>
@@ -4542,6 +4733,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               )}
             </SpaceBetween>
           </Container>
+          )}
 
           {toolScope && (() => {
             const target = cognitoUsers.find((u) => u.sub === toolScope);
@@ -4580,9 +4772,13 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                       <Button iconName="refresh" onClick={loadCognitoUsers}>
                         {t('users.refresh')}
                       </Button>
-                      <Button onClick={() => { clearMessages(); setToolScope(PLATFORM_SCOPE); }}>
-                        {t('tools.platformButton')}
-                      </Button>
+                      {/* A brand's own grants are on the Brands page; the platform's
+                          are a platform decision. */}
+                      {!brandAdmin && (
+                        <Button onClick={() => { clearMessages(); setToolScope(PLATFORM_SCOPE); }}>
+                          {t('tools.platformButton')}
+                        </Button>
+                      )}
                     </SpaceBetween>
                   }
                 >
@@ -4591,7 +4787,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               }
               loading={usersLoading}
               loadingText={t('users.loadingUsers')}
-              items={cognitoUsers}
+              items={visibleUsers}
               trackBy="sub"
               {...resizable<CognitoUserInfo>('users', [
                 { id: 'email', width: W_EMAIL, header: t('users.colEmail'), cell: (u) => u.email || u.username },
@@ -5621,8 +5817,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                 const b = brands.find((x) => x.id === newUserBrand);
                 return { value: newUserBrand, label: b?.displayName || newUserBrand };
               })()}
-              onChange={({ detail }) => setNewUserBrand((detail.selectedOption.value as string) || DEFAULT_BRAND)}
-              options={(brands.length ? brands : [{ id: DEFAULT_BRAND, displayName: 'AWS-A', login: 'password' }])
+              onChange={({ detail }) => setNewUserBrand((detail.selectedOption.value as string) || defaultNewUserBrand)}
+              // A brand admin is offered their own brands only (the server refuses
+              // any other); without a brand list, their first brand alone.
+              options={(roleBrands.length ? roleBrands
+                : brandAdmin ? [{ id: defaultNewUserBrand, displayName: defaultNewUserBrand, login: 'password' }]
+                : [{ id: DEFAULT_BRAND, displayName: 'AWS-A', login: 'password' }])
                 .map((b) => ({
                   value: b.id,
                   label: b.displayName || b.id,

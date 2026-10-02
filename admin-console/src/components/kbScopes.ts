@@ -104,15 +104,25 @@ export function kbTokenLabel(
 /** Options in layer order: All, Platform, each brand, each user, then whatever the
  *  bucket holds that neither list knows (a removed brand, a deleted user's sub), then
  *  the legacy view if any legacy document exists. Hiding a scope that holds
- *  documents would hide data from the admin who came to clean it up. */
+ *  documents would hide data from the admin who came to clean it up.
+ *
+ *  `allowedBrands`, when given, is a brand administrator's brands (auth/roles.ts).
+ *  The server serves such an admin only `brand:<own id>` and `user:<user of own
+ *  brand>`, so only those are offered: no All, no Platform, no legacy view, and no
+ *  scope the lists do not place in one of the admin's brands. */
 export function buildKBScopeOptions(opts: {
   labels: KBScopeLabels;
   brands: KBScopeBrand[];
   users: KBScopeUser[];
   present?: KBScopeDesc[];
+  allowedBrands?: string[];
 }): KBScopeOption[] {
-  const { labels, brands, users, present = [] } = opts;
-  const out: KBScopeOption[] = [
+  const { labels, present = [], allowedBrands } = opts;
+  const brands = allowedBrands ? opts.brands.filter((b) => allowedBrands.includes(b.id)) : opts.brands;
+  const users = allowedBrands
+    ? opts.users.filter((u) => !!u.brand && allowedBrands.includes(u.brand))
+    : opts.users;
+  const out: KBScopeOption[] = allowedBrands ? [] : [
     { value: KB_ALL, label: labels.all },
     { value: KB_PLATFORM, label: labels.platform },
   ];
@@ -126,6 +136,8 @@ export function buildKBScopeOptions(opts: {
   userOptions.sort((a, b) => a.label.localeCompare(b.label) || (a.labelTag || '').localeCompare(b.labelTag || ''));
   out.push(...userOptions);
   const seen = new Set(out.map((o) => o.value));
+  // A brand admin is offered only what the lists above place in their brands.
+  if (allowedBrands) return out;
   let legacy = false;
   for (const d of present) {
     const token = kbScopeToken(d);

@@ -209,7 +209,8 @@ def test_the_route_is_dispatched():
     """The handler is useless if POST /registry/records does not reach it."""
     import inspect
 
-    src = inspect.getsource(index._dispatch)
+    # The admin route table, past the gate in `_dispatch`.
+    src = inspect.getsource(index._dispatch_admin)
     assert 'resource == "/registry/records" and method == "POST"' in src
     assert "review_registry_record(event)" in src
 

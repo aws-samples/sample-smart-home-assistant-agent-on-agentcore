@@ -52,6 +52,9 @@ import tool_grants
 # Brand quota/budget fields -> the gateways' rate limits. Byte-identical copy of
 # shared/brand_quotas.py (shared/tests/test_brand_quotas_parity.py).
 import brand_quotas
+# Platform admin, brand admin or neither, and the one table of what a brand admin
+# may reach. `_dispatch` consults it for every non-platform admin; see that module.
+import admin_roles
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -1311,8 +1314,144 @@ def list_cognito_users(_event):
     bound = _brand_bindings(u["sub"] for u in users)
     for u in users:
         u["brand"] = bound.get(u["sub"], "")
+    _add_admin_roles(users)
 
     return response(200, {"users": users})
+
+
+def _groups_of_user(username: str) -> set[str]:
+    """Every group `username` holds, paginated (one page stops at 60)."""
+    groups: set[str] = set()
+    kwargs = {"UserPoolId": COGNITO_USER_POOL_ID, "Username": username, "Limit": 60}
+    while True:
+        resp = cognito_client.admin_list_groups_for_user(**kwargs)
+        groups.update(g["GroupName"] for g in resp.get("Groups", []) if g.get("GroupName"))
+        token = resp.get("NextToken")
+        if not token:
+            return groups
+        kwargs["NextToken"] = token
+
+
+def _group_members(group: str) -> list[str]:
+    """Usernames in `group`; [] when the group does not exist yet (a brand nobody has
+    been made the admin of)."""
+    try:
+        return subagent_policy.users_in_group(cognito_client, COGNITO_USER_POOL_ID, group)
+    except Exception as exc:  # noqa: BLE001
+        code = ((getattr(exc, "response", None) or {}).get("Error") or {}).get("Code")
+        if code == "ResourceNotFoundException":
+            return []
+        raise
+
+
+def _add_admin_roles(users: list[dict]) -> None:
+    """Give each listed user `adminRole` ("platform" | "brand" | "") and `adminBrands`.
+
+    From one ListUsersInGroup per admin group (`admin`, and `brand-admin-<id>` for
+    each active brand) rather than from each user's `groups`: a few groups against
+    every user, and a user's `groups` is one AdminListGroupsForUser page, which their
+    `a2a-` groups can fill before `admin` is reached. When those listings or the
+    registry cannot be read, each user's own `groups` is used instead (and, without
+    the registry, every well-formed brand id counts as active).
+    """
+    try:
+        active = sorted(brands.registry(table))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("brand registry unreadable; admin roles from each user's groups: %s",
+                       exc)
+        active = None
+    held: dict[str, set] | None = None
+    if active is not None:
+        try:
+            held = {}
+            for group in [admin_roles.ADMIN_GROUP,
+                          *(admin_roles.brand_admin_group(b) for b in active)]:
+                for username in _group_members(group):
+                    held.setdefault(username, set()).add(group)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("admin group memberships unreadable; using each user's "
+                           "groups: %s", exc)
+            held = None
+    for u in users:
+        groups = (held.get(u["username"], set()) if held is not None
+                  else set(u.get("groups") or []))
+        ids = active if active is not None else [admin_roles.brand_of_group(g) for g in groups]
+        u["adminRole"], u["adminBrands"] = admin_roles.admin_role_of(groups, ids)
+
+
+def set_brand_admin(event):
+    """POST /users {action: "set-brand-admin", userId, brands: [ids]} (platform admins).
+
+    Makes the user an administrator of exactly `brands`: adds the `brand-admin-<id>`
+    groups they lack (creating a group that does not exist yet) and removes the ones
+    of other ACTIVE brands. `[]` removes every one. `userId` is a sub, username or
+    email (`username` is accepted too); an email several users share is a 409.
+    Memberships of a brand no longer in the registry are left alone: they confer
+    nothing (admin_roles.resolve_role counts active brands only).
+
+    The change reaches the user's token at their next sign-in or token refresh.
+
+    200 {userId, username, sub, adminRole, adminBrands, added, removed}
+    400 no userId, `brands` not a list of strings, an id that is no active brand
+    404 no such user; 500 a Cognito call failed (`added`/`removed` say what was done)
+    """
+    if not check_admin(event):
+        return response(403, {"error": "Forbidden: admin group required"})
+    if not COGNITO_USER_POOL_ID:
+        return response(500, {"error": "COGNITO_USER_POOL_ID not configured"})
+    body = json.loads(event.get("body") or "{}")
+    ident = str(body.get("userId") or body.get("username") or "").strip()
+    if not ident:
+        return response(400, {"error": "userId required"})
+    wanted_raw = body.get("brands")
+    if not isinstance(wanted_raw, list) or not all(isinstance(b, str) for b in wanted_raw):
+        return response(400, {"error": "brands must be a list of brand ids ([] removes all)"})
+    wanted = sorted({b.strip() for b in wanted_raw if b.strip()})
+    unknown = [b for b in wanted
+               if not config_layers.valid_brand_id(b) or not user_keys.known_brand(table, b)]
+    if unknown:
+        return response(400, {"error": f"no active brand {unknown} in the brand registry; "
+                                       f"GET /brands lists them"})
+    resolved = _resolve_user(ident)
+    if user_keys.layer(resolved.key) != "user":
+        return response(400, {"error": f"{ident!r} is a configuration scope, not a user"})
+    username = resolved.username or ident
+    try:
+        groups = _groups_of_user(username)
+    except cognito_client.exceptions.UserNotFoundException:
+        return response(404, {"error": f"User {ident} not found"})
+
+    active = set(brands.registry(table))
+    holds = {admin_roles.brand_of_group(g) for g in groups} & active
+    added, removed = [], []
+    try:
+        for brand_id in sorted(set(wanted) - holds):
+            group = admin_roles.brand_admin_group(brand_id)
+            try:
+                cognito_client.create_group(
+                    GroupName=group, UserPoolId=COGNITO_USER_POOL_ID,
+                    Description=f"Administrators of brand {brand_id} (admin console)")
+            except cognito_client.exceptions.GroupExistsException:
+                pass
+            cognito_client.admin_add_user_to_group(
+                UserPoolId=COGNITO_USER_POOL_ID, Username=username, GroupName=group)
+            added.append(brand_id)
+        for brand_id in sorted(holds - set(wanted)):
+            cognito_client.admin_remove_user_from_group(
+                UserPoolId=COGNITO_USER_POOL_ID, Username=username,
+                GroupName=admin_roles.brand_admin_group(brand_id))
+            removed.append(brand_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("set-brand-admin for %s stopped part-way", username)
+        return response(500, {"error": _client_error_reason(exc),
+                              "added": added, "removed": removed})
+
+    role, held = admin_roles.admin_role_of(
+        (groups - {admin_roles.brand_admin_group(b) for b in removed})
+        | {admin_roles.brand_admin_group(b) for b in added}, active)
+    return response(200, {"userId": ident, "username": username, "sub": resolved.key,
+                          "adminRole": role, "adminBrands": held,
+                          "added": added, "removed": removed})
 
 
 def list_brands(event):
@@ -6004,7 +6143,71 @@ def _dispatch(event, context):
         return response(400, {"error": f"Unknown sessions action: {action}"})
 
     if not check_admin(event):
-        return response(403, {"error": "Forbidden: admin group required"})
+        # A brand administrator reaches the routes admin_roles allows, for their own
+        # brands only; anyone else, the self routes above and nothing more. The
+        # registry is read only for a caller holding a `brand-admin-*` group.
+        try:
+            role = admin_roles.resolve_role(caller_groups(event),
+                                            lambda: brands.registry(table))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("brand registry unreadable; cannot resolve a brand admin: %s", exc)
+            return response(503, {"error": "BrandRegistryUnavailable", "message": str(exc)})
+        if not role.is_brand:
+            return response(403, {"error": "Forbidden: admin group required"})
+        return admin_roles.serve(event, role, _BrandAdminDirectory(),
+                                 lambda ev: _dispatch_admin(ev, context), response)
+
+    return _dispatch_admin(event, context)
+
+
+class _BrandAdminDirectory:
+    """What admin_roles needs to check a brand admin's targets, from this Lambda's
+    own clients. One per request, memoised for its length: an entry's targets and the
+    catch-all `userId` check can name the same user. Every lookup fails CLOSED: a
+    binding that cannot be read is no brand, so the target is refused."""
+
+    def __init__(self):
+        self._resolved: dict = {}
+        self._bound: dict = {}
+
+    def resolve(self, ident: str) -> "user_keys.ResolvedUser":
+        if ident not in self._resolved:
+            try:
+                self._resolved[ident] = _resolve_user(ident)
+            except user_keys.UserKeyError as exc:
+                self._resolved[ident] = exc
+        found = self._resolved[ident]
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def binding(self, sub: str) -> str:
+        if sub not in self._bound:
+            self._bound[sub] = _bound_brand(sub)
+        return self._bound[sub]
+
+    def bindings(self, subs) -> dict[str, str]:
+        return _brand_bindings(subs)
+
+    def is_staff(self, username: str) -> bool:
+        try:
+            groups = _groups_of_user(username)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("groups of %s unreadable; treated as an administrator: %s",
+                           username[:12], exc)
+            return True
+        return admin_roles.ADMIN_GROUP in groups or any(
+            g.startswith(admin_roles.BRAND_ADMIN_PREFIX) for g in groups)
+
+    def session_owner(self, session_id: str, kind: str) -> str:
+        return _resolve_user_for_session(session_id, kind)
+
+
+def _dispatch_admin(event, context):
+    """The admin routes, past the gate in `_dispatch`. A brand admin's request arrives
+    here only through `admin_roles.serve`, after its target checks."""
+    method = event.get("httpMethod", "")
+    resource = event.get("resource", "")
 
     # Overview ops dashboard. Admin-only (it aggregates cross-tenant cost and
     # error data), hence placed after the check_admin gate. Wrapped so a
@@ -6035,6 +6238,8 @@ def _dispatch(event, context):
             return add_user_to_admin_group(event)
         if action == "remove-from-admin":
             return remove_user_from_admin_group(event)
+        if action == "set-brand-admin":
+            return set_brand_admin(event)
         if action == "delete":
             return delete_cognito_user(event)
         return response(400, {"error": f"Unknown users action: {action}"})
