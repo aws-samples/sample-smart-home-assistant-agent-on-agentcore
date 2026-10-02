@@ -4371,6 +4371,17 @@ in the admin manual: [§9 Session 调试与 Remote Shell](admin_manual_管理员
 and [§9.2 Remote Shell 示例](admin_manual_管理员使用手册.md#92-remote-shell-示例).
 This section covers how it is built and what it trusts.
 
+**Known risk (accepted for the demo, 2026-10-02).** Both callers of
+`InvokeAgentRuntimeCommand` restrict it in the browser only: the chatbot's Files
+panel lists and downloads under the user's own `/mnt/workspace/<session>/`, and
+the console shows Remote Shell to admins. The runtime checks only that the bearer
+is a valid idToken of an allowed app client; it does not check the command or the
+caller's role, so those restrictions are not enforced server-side. Not verified
+how far a command reaches inside the container or which of the runtime role's
+permissions it can use. Before production: serve file listing and download
+through a server-side route that checks ownership, and/or narrow the runtime
+role.
+
 **Commands are wrapped in `bash -c`.** The runtime's
 `InvokeAgentRuntimeCommand` execs the command directly (no shell), so shell
 syntax — pipes, `&&`, redirects (`2>/dev/null`), globs — arrives as literal

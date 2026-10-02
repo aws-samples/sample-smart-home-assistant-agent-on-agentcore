@@ -760,6 +760,8 @@ CDK 中的规则 `smarthome-registry-record-events` 把它们送进 admin Lambda
 
 **Sessions** tab 包含:User / Kind(Text/Voice)/ Session ID / Last Active / 7d Total Tokens / **Remote Shell** / Stop。
 
+> **已知风险(演示环境接受,2026-10-02)。** Remote Shell 和 chatbot 的 Files 面板都直接从浏览器调用 `InvokeAgentRuntimeCommand`。"只有管理员能用 Remote Shell""用户只能看自己空间的文件"这两条限制都在浏览器端;Runtime 只校验 token 是否有效,不校验命令内容和调用者角色。上生产前应改为服务端校验(文件列表/下载走校验归属的后端接口),或收紧 Runtime 角色权限。详见架构文档 §9.10。
+
 > **Token 数现在会标出归属的 agent**(悬停看逐个 agent 的拆分)。之前是一个没有归属的
 > 数字 —— 九个 Runtime 往同一个日志组里写,合成一个数就没法回答"这个 agent 花了多少"。
 >
