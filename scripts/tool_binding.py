@@ -27,8 +27,12 @@ Two facts this depends on, both found the hard way:
   - The `has` guard is mandatory, or CreatePolicy fails ("unable to guarantee
     safety of access to optional attribute").
 
-The knowledge base partitions by EMAIL, so its forbid compares against the
-token's `email` tag instead of `principal.id`.
+Every scoped tool, the knowledge base included, binds to the SUB. The knowledge
+base used to partition by email and compared against the token's `email` tag; an
+email is not unique across brands (two brands can each have a user with the same
+one), so its documents are now owned by sub (shared/kb_scopes.py) and its binding
+is the same as the device tools'. Nothing binds to the email any more, so there is
+no email form of the statement to fall back to.
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ SCOPED_TOOLS: dict[str, str] = {
     "discover_devices": "sub",
     "query_device_state": "sub",
     "query_sensor_history": "sub",
-    "query_knowledge_base": "email",
+    "query_knowledge_base": "sub",
 }
 
 USER_ID_PROPERTY = {
@@ -77,14 +81,10 @@ def with_user_id(tools: list[dict]) -> list[dict]:
 
 
 def binding_statement(action_name: str, gateway_arn: str, identity: str) -> str:
-    """The forbid for one tool. `identity` is "sub" or "email"."""
-    if identity == "email":
-        match = ('principal.hasTag("email") && context.input has user_id && '
-                 'context.input.user_id == principal.getTag("email")')
-    elif identity == "sub":
-        match = 'context.input has user_id && context.input.user_id == principal.id'
-    else:
+    """The forbid for one tool. `identity` is "sub", the only one there is."""
+    if identity != "sub":
         raise ValueError(f"unknown identity {identity!r}")
+    match = 'context.input has user_id && context.input.user_id == principal.id'
     return (
         f'forbid(\n'
         f'  principal is AgentCore::OAuthUser,\n'

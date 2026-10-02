@@ -179,9 +179,10 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 ④ 同一个 token 作为 Bearer 发给 Gateway
        ▼
 ⑤ AgentCore Gateway (AUTH=CUSTOM_JWT) → Cedar 按 principal.id 与 brand tag 评估;
-       │ 按用户分区的工具另有 forbid: user_id 必须等于 token 的 sub (KB: email)
+       │ 按用户分区的工具(含 KB)另有 forbid: user_id 必须等于 token 的 sub
        ▼
-⑥ Lambda Target / Knowledge Base (JWT email 用于 scope 过滤)
+⑥ Lambda Target / Knowledge Base (按 sub 分区;品牌由 Lambda 从服务端绑定读取,
+                                 决定设备目录与 KB 文档范围)
 ```
 
 ### 3.2 用户 ID 在不同层的形态
@@ -189,12 +190,12 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 | 位置 | 字段 | 示例 |
 |------|------|------|
 | Runtime `Authorization` | Cognito idToken (Bearer) | `eyJraWQi...` |
-| Agent actor_id | token 的 `email`(没有则 `sub`) | `alice@example.com` |
+| Agent actor_id | token 的 `brand` claim + `sub`:`{brand}_{sub}`(没有 brand 就没有记忆) | `aws-a_78d153c0-7011-...` |
 | Runtime Session Header | `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` | `user-session-<随机 UUID>`,每次登录一个 |
-| Memory actor_id (sanitize 后) | 替换 `@`/`.` → `_` | `alice_example_com` |
+| Memory actor_id (sanitize 后) | 不合法字符替换为 `_`(以前按 email,2026-10-02 起按 `{brand}_{sub}`) | `aws-a_78d153c0-7011-...` |
 | Cedar principal.id | Cognito `sub` UUID | `78d153c0-7011-...` |
 | 品牌(配置的中间层) | idToken 的 `brand` claim,由 pre-token 触发器按服务端绑定写入,请求里无法指定 | `aws-b` → 读 `__brand_aws-b__` 这一层 |
-| KB metadata filter | email | `scope = alice@example.com` OR `scope = __shared__` |
+| KB metadata filter | sub + 服务端绑定的品牌(2026-10-02 之前是 email) | `scope = platform` OR (`scope = brand` AND `brand = aws-b`) OR (`scope = user` AND `owner = <sub>`) |
 
 **为什么 Runtime 和 Gateway 都用 CUSTOM_JWT?**
 2026-10-02 之前 Runtime 是 AWS_IAM:当时 `/ws` 上的 CUSTOM_JWT 握手在边缘报 HTTP 424,于是浏览器用 Identity Pool 凭证做 SigV4,idToken 走自定义 header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`。那种模式下边缘只检查调用方有没有 Identity Pool 凭证,而身份取自请求体的 `userId` —— 任何登录用户写上别人的邮箱,就能读到别人的记忆和设置。在 platform V2 上重测:`/invocations` 和 `/ws` 都能用 JWT(浏览器 WebSocket 用上面的子协议传 token),424 没有复现,新会话握手延迟与 SigV4 相同(约 2.1–2.6s)。
@@ -223,7 +224,7 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 - **删除用户**: Identity 页 `Delete`(带确认弹窗)。用户相关数据(技能、记忆、KB 文档)会被遗留但不删除。
 - **自我保护**: 不能对自己降权或删除自己,这两个按钮会置灰。
 
-> **新用户的工具来自品牌层,不再写按用户的授权行。** 自助注册和管理员新建都一样:用户从第一个 token 起就拿到其品牌在 `__brand_<id>__` 这一行允许的工具(§4.5;迁移脚本给每个品牌写入了主 Gateway 的工具,§4.1)。PostConfirmation 触发器(`smarthome-user-init`)现在只做两件事:按注册所用的 app client 绑定品牌、建 KB 目录;它不再给新用户写 `__permissions__`、也不再重建 Cedar 策略。它只在**自助注册**时触发,`AdminCreateUser` 不触发,所以管理员新建用户时由 Admin API 自己绑定品牌。某个用户要比品牌多或少一个工具,才需要去 **Tool Policy** 给他单独设"允许 / 屏蔽",并按 §4.2 的方法复核 Cedar 策略状态。
+> **新用户的工具来自品牌层,不再写按用户的授权行。** 自助注册和管理员新建都一样:用户从第一个 token 起就拿到其品牌在 `__brand_<id>__` 这一行允许的工具(§4.5;迁移脚本给每个品牌写入了主 Gateway 的工具,§4.1)。PostConfirmation 触发器(`smarthome-user-init`)现在只做一件事:按注册所用的 app client 绑定品牌(2026-10-02 起不再建 `<email>/` KB 目录,用户文档在第一次上传时出现在 `users/<sub>/` 下,§11.1);它不再给新用户写 `__permissions__`、也不再重建 Cedar 策略。它只在**自助注册**时触发,`AdminCreateUser` 不触发,所以管理员新建用户时由 Admin API 自己绑定品牌。某个用户要比品牌多或少一个工具,才需要去 **Tool Policy** 给他单独设"允许 / 屏蔽",并按 §4.2 的方法复核 Cedar 策略状态。
 
 ---
 
@@ -269,7 +270,7 @@ forbid(principal is AgentCore::OAuthUser, action == <工具>, resource == <gatew
 unless { context.input has user_id && context.input.user_id == principal.id };
 ```
 
-KB 按 email 分区,条件换成 `principal.hasTag("email") && context.input has user_id && context.input.user_id == principal.getTag("email")`。
+KB 也是这一条(2026-10-02 起)。之前 KB 按 email 分区,比较的是 token 的 `email` tag;email 在品牌之间不唯一,文档改成按 sub 归属(§11.1),现在没有任何工具按 email 绑定。
 
 - **`user_id` 必须在工具的 Gateway `inputSchema` 里声明。** 不声明 Cedar 就看不见这个参数,策略照样
   ACTIVE,却会拒掉所有调用(包括本人的)—— 实测如此。模型仍然看不到它:文本侧包了 wrapper,语音侧从
@@ -371,6 +372,44 @@ token 时按 平台 → 该用户品牌 → 用户 三层算出有效授权,直�
 拒收 base64url 后超过 4096 字符的 token,8 个内建子 Agent 全授权时逐个 skill 要 1,164 字节,折叠后 457 字节。
 `cognito:groups` 超过 1,024 字节时触发器会打 `TOKEN SIZE` 警告日志,但不删组 —— 删组就是静默收回授权。
 看到这条警告,应改成按整个子 Agent 授权。
+
+### 4.6 品牌数据:设备、配额与预算(2026-10-02 起)
+
+§4.5 是"配置"分三层;品牌的**数据**也按品牌隔离,而且品牌一律取自服务端(token 的 `brand` claim,或写这个
+claim 的绑定行 `(<sub>, "__brand__")`),工具参数和请求里都不能指定品牌。品牌注册表行 `("__brand__", <id>)`
+上有三个字段,**不设就是不限制**。都在 **Build → 品牌** 的两个标签页里改(Admin API `PUT /brands`):
+
+| 标签页 | 字段 | 含义 |
+|---|---|---|
+| **设备** | `deviceIds` | 该品牌卖哪些目录设备。"目录中的全部设备"= 删掉这个字段(之后加进目录的设备也有);"仅下方选中的设备"可以一个都不选,那就是该品牌没有设备 |
+| **配额与预算** | `quota.requestsPerMinute` / `quota.perUserRequestsPerMinute` | 每分钟 Gateway 请求数:整个品牌共用一个桶 / 品牌内每个用户各一个桶。**强制执行** |
+| **配额与预算** | `tokenBudgetMonthly` | 每月 Token 预算,只在运维大屏的预算卡片上对比本月用量(UTC 自然月)。**只做报表,超出不会拦截** |
+
+**设备**:设备的三个 Lambda(发现 / 控制 / 查询)按调用方 sub 读绑定和注册表,只服务该品牌的设备。品牌外的设备
+和不存在的设备一样处理:回 `Unknown device`,并列出调用方自己的设备,什么都不发布。未绑定品牌的账号(平台员工)
+拿到整个目录;**已绑定但读不到绑定或注册表**的用户直接被拒("Could not determine which devices this account
+has"),不会退回整个目录。委派给子 Agent 时附带的设备简报、场景(任务管理子 Agent 与 Admin 导入)也按同一行
+校验,所以存不下一个会在触发时被拒的场景。
+
+- 修改后设备 Lambda 最多约 1 分钟生效(注册表在每个容器里缓存 1 分钟)。
+- **设备模拟器不会自动跟上**:它读的是 `config.js` 里的品牌列表,只有 `scripts/setup-brands.py --apply` 会重写。
+  在控制台改完设备列表,再跑一次它。重跑不会覆盖控制台设的值:`deviceIds` 只在行里没有时才写入种子值(AWS-B 的 8 个)。
+- 验证(2026-10-02 实测):用 AWS-B 的用户问"我有哪些设备"得到 8 个;让它开烤箱,经 Gateway 回的是未知设备;
+  AWS-B 的模拟器显示 8 个设备。
+
+**配额**:保存时 Admin API 从整个注册表推导出两条 AgentCore Gateway 速率限制,同时写到工具 Gateway 和 A2A
+Gateway:`brand-pool`(按 `$.context.jwt.brand`,每个品牌一个共用桶)和 `brand-user`(按 brand + sub,
+条目是 `{brand: <id>, sub: "*"}`,每个用户一个桶),并轮询到 ACTIVE。返回 **409** 表示数值已保存但速率限制没有全部
+生效,原样再保存一次即可(每次保存都会把两个 Gateway 收敛到注册表的状态)。几条口径:
+
+- 计的是 **Gateway 请求**,不是对话轮次:每次 MCP 调用(包括 `tools/list`)、每次子 Agent 委派都算一次,一轮对话
+  会产生好几次。
+- token 里解析不出 claim 时跳过限制:没有 `brand` claim 的账号(未绑定的员工)不受限;服务本身也是 fail-open。
+- 修改约 30 秒内传播到 Gateway。
+- **执行是近似的,不是精确计量。** 2026-10-02 实测:每用户 3 次/分钟,13 秒内连发 30 次,13 次被拒(429
+  "Rate limit exceeded")、17 次放行。所以把它当作公平使用的上限,并设得**远高于**正常用量。
+
+**预算**:见 §10.2 的预算卡片。用量按 session.id 关联会话表的 `brand` 归到品牌。
 
 ---
 
@@ -787,7 +826,9 @@ Gateway、以用户身份、受同一套策略约束。
    文档不应该顺带开始触发自动化。返回里也写明了这句话。
 2. **校验走 Agent 用的同一份代码**(`scenarios.build_scenario`)。所以导入的场景不可能
    存下一个执行端随后会拒绝的动作 —— 另写一份导入校验就是第二套「什么算合法」的定义,
-   而它一定会和第一套发散,发散的表现是「场景存得干干净净、到点什么也不做」。
+   而它一定会和第一套发散,发散的表现是「场景存得干干净净、到点什么也不做」。2026-10-02 起
+   同样按场景所属用户的**品牌设备目录**校验(§4.6):点名品牌外设备的场景存不进去;所属用户的品牌
+   读不出来时整份导入返回 409。
 3. **逐条报结果,不是全或全无。** 一份文档里有一条 trigger 写错,不该让用户丢掉另外
    五条;返回里会指明是第几条、错在哪。
 
@@ -863,7 +904,7 @@ Agent 做场景时它就会用暖色调。
 - **只读。** 写入仍然只有编排器做,而且这条约束由 IAM 保证 ——
   `A2ASharedMemoryRead` 只授予 `RetrieveMemoryRecords`。理由:专家 Agent 收到的是一条
   自包含的委派指令,它写进去的东西之后每次检索都会以「没有上下文的半句话」返回。
-- **actor id 是邮箱(sanitize 后)**,主 Agent 和子 Agent 共用
+- **actor id 是 `{brand}_{sub}`**(sanitize 后;以前是邮箱,两个品牌可能同邮箱),主 Agent 和子 Agent 共用
   `shared/memory_actor.py` 这一个函数。两边如果算得不一样,不会报错 —— 各自得到一份
   能用、私有、只有一半内容的记忆,症状是「子 Agent 从来不记得我说过的话」。
 - **Memory 不可用时子 Agent 照常回答**(软失败),只是答得没那么贴合。
@@ -899,22 +940,23 @@ Chatbot 输入框左侧有一个图标按钮,打开右侧的**示例提示词抽
 **Admin Console → Discover → Overview**,在 Demos 下方。按运维监控大屏布局:顶部一条六信号状态条(活跃会话 / TTFT P95 / 错误率 / QPS / Token 合计 / 评估质量均分),下面三行成对面板。
 
 - **时间范围**:24h / 7d / 30d / 60d / 90d 分段切换。60d/90d 是 2026-08-11 加的,加之前先测了:90 天单次 Logs Insights 查询 **3.2s / 22s 预算**,扫描量从 30d 到 90d 只涨 8%,所以长窗口不需要分片、不需要改查询。
-- **成本归因维度**:按用户 / 按入口环境 / 按 Agent 运行时。
+- **品牌筛选**(顶部,时间范围旁边,2026-10-02 起):选一个品牌后,Token 趋势 / 合计 / 归因、预算、满意度、版本面板的租户覆盖数只算该品牌。健康度与延迟(CloudWatch 运行时指标)、评测、A/B、版本与 endpoint、TTFT 百分位没有品牌维度,仍是所有品牌的,这些面板会标 **全部品牌**。
+- **成本归因维度**:按用户 / 按入口环境 / 按 Agent 运行时 / 按品牌。按用户以 Cognito sub 分桶、显示邮箱(不同品牌的用户可能同邮箱);按入口环境先看用户自己的行,再看品牌的,否则 `default`;归不到品牌的会话(早期按邮箱记的会话行、未绑定的用户)显示为 `(unattributed)`,不会被丢掉。
 - **每张图都有表格视图**,数值不必靠悬浮才能看到。
 - **数据缓存 5 分钟**,右上角"刷新"可强制重新聚合。
 
 ### 10.2 哪些是真实数据,哪些是模拟
 
-带 **演示数据** 标记的卡片是模拟值,点标记有说明"要变成真实数据需要什么":
+2026-10-02 起没有任何卡片是模拟值了(**演示数据** 标记还在代码里,但没有面板再用它):
 
 | 卡片 | 真实性 | 说明 |
 |------|--------|------|
 | 实时健康 | ✅ 真实 | 但 **活跃会话数是账号级**(CloudWatch 的 `ActiveSessionCount` 没有按 Runtime 拆分的维度) |
 | Token 成本趋势/归因 | ✅ Token 真实 | **美元成本无法按用户或 Agent 拆分**(Cost Explorer 只到账号级),所以只归因 Token 数量 |
-| 成本预算消耗 | ❌ 模拟 | 项目没有计费模块 |
+| 成本预算消耗 | ✅ Token 真实(2026-10-02 起) | 每个品牌本月至今(UTC 自然月,与所选时间范围无关)的 Token 用量,对比品牌页设置的 `tokenBudgetMonthly`(§4.6)。没设预算的品牌显示"未设置预算";查询失败显示"未知",不是 0。**只做报表,不拦截** |
 | 评估通过率与漂移 | ✅ 单变体真实 | **A/B 对比目前无数据**(配置存在但 A/B test 已 STOPPED),显示空状态而非编造曲线 |
 | 活跃版本与发布状态 | ✅ 版本真实 | **灰度阶段是推导值**,由 Gateway A/B test + `tenant_env` 推出,不是 AgentCore 原生字段 |
-| 用户满意度 | ✅ 真实(2026-08-11 起) | 来自 Chatbot 每轮回复下的 👍/👎,写入 `smarthome-feedback` 表。含 CSAT、赞踩比、逐日负评率、**按被委派专家 Agent 的拆分**、最近的反馈原因。**没有投票时显示「尚无反馈」,不会显示 CSAT 0** |
+| 用户满意度 | ✅ 真实(2026-08-11 起) | 来自 Chatbot 每轮回复下的 👍/👎,写入 `smarthome-feedback` 表。含 CSAT、赞踩比、逐日负评率、**按被委派专家 Agent 的拆分**、按品牌的拆分、最近的反馈原因。投票按投票人已验证的 sub 记,并记下其品牌;请求体里的 `userId` 不被采信。**没有投票时显示「尚无反馈」,不会显示 CSAT 0** |
 
 > **口径提醒**:TTFT 不存在于 CloudWatch 指标中,只能从 `aws/spans` 里 Strands `chat` span 的 `gen_ai.server.time_to_first_token` 取,所以这部分加载要 5-20 秒(快指标先出,Token 卡片后填充)。错误率在窗口内无流量时显示 `--` 而不是 `0%`。
 
@@ -1052,9 +1094,27 @@ python3 scripts/simulate-users.py run --days-back 45
 
 ### 11.1 Knowledge Base 管理要点
 
-- **文档隔离**: `__shared__/` 对所有人可见,`{email}/` 仅该用户可见。上传时 Admin API 会同步写 `*.metadata.json` sidecar 作为元数据源。
+- **文档三种范围(2026-10-02 起)**: 每个文档属于一个范围,上传时在 **Knowledge Base** 页的范围下拉里选:
+  **平台**(所有用户可查,存 `platform/`)、某个**品牌**(只有绑定到该品牌的用户可查,存 `brands/<id>/`)、某个
+  **用户**(只有他本人可查,按 sub 选,存 `users/<sub>/`)。能不能查到只看 Admin API 同步写的 `*.metadata.json`
+  sidecar(`scope` / `brand` / `owner`),不看目录。用户按 **sub** 归属,不按邮箱:不同品牌的用户可能同邮箱。
+  "全部文档"视图里每行都显示自己的范围。
+- **检索规则**: kb-query Lambda 用调用方的 sub,并从服务端绑定读其品牌,只返回 平台 + 本品牌 + 本人 的文档;
+  没有品牌的账号只拿平台和本人的,读绑定失败只少拿品牌文档,权限只会收窄不会放宽。
+- **旧文档要迁移**: 旧布局 `__shared__/`、`<email>/` 下的文档在新过滤条件下**谁都查不到**,页面上标为"未迁移"并给出
+  警告。用 `scripts/migrate-kb-docs-to-scopes.py`(默认只出报告,`--apply` 才写)把它们挪到 `platform/` 和
+  `users/<sub>/`。邮箱对应不到用户、或对应到多个用户(跨品牌同邮箱)的会留在原处并列在报告里,由管理员在控制台决定
+  删除还是重新上传。必须在新的 kb-query Lambda 上线**之后**再跑,顺序见
+  [部署手册 §0](agentcore-deploy-runbook.md#0-环境准备-演示前-10-分钟做完)。
 - **每次上传/删除后必须点 Sync**,触发 Bedrock `StartIngestionJob` 才会把新文档向量化(查 **Knowledge Base → Sync Status**)。
-- **`user_id` 防篡改**: Agent 用本地 wrapper 替换 MCP 的 `query_knowledge_base`,从已验证的 token 注入 `actor_id`(email),LLM 无法伪造他人身份;Gateway 上还有一条 Cedar forbid,要求 `user_id` 等于 token 的 `email` tag,所以绕过 Agent 直接调 Gateway 的用户也伪造不了(§4.1)。
+  2026-10-02 之前,大部分文档其实**没进索引**:旧向量索引没有元数据配置,Bedrock 存的分块文本被算作可过滤元数据
+  (每个向量上限 2 KB),3 个文档里有 2 个自 2026-04 起每次同步都失败("Filterable metadata must have at most 2048
+  bytes")。`scripts/rebuild-kb-index.py` 已把线上 KB 迁到 `smarthome-kb-index-v2`(分块文本与 Bedrock 元数据设为
+  不可过滤),现在同步能索引全部文档。Sync Status 里出现 `numberOfDocumentsFailed` 不为 0 时,先看失败原因,不要当成正常。
+- **`user_id` 防篡改**: 文字 Agent、语音 Agent 和知识问答子 Agent 都从已验证的 token 注入调用方的 **sub**,LLM 看不到也改不了;
+  Gateway 上的 Cedar forbid `UserIdBinding_query_knowledge_base` 要求 `user_id` 等于 `principal.id`,所以绕过 Agent 直接调
+  Gateway 的用户也伪造不了(§4.1)。品牌不是参数,Lambda 自己读绑定,请求无法指定别的品牌。2026-10-02 曾有约 4 小时
+  文字侧每次查 KB 都被拒:Memory actor 改成 `{brand}_{sub}` 后文字 Agent 把它当作 `user_id` 传了,当时按 email 的绑定拒掉了它。
 
 ### 11.2 Agent Prompt 编辑的三个层级
 

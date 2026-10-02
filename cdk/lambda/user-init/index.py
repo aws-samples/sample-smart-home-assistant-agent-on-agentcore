@@ -1,5 +1,10 @@
-"""Cognito Post-Confirmation trigger: bind a self-registered user to their brand,
-and create their knowledge-base folder.
+"""Cognito Post-Confirmation trigger: bind a self-registered user to their brand.
+
+It creates no knowledge-base folder any more. It used to create `<email>/` in the
+documents bucket, and the knowledge base scoped a user's documents by that email.
+An email is not unique across brands, so a user's documents are now owned by sub
+under `users/<sub>/` (shared/kb_scopes.py), written by the first upload; S3 needs
+no folder for that, and retrieval reads each document's metadata, not its folder.
 
 It grants no tools and writes no Cedar policy. Tool grants are layered (platform,
 brand, user; shared/tool_grants.py), and a new user is covered by their brand's
@@ -25,12 +30,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 TABLE_NAME = os.environ.get("SKILLS_TABLE_NAME", "smarthome-skills")
-KB_DOCS_BUCKET = os.environ.get("KB_DOCS_BUCKET", "")
-REGION = os.environ.get("AWS_REGION", "us-west-2")
 
 dynamodb = boto3.resource("dynamodb")
 table = dynamodb.Table(TABLE_NAME)
-s3_client = boto3.client("s3", region_name=REGION)
 
 
 def _bind_brand(event, user_sub: str) -> None:
@@ -51,26 +53,6 @@ def _bind_brand(event, user_sub: str) -> None:
         logger.error("brand binding failed for %s...: %s", user_sub[:8], e)
 
 
-def _create_kb_folder(event, username: str) -> None:
-    """The user's folder in the knowledge-base documents bucket. Never fails the sign-up."""
-    if not KB_DOCS_BUCKET:
-        return
-    user_email = event.get("request", {}).get("userAttributes", {}).get("email", "")
-    if not user_email:
-        logger.warning(f"No email for user '{username}', skipping KB folder creation")
-        return
-    try:
-        s3_client.put_object(
-            Bucket=KB_DOCS_BUCKET,
-            Key=f"{user_email}/",
-            Body=b"",
-            ContentType="application/x-directory",
-        )
-        logger.info(f"Created KB folder for user '{user_email}' in s3://{KB_DOCS_BUCKET}/{user_email}/")
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"Failed to create KB folder for '{user_email}': {e}")
-
-
 def handler(event, context):
     """Cognito Post-Confirmation trigger handler."""
     logger.info("Event: %s", json.dumps(event, default=str))
@@ -88,5 +70,4 @@ def handler(event, context):
         return event
 
     _bind_brand(event, user_sub)
-    _create_kb_folder(event, username)
     return event

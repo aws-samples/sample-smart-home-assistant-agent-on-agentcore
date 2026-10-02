@@ -22,6 +22,11 @@ export interface Brand {
   idpName?: string;
   /** Accent colour, `#rgb` / `#rrggbb` / `#rrggbbaa` only. */
   color?: string;
+  /**
+   * The catalog devices this brand sells, as the device Lambdas serve them
+   * (scripts/setup-brands.py publishes it). Absent: the whole catalog. `[]`: none.
+   */
+  deviceIds?: string[];
 }
 
 export const BRAND_STORAGE_KEY = 'smarthome.brand';
@@ -64,6 +69,14 @@ export function normalizeBrands(raw: unknown, fallbackClientId: string): Brand[]
     if (idpName) brand.idpName = idpName;
     const color = text(r.color);
     if (HEX_COLOR.test(color)) brand.color = color;
+    // Present but not a list reads as "none", not "all": the device Lambdas refuse
+    // every device for a brand whose list is malformed, so rendering the whole
+    // catalog would show controls the agent can neither see nor command.
+    if (r.deviceIds !== undefined && r.deviceIds !== null) {
+      brand.deviceIds = Array.isArray(r.deviceIds)
+        ? r.deviceIds.filter((d): d is string => typeof d === 'string' && d !== '')
+        : [];
+    }
     seen.add(id);
     out.push(brand);
   }

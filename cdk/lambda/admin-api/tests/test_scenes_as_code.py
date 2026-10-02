@@ -49,6 +49,10 @@ def index(monkeypatch):
     # exercise the email key first, and the round-trip test proves the sub is what
     # gets WRITTEN.
     monkeypatch.setattr(mod, "_resolve_sub_for_email", lambda e: "sub-" + e)
+    # Unbound owners by default (the whole catalog); the brand tests bind one. Never
+    # the real table.
+    monkeypatch.setattr(mod.brands, "binding", lambda table, sub: None)
+    monkeypatch.setattr(mod.brands, "registry", lambda table, **kw: {})
     return mod
 
 
@@ -391,3 +395,28 @@ def test_import_of_a_sub_writes_it_unchanged(index, monkeypatch):
         "userId": "88c1a3e0-b041", "scenes": [VALID_SCENE]})))
     assert out["createdCount"] == 1
     assert fake.puts[0]["userId"] == "88c1a3e0-b041"
+
+
+def test_import_is_bounded_by_the_owners_brand_catalog(index, monkeypatch):
+    """A scene naming a device outside the owner's brand fails at import, not at
+    every run, by the rule iot-control applies when it runs one."""
+    fake = _FakeTable()
+    monkeypatch.setattr(index, "_scenarios_table", lambda: fake)
+    monkeypatch.setattr(index.brands, "binding", lambda table, sub: "aws-b")
+    monkeypatch.setattr(index.brands, "registry", lambda table, **kw: {
+        "aws-b": {"status": "active", "deviceIds": ["living-fan-1"]}})
+    oven = dict(VALID_SCENE, name="Bake", deviceActions=[
+        {"deviceId": "kitchen-oven-1", "command": {"action": "setPower", "power": True}}])
+    fan = dict(VALID_SCENE, name="Breeze", deviceActions=[
+        {"deviceId": "living-fan-1", "command": {"action": "setPower", "power": True}}])
+    out = _body(index.import_scenarios(
+        _event(body={"userId": "u@e.com", "scenes": [oven, fan]})))
+    assert out["createdCount"] == 1 and fake.puts[0]["name"] == "Breeze"
+    assert out["failedCount"] == 1 and out["failed"][0]["name"] == "Bake"
+
+
+def test_a_brand_without_a_registry_row_refuses_the_import(index, monkeypatch):
+    monkeypatch.setattr(index, "_scenarios_table", lambda: _FakeTable())
+    monkeypatch.setattr(index.brands, "binding", lambda table, sub: "aws-x")
+    resp = index.import_scenarios(_event(body={"userId": "u@e.com", "scenes": [VALID_SCENE]}))
+    assert resp["statusCode"] == 409

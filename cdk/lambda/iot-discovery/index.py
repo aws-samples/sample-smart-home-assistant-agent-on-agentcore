@@ -11,14 +11,20 @@ so the agent can pick valid parameters instead of guessing and being rejected.
 `deviceType` and `powerOn`/`powerOff` are preserved because
 agent/voice_session.py's turn_on_all_devices replays exactly those fields.
 
-The list is the same for every user; the caller's `sub` is echoed back so the
-chatbot / voice agent can confirm which simulator session it is addressing.
+The list is the caller's BRAND's devices: each brand sells a subset of the one
+catalog (`deviceIds` on its registry row, shared/device_catalog.py). The brand is
+read server side from the binding of the Cedar-bound `user_id` (the caller's sub),
+the same source the token's `brand` claim is written from, never from anything the
+model or the browser sends. The `sub` is echoed back so the chatbot / voice agent
+can confirm which simulator session it is addressing.
 """
 
 import base64
 import json
 import logging
+import os
 
+import brands
 import device_catalog
 
 logger = logging.getLogger()
@@ -66,6 +72,35 @@ def _extract_user_sub(event, context):
     return None
 
 
+SKILLS_TABLE_NAME = os.environ.get("SKILLS_TABLE_NAME", "")
+_skills = None
+
+
+def _skills_table():
+    global _skills
+    if _skills is None:
+        import boto3
+
+        _skills = boto3.resource(
+            "dynamodb", region_name=os.environ.get("AWS_REGION", "us-west-2"),
+        ).Table(SKILLS_TABLE_NAME)
+    return _skills
+
+
+def _brand_row(user_sub):
+    """The caller's brand registry row, or None (unbound: the whole catalog).
+
+    Raises when it cannot be decided, and the handler then refuses: fail closed, for
+    the reason at device_catalog.BRAND_SCOPE_UNAVAILABLE. iot-control and iot-query
+    carry the same function.
+    """
+    if not SKILLS_TABLE_NAME:
+        raise device_catalog.BrandScopeError("SKILLS_TABLE_NAME is not configured")
+    table = _skills_table()
+    bound = brands.binding(table, user_sub)
+    return device_catalog.brand_row_for(bound, brands.registry(table) if bound else {})
+
+
 def handler(event, context):
     logger.info(f"Received event: {json.dumps(event, default=str)}")
 
@@ -73,10 +108,16 @@ def handler(event, context):
     if not user_sub:
         return {"error": "caller identity missing — cannot list devices for unknown user"}
 
-    devices = device_catalog.discovery_payload()
+    try:
+        brand_row = _brand_row(user_sub)
+    except Exception as exc:  # noqa: BLE001 - any failure to decide the scope refuses
+        logger.error("brand catalog unavailable for %s: %s", user_sub, exc)
+        return {"error": device_catalog.BRAND_SCOPE_UNAVAILABLE}
+
+    devices = device_catalog.discovery_payload(brand_row)
     return {
         "userId": user_sub,
         "devices": devices,
         "count": len(devices),
-        "rooms": device_catalog.load_catalog().get("rooms", {}),
+        "rooms": device_catalog.rooms(brand_row),
     }

@@ -1,6 +1,6 @@
 """A2A client tools for the smarthome text agent.
 
-``build_a2a_tools(grants, registry_id, user_token, session_id)`` resolves each granted agent's
+``build_a2a_tools(grants, registry_id, user_token, session_id, brand)`` resolves each granted agent's
 AgentCard from AgentCore Registry, then returns one Strands tool per
 (agentCardName, grantedSkillId) pair.
 
@@ -128,8 +128,36 @@ def _slug(raw: str) -> str:
 # cost from a round trip into the prompt rather than removing it.
 
 
-def _device_context(message: str) -> str:
-    """The relevant-devices brief for `message`, or "".
+_skills_table_handle = None
+
+
+def _brand_row(brand: str):
+    """The caller's brand registry row, which scopes the brief to that brand's devices.
+
+    None for a caller with no brand claim: platform staff, who get the whole catalog,
+    as they do from the device Lambdas. Raises when a branded caller's row cannot be
+    read; `_device_context` then sends no brief at all rather than one built from
+    the whole catalog, which could name a device this brand does not sell and send
+    the specialist to command something iot-control refuses as unknown. The registry
+    read is cached for a minute by brands.registry, so this is not a read per call.
+    """
+    if not brand:
+        return None
+    import brands
+    import device_catalog
+
+    global _skills_table_handle
+    if _skills_table_handle is None:
+        name = os.environ.get("SKILLS_TABLE_NAME", "")
+        if not name:
+            raise device_catalog.BrandScopeError("SKILLS_TABLE_NAME is not configured")
+        _skills_table_handle = boto3.resource(
+            "dynamodb", region_name=os.environ.get("AWS_REGION", "us-east-1")).Table(name)
+    return device_catalog.brand_row_for(brand, brands.registry(_skills_table_handle))
+
+
+def _device_context(message: str, brand: str = "") -> str:
+    """The relevant-devices brief for `message`, scoped to `brand`, or "".
 
     Soft-fails to "" on any error, including the module simply not being present:
     the brief is an optimisation, and a delegation that failed because a hint could
@@ -139,7 +167,7 @@ def _device_context(message: str) -> str:
     try:
         from device_brief import delegation_context
 
-        return delegation_context(message)
+        return delegation_context(message, brand_row=_brand_row(brand))
     except Exception as exc:  # noqa: BLE001
         logger.info("no device brief for this delegation (%s)", exc)
         return ""
@@ -259,6 +287,7 @@ def build_a2a_tools(
     registry_id: str,
     user_token: str | None = None,
     session_id: str | None = None,
+    brand: str = "",
 ) -> list[Any]:
     """Return a list of Strands tools — one per granted (agent, skill) pair.
 
@@ -277,6 +306,10 @@ def build_a2a_tools(
     because it is per-request state; see shared/a2a_session.py for both channels it
     travels on. Omitted or unusable means the hop carries no session id, exactly as
     before.
+
+    ``brand`` is the verified token's brand claim. It scopes the device brief
+    appended to each delegation to that brand's devices (see `_device_context`);
+    "" (no brand) briefs from the whole catalog, as the device Lambdas serve it.
 
     Soft-fails per agent: logs a warning and skips one whose card cannot be
     resolved. Returns an empty list if ``grants`` is empty.
@@ -342,6 +375,7 @@ def build_a2a_tools(
                 # GET /.well-known/agent-card.json whose only used field was
                 # overwritten on the next line anyway.
                 card_dict=card,
+                brand=brand,
             )
             if tool is not None:
                 tools.append(tool)
@@ -356,6 +390,7 @@ def _make_skill_tool(
     user_token: str | None = None,
     card_dict: dict | None = None,
     session_id: str = "",
+    brand: str = "",
 ):
     tool_name = a2a_prompt.tool_name(agent_name, skill.get("id", "x"))
     desc_parts = [skill.get("description", "").strip() or skill.get("name", "")]
@@ -374,6 +409,9 @@ def _make_skill_tool(
     _user_token = user_token
     _card = dict(card_dict or {})
     _session_id = session_id
+    # The token's brand claim, pinned like the token: it decides which devices the
+    # brief may name, so a model must not be able to choose it.
+    _brand = brand or ""
 
     @strands_tool(name=tool_name, description=doc)
     def _invoke(message: str) -> str:
@@ -384,7 +422,7 @@ def _make_skill_tool(
                 # The model's message plus a mechanical device brief. Appended
                 # rather than prepended so the request stays the first thing the
                 # specialist reads.
-                message=message + _device_context(message),
+                message=message + _device_context(message, _brand),
                 user_token=_user_token,
                 card_dict=_card,
                 session_id=_session_id,
@@ -436,6 +474,26 @@ _BREAKER_COOLDOWN_SECONDS = 60.0
 
 # endpoint -> [consecutive_failures, opened_at]
 _breaker: dict[str, list[float]] = {}
+
+
+# (endpoint, session id) -> lock serialising delegations to one specialist session.
+_session_locks: dict[tuple[str, str], threading.Lock] = {}
+_session_locks_guard = threading.Lock()
+
+
+def _session_lock(endpoint_url: str, session_id: str) -> threading.Lock:
+    """The lock for one specialist session, created on first use."""
+    key = (endpoint_url, session_id or "")
+    with _session_locks_guard:
+        lock = _session_locks.get(key)
+        if lock is None:
+            if len(_session_locks) > 1024:
+                # Bounded: one entry per (specialist, turn session); dropping
+                # idle ones is safe because a missing lock is simply recreated.
+                for k in [k for k, v in _session_locks.items() if not v.locked()]:
+                    del _session_locks[k]
+            lock = _session_locks[key] = threading.Lock()
+        return lock
 
 
 class A2AUnavailable(RuntimeError):
@@ -683,7 +741,14 @@ def _send_a2a_message(
     # THIRD concurrent delegation with "This event loop is already running" — see
     # the note above _get_loop.
     try:
-        result = _run_on_loop(_run(), timeout=_READ_TIMEOUT + _CONNECT_TIMEOUT + 5)
+        # One delegation at a time per specialist session. The specialist's runtime
+        # session IS this turn's session id, and AgentCore refuses a second
+        # concurrent invocation of one session with 409 Conflict: a compound
+        # question the model split into four parallel calls to the knowledge
+        # specialist got one answer and three 409s (measured 2026-10-02). Calls to
+        # DIFFERENT specialists still run in parallel.
+        with _session_lock(endpoint_url, session_id):
+            result = _run_on_loop(_run(), timeout=_READ_TIMEOUT + _CONNECT_TIMEOUT + 5)
     except Exception:
         _record_failure(endpoint_url)
         raise

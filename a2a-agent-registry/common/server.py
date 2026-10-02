@@ -482,6 +482,20 @@ def _marker_prefixing_agent(agent, marker: str):
     return _MarkerAgent(agent)
 
 
+def _tag_request_span(caller: CallerIdentity) -> None:
+    """`smarthome.brand` / `smarthome.user` on the current span (common/usage_span.py).
+
+    The runtime's auto-instrumentation owns the span; this only adds two attributes
+    to it. Never raises: a broken OTel install must not refuse a granted caller.
+    """
+    try:
+        from common.usage_span import tag_current_span
+
+        tag_current_span(sub=caller.sub, brand=caller.brand)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("span attribution skipped: %s", exc)
+
+
 def _make_per_request_executor(base_executor_cls, agent_kwargs: dict,
                                tools_factory, require_user_identity: bool,
                                marker: str = ""):
@@ -503,6 +517,11 @@ def _make_per_request_executor(base_executor_cls, agent_kwargs: dict,
                 # relay beats an opaque 500.
                 await self._refuse(context, event_queue, str(exc))
                 return
+
+            # Usage attribution: the verified brand and sub on this request's span,
+            # so a specialist's spans group by brand like the orchestrator's do.
+            # Only after verification, so a refused caller is never attributed.
+            _tag_request_span(caller)
 
             try:
                 tools = list(tools_factory(caller) or []) if tools_factory else []

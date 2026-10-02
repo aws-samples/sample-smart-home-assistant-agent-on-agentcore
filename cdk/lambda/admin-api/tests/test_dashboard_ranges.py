@@ -109,8 +109,8 @@ def test_each_range_is_accepted_by_the_handler(rng, monkeypatch):
     monkeypatch.setattr(mod, "_fetch_health", lambda days: {"ok": True})
     monkeypatch.setattr(mod, "_fetch_evaluations", lambda days: {})
     monkeypatch.setattr(mod, "_fetch_ab_comparison", lambda days: {})
-    monkeypatch.setattr(mod, "_fetch_satisfaction", lambda days: {"available": False})
-    monkeypatch.setattr(mod, "_fetch_release", lambda: {})
+    monkeypatch.setattr(mod, "_fetch_satisfaction", lambda days, brand="": {"available": False})
+    monkeypatch.setattr(mod, "_fetch_release", lambda brand="": {})
     resp = mod.get_dashboard({"queryStringParameters": {"range": rng}})
     assert resp["statusCode"] == 200
 

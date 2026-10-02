@@ -529,6 +529,21 @@ export class SmartHomeStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
+    // The three device tools serve each caller their BRAND's catalog: they read
+    // the caller's binding (<sub>, "__brand__") and the brand registry
+    // ("__brand__", <id>) to learn the brand's `deviceIds`, and refuse when they
+    // cannot (shared/device_catalog.py). Wired here rather than in their own
+    // blocks because those are declared before this table exists. GetItem and
+    // Query only: no Scan and no writes, since this table also holds the
+    // permission and prompt rows that govern the agents.
+    for (const deviceTool of [iotControlLambda, iotDiscoveryLambda, iotQueryLambda]) {
+      deviceTool.addEnvironment("SKILLS_TABLE_NAME", skillsTable.tableName);
+      deviceTool.addToRolePolicy(new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem", "dynamodb:Query"],
+        resources: [skillsTable.tableArn],
+      }));
+    }
+
     // ========================
     // DynamoDB - Scenarios Table
     // Scene definitions and reusable templates for the task-management
@@ -704,10 +719,10 @@ export class SmartHomeStack extends cdk.Stack {
 
     // ========================
     // Lambda - User Init (Cognito Post-Confirmation trigger)
-    // Binds a new user to the brand of the app they signed up through, and creates
-    // their knowledge-base folder. It grants no tools: the brand layer's Cedar
-    // permit covers every user of the brand (shared/tool_grants.py), so it needs no
-    // policy-engine or gateway permissions either.
+    // Binds a new user to the brand of the app they signed up through. It grants
+    // no tools: the brand layer's Cedar permit covers every user of the brand
+    // (shared/tool_grants.py), so it needs no policy-engine or gateway permissions,
+    // and creates no knowledge-base folder, so it needs no bucket access either.
     // Separate Lambda to avoid circular dependency with admin API's Cognito authorizer.
     // ========================
     const userInitLambda = new lambda.Function(this, "UserInitLambda", {
@@ -975,9 +990,32 @@ export class SmartHomeStack extends cdk.Stack {
       principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
       sourceArn: `arn:aws:execute-api:${this.region}:${this.account}:${adminApi.restApiId}/*/*/brands`,
     });
-    adminApi.root
-      .addResource("brands")
-      .addMethod("GET", dashboardIntegration, authMethodOptions);
+    const brandsResource = adminApi.root.addResource("brands");
+    brandsResource.addMethod("GET", dashboardIntegration, authMethodOptions);
+    // PUT /brands: a brand's quota, monthly token budget and device subset; a quota
+    // change also applies the gateways' rate limits (IAM below). No new Lambda
+    // permission: the `*/*/brands` source ARN above already names every method.
+    brandsResource.addMethod("PUT", dashboardIntegration, authMethodOptions);
+
+    // The brand quota is enforced as AgentCore Gateway customer rate limits on the
+    // tool gateway and the A2A gateway (shared/brand_quotas.py). Create/Get/Update/
+    // Delete/List names were checked against the AWS::BedrockAgentCore::
+    // GatewayRateLimit resource schema's handler permissions (2026-10-02);
+    // BatchPutGatewayRateLimits is not in that schema and is unverified (unused
+    // today, granted for a batch apply). ListGateways is how the admin Lambda finds
+    // the A2A gateway by name; it was not granted before, so that lookup failed.
+    adminLambda.addToRolePolicy(new iam.PolicyStatement({
+      actions: [
+        "bedrock-agentcore:CreateGatewayRateLimit",
+        "bedrock-agentcore:UpdateGatewayRateLimit",
+        "bedrock-agentcore:GetGatewayRateLimit",
+        "bedrock-agentcore:ListGatewayRateLimits",
+        "bedrock-agentcore:DeleteGatewayRateLimit",
+        "bedrock-agentcore:BatchPutGatewayRateLimits",
+        "bedrock-agentcore:ListGateways",
+      ],
+      resources: ["*"],
+    }));
 
     // NOTE: Browser-session + workspace-file probing does NOT get its own
     // API Gateway path because the admin Lambda's auto-generated resource
@@ -1328,9 +1366,9 @@ export class SmartHomeStack extends cdk.Stack {
       ],
     }));
 
-    // Grant user-init Lambda access to KB docs bucket (create user folder on signup)
-    userInitLambda.addEnvironment("KB_DOCS_BUCKET", kbDocsBucket.bucketName);
-    kbDocsBucket.grantWrite(userInitLambda);
+    // user-init has no access to the KB docs bucket: it no longer creates a folder
+    // per user (shared/kb_scopes.py; a user's prefix appears with their first
+    // document).
 
     // ========================
     // S3 + CloudFront - Device Simulator

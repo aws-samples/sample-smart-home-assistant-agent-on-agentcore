@@ -8,7 +8,11 @@ Four steps, in the order that keeps every existing user signed in:
 
   1. registry   write the brand rows (brands.py): AWS-A on the platform app
                 client with platform accounts, AWS-B on its own app client with
-                its federated IdP.
+                its federated IdP. AWS-B sells a subset of the device catalog
+                (`deviceIds`, seeded once; see AWS_B_DEVICE_IDS); AWS-A has the
+                whole catalog. An UPDATE, not a put: the row also carries fields the
+                admin console owns (deviceIds after seeding, quota,
+                tokenBudgetMonthly), and a re-run must not reset them.
   2. audiences  add every brand's app client to `allowedAudience` on every
                 authorizer that checks a user's idToken — the three gateways in
                 this region, the web-search gateway in us-east-1, the A/B gateway
@@ -24,7 +28,9 @@ Four steps, in the order that keeps every existing user signed in:
                 Members of `brand-admin-*` groups are platform staff and get none.
   4. config     publish the brand list into the chatbot's and the device
                 simulator's config.js, so each app knows which client and login
-                method `?brand=` selects.
+                method `?brand=` selects, and the simulator which devices to
+                render: each brand's `deviceIds` as the IoT Lambdas will serve
+                them, read from the live row (omitted = the whole catalog).
 
 `UpdateGateway` and `UpdateAgentRuntime` are full PUTs, so every field the Get
 returned that the Update accepts is passed back (from the SDK service model), and
@@ -45,10 +51,24 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "shared"))
 import brands  # noqa: E402
+import device_catalog  # noqa: E402
 import runtime_inbound  # noqa: E402
 
 REGION = "us-west-2"
 APPLY = "--apply" in sys.argv
+
+# The demo's second brand sells no kitchen appliances and no TV backlight. Checked
+# against the catalog on import, so a renamed device fails here rather than being
+# seeded as an id that silently never appears.
+AWS_B_DEVICE_IDS = device_catalog.normalise_device_ids([
+    "living-strip-1", "bedroom-light-1", "living-fan-1", "living-plug-1",
+    "living-sensor-1", "living-led-1", "bedroom-humidifier-1", "living-purifier-1",
+])
+
+# Fields this script owns and overwrites on every run, vs fields it only seeds
+# when the row has none: once seeded, the admin console owns them.
+_OWNED_FIELDS = ("displayName", "appClientIds", "login", "idpName", "color", "status")
+_SEEDED_FIELDS = ("deviceIds",)
 
 
 def log(msg: str) -> None:
@@ -69,16 +89,72 @@ def brand_rows(out: dict) -> dict[str, dict]:
         "aws-b": {
             "displayName": "AWS-B", "appClientIds": [out["BrandAppClientIdAwsB"]],
             "login": "oidc", "idpName": "AWS-B", "color": "#2563EB", "status": "active",
+            "deviceIds": AWS_B_DEVICE_IDS,
         },
     }
 
 
-def step_registry(table, out: dict) -> None:
+def registry_update(row: dict) -> dict:
+    """UpdateItem arguments (all but Key) that write a planned brand row.
+
+    Owned fields are SET; seeded fields are set only if the row has none
+    (`if_not_exists`). Every other attribute on the live row is left alone.
+    """
+    sets: list[str] = []
+    names: dict[str, str] = {}
+    values: dict[str, object] = {}
+    fields = [f for f in _OWNED_FIELDS + _SEEDED_FIELDS if f in row]
+    for i, field in enumerate(fields):
+        names[f"#f{i}"] = field
+        values[f":v{i}"] = row[field]
+        sets.append(f"#f{i} = if_not_exists(#f{i}, :v{i})" if field in _SEEDED_FIELDS
+                    else f"#f{i} = :v{i}")
+    return {"UpdateExpression": "SET " + ", ".join(sets),
+            "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}
+
+
+def effective_row(planned: dict, live: dict | None) -> dict:
+    """The row as it stands once `registry_update(planned)` has been applied to `live`."""
+    out = dict(live or {})
+    for field in _OWNED_FIELDS:
+        if field in planned:
+            out[field] = planned[field]
+    for field in _SEEDED_FIELDS:
+        if field in planned and field not in out:
+            out[field] = planned[field]
+    return out
+
+
+def _describe_devices(planned: dict, live: dict | None) -> str:
+    live = live or {}
+    if "deviceIds" in live:
+        ids = device_catalog.device_ids(live)
+        note = "" if "deviceIds" not in planned or ids == planned["deviceIds"] else (
+            f"; differs from the demo seed ({len(planned['deviceIds'])}), kept")
+        return f"deviceIds: {len(ids)} device(s), live value kept{note}"
+    if "deviceIds" in planned:
+        verb = "seeded" if APPLY else "would seed"
+        return f"deviceIds: {verb} {len(planned['deviceIds'])}: {', '.join(planned['deviceIds'])}"
+    return "deviceIds: none (the whole catalog)"
+
+
+def step_registry(table, out: dict) -> dict[str, dict]:
+    """Write the brand rows. Returns {brandId: row as it stands after this run}."""
     log("[1] brand registry")
+    effective: dict[str, dict] = {}
     for brand_id, row in brand_rows(out).items():
-        log(f"    {brand_id}: {row['displayName']} clients={row['appClientIds']} login={row['login']}")
+        key = {"userId": brands.REGISTRY_USER_ID, "skillName": brand_id}
+        live = table.get_item(Key=key).get("Item")
+        log(f"    {brand_id}: {row['displayName']} clients={row['appClientIds']} "
+            f"login={row['login']} ({'new row' if live is None else 'existing row'})")
+        log(f"      {_describe_devices(row, live)}")
         if APPLY:
-            table.put_item(Item={"userId": brands.REGISTRY_USER_ID, "skillName": brand_id, **row})
+            got = table.update_item(Key=key, ReturnValues="ALL_NEW",
+                                    **registry_update(row))["Attributes"]
+            effective[brand_id] = got
+        else:
+            effective[brand_id] = {**key, **effective_row(row, live)}
+    return effective
 
 
 def _update_gateway_audience(ac, gateway_id: str, client_ids: list[str]) -> str:
@@ -232,12 +308,28 @@ def _patch_config(s3, bucket: str, extra: dict) -> str:
     return "updated" if APPLY else "would update"
 
 
-def step_config(out: dict) -> None:
+def published_brand(brand_id: str, row: dict) -> dict:
+    """One brand as config.js lists it.
+
+    `deviceIds` is what the device Lambdas will SERVE for this row (catalog ids
+    only, catalog order), not the raw attribute, so the simulator renders exactly
+    the devices the agent can see and command. Omitted when the row has none, which
+    is the whole catalog on both sides.
+    """
+    entry = {"id": brand_id, "displayName": row["displayName"],
+             "clientId": row["appClientIds"][0], "login": row["login"],
+             **({"idpName": row["idpName"]} if row.get("idpName") else {}),
+             "color": row["color"]}
+    if device_catalog.brand_device_ids(row) is not None:
+        entry["deviceIds"] = device_catalog.device_ids(row)
+    return entry
+
+
+def step_config(out: dict, rows: dict[str, dict]) -> None:
+    """Publish the brand list. `rows` is step_registry's: the rows as they now stand,
+    so a device list an admin edited in the console is what gets published."""
     log("[4] app config.js")
-    rows = brand_rows(out)
-    brand_list = [{"id": k, "displayName": v["displayName"], "clientId": v["appClientIds"][0],
-                   "login": v["login"], **({"idpName": v["idpName"]} if v.get("idpName") else {}),
-                   "color": v["color"]} for k, v in rows.items()]
+    brand_list = [published_brand(k, v) for k, v in rows.items()]
     s3 = boto3.client("s3", region_name=REGION)
     cf = boto3.client("cloudfront")
     for bucket_key, dist_key in (("ChatbotBucketName", "ChatbotDistributionId"),
@@ -257,10 +349,10 @@ def main() -> int:
         sys.exit("no BrandAppClientIdAwsB output — deploy the CDK stack first")
     table = boto3.resource("dynamodb", region_name=REGION).Table(
         out.get("SkillsTableName", "smarthome-skills"))
-    step_registry(table, out)
+    rows = step_registry(table, out)
     step_audiences(out)
     step_bindings(table, out)
-    step_config(out)
+    step_config(out, rows)
     if not APPLY:
         log("report only; re-run with --apply")
     return 0

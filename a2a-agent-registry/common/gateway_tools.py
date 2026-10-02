@@ -194,11 +194,9 @@ class GatewaySession:
     def call(self, suffix: str, args: dict, user_id: str | None = None) -> str:
         """Invoke a gateway tool with the caller's identity injected.
 
-        `user_id` defaults to the caller's `sub`, which is what partitions device
-        state. The knowledge base scopes by EMAIL instead, so that caller passes
-        `caller.email` explicitly — the two identifiers are not interchangeable
-        and using the wrong one silently returns another scope's documents (or,
-        more likely, none).
+        `user_id` defaults to the caller's `sub`, which is what every per-user tool
+        partitions on, the knowledge base included, and what the Gateway's Cedar
+        binding requires it to equal. Any other value is refused there.
 
         Tools in `NO_USER_SCOPE` get no identity at all. Web search reads public
         pages, and the connector validates its input schema strictly — an

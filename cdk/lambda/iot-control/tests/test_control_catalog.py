@@ -13,11 +13,14 @@ import pytest
 
 
 @pytest.fixture
-def mod(lambda_module):
+def mod(lambda_module, brand_table):
     with patch("boto3.client") as mock_client:
         mock_client.return_value = MagicMock()
         module = lambda_module("iot_control_index")
     module.iot_client = MagicMock()
+    # An unbound caller, so these tests see the whole catalog as they always did.
+    # The per-brand rules are in test_brand_catalog.py.
+    brand_table(module)
     return module
 
 

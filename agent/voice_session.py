@@ -218,30 +218,41 @@ else:
     logger.info("Welcome clip disabled (VOICE_WELCOME_ENABLED != '1')")
 
 
-def _record_voice_session(user_key: str, session_id: str, email: str = "") -> None:
+def _record_voice_session(user_key: str, session_id: str, email: str = "",
+                          brand: str = "") -> None:
     """Mirror agent._record_session for voice sessions, writing kind='voice'
     so setup-agentcore.py can invalidate them against the voice-runtime ARN
     (different from the text runtime's ARN). Keyed by sub; `email` is display
-    only, as on the text path."""
+    only, as on the text path. `brand` (the verified claim) is what the
+    dashboard's per-brand totals join on, and is left off when there is none;
+    the same sub and brand also go on the current span (usage_span)."""
+    try:
+        import usage_span
+        usage_span.tag_current_span(sub=user_key, brand=brand)
+    except Exception as e:  # noqa: BLE001 - attribution must never cost the session
+        logger.debug(f"span attribution skipped: {e}")
     if not RUNTIME_SESSIONS_TABLE_NAME:
         return
     try:
         now_iso = datetime.now(timezone.utc).isoformat()
+        values = {
+            ":k": "voice",
+            ":s": session_id,
+            ":la": now_iso,
+            ":e": email,
+            ":ca": now_iso,
+        }
+        expression = ("SET #k = :k, sessionId = :s, lastActiveAt = :la, email = :e, "
+                      "createdAt = if_not_exists(createdAt, :ca)")
+        if brand:
+            expression += ", brand = :b"
+            values[":b"] = brand
         # `kind` is a DynamoDB reserved word — alias via ExpressionAttributeNames.
         _get_dynamodb().Table(RUNTIME_SESSIONS_TABLE_NAME).update_item(
             Key={"userId": user_key, "sessionKey": f"voice#{session_id}"},
-            UpdateExpression=(
-                "SET #k = :k, sessionId = :s, lastActiveAt = :la, email = :e, "
-                "createdAt = if_not_exists(createdAt, :ca)"
-            ),
+            UpdateExpression=expression,
             ExpressionAttributeNames={"#k": "kind"},
-            ExpressionAttributeValues={
-                ":k": "voice",
-                ":s": session_id,
-                ":la": now_iso,
-                ":e": email,
-                ":ca": now_iso,
-            },
+            ExpressionAttributeValues=values,
         )
     except Exception as e:
         logger.warning(f"Failed to record voice session: {e}")
@@ -358,8 +369,7 @@ def _extract_devices(mcp_response):
 #
 # Two independent defences:
 #   1. The Gateway binds `user_id` to the caller in Cedar (scripts/tool_binding.py):
-#      a value that is not the caller's own sub (or, for the knowledge base, email)
-#      is refused, whoever sends it. That needs `user_id` DECLARED in the schemas,
+#      a value that is not the caller's own sub is refused, whoever sends it. That needs `user_id` DECLARED in the schemas,
 #      so since 2026-10-02 the registered schemas do declare it.
 #   2. So this side must keep the model from seeing it: `_strip_user_id_from_spec`
 #      removes it from the spec Nova Sonic is shown, and the wrapper injects the
@@ -368,7 +378,8 @@ def _extract_devices(mcp_response):
 _VOICE_SCOPED_SUFFIXES = (
     "control_device", "discover_devices",
     "query_device_state", "query_sensor_history",
-    # Partitioned by EMAIL, not sub; the call site injects the right one.
+    # By sub too since documents are owned by sub (shared/kb_scopes.py); the
+    # Lambda adds the caller's brand from their binding.
     "query_knowledge_base",
 )
 
@@ -402,8 +413,8 @@ def _strip_user_id_from_spec(tool):
 def _wrap_scoped_voice_tool(mcp_client, tool, user_sub):
     """Return a Strands tool that calls `tool` with `user_id` forced to `user_sub`.
 
-    `user_sub` is whichever verified identity the tool partitions on: the sub for
-    the device tools, the email for the knowledge base.
+    `user_sub` is the caller's verified sub, which every scoped tool, the knowledge
+    base included, partitions on.
 
     Same guarantee as the text path: identity comes from the runtime-validated
     idToken via a closure, never from the model's arguments, and any `user_id`
@@ -709,7 +720,7 @@ async def handle_voice_session(
 
     # Record this voice session under __session_voice__ so redeploy-time session
     # invalidation can target the voice-runtime ARN (different from text).
-    _record_voice_session(user_key, session_id, email=who.email)
+    _record_voice_session(user_key, session_id, email=who.email, brand=who.brand)
 
     # The same verified token, forwarded as the bearer to the CUSTOM_JWT gateway
     # so Cedar evaluates this user.
@@ -846,11 +857,10 @@ async def handle_voice_session(
                         continue
                     if _strip_user_id_from_spec(t):
                         stripped_names.append(name)
-                    # The KB partitions by email; everything else by sub.
-                    identity = (who.email if name.endswith("query_knowledge_base")
-                                else user_sub_from_jwt)
+                    # The sub for every scoped tool, the knowledge base included:
+                    # its Cedar binding is principal.id like the device tools'.
                     tools_list.append(
-                        _wrap_scoped_voice_tool(mcp_client, t, identity))
+                        _wrap_scoped_voice_tool(mcp_client, t, user_sub_from_jwt))
                     scoped_names.append(name)
                 if scoped_names:
                     logger.info(

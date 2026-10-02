@@ -45,16 +45,19 @@ def test_sub_binding_shape():
     assert "unless" in stmt
 
 
-def test_kb_binds_to_the_email_tag():
-    stmt = tb.binding_statement("T___query_knowledge_base", GW, "email")
-    assert 'principal.hasTag("email")' in stmt
-    assert 'context.input.user_id == principal.getTag("email")' in stmt
+def test_the_knowledge_base_binds_to_the_sub_like_the_device_tools():
+    """An email is not unique across brands, so the KB no longer partitions by it."""
+    assert tb.SCOPED_TOOLS["query_knowledge_base"] == "sub"
+    stmt = tb.binding_statement("T___query_knowledge_base", GW, "sub")
+    assert "context.input has user_id && context.input.user_id == principal.id" in stmt
+    assert "email" not in stmt
 
 
-def test_every_scoped_tool_has_an_identity():
-    assert set(tb.SCOPED_TOOLS.values()) <= {"sub", "email"}
-    with pytest.raises(ValueError):
-        tb.binding_statement("a", GW, "username")
+def test_every_scoped_tool_binds_to_the_sub_and_nothing_else_is_accepted():
+    assert set(tb.SCOPED_TOOLS.values()) == {"sub"}
+    for identity in ("email", "username"):
+        with pytest.raises(ValueError):
+            tb.binding_statement("a", GW, identity)
 
 
 class _Control:

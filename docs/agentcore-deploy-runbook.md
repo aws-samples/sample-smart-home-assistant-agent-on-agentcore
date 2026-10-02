@@ -142,6 +142,41 @@ bash scripts/02-build-frontends.sh && bash scripts/04-cdk-deploy.sh
 工具策略, 会把刚写好的品牌 permit 和屏蔽一起抹掉。迁移脚本做什么、为什么不改变任何人的权限, 见
 [管理员手册 §4.1](admin_manual_管理员使用手册.md#41-cedar--policy-engine-enforce-模式)。
 
+**2026-10-02 第二轮改动(品牌数据: KB 按 sub 归属并分平台 / 品牌 / 用户三种范围、按品牌的设备目录、用量按品牌归因、
+品牌配额)用的部署顺序:**
+
+```bash
+# 在仓库根目录执行
+# 1. CDK: kb-query 与三个设备 Lambda(读品牌绑定)、admin API(KB 范围、PUT /brands、仪表盘按品牌)、
+#    user-init(不再建 KB 目录)、IAM(速率限制、设备 Lambda 读 skills 表)、控制台
+bash scripts/02-build-frontends.sh && bash scripts/04-cdk-deploy.sh
+# 2. 新 kb-query 上线之后迁移 KB 文档: __shared__/ -> platform/, <email>/ -> users/<sub>/
+./venv/bin/python scripts/migrate-kb-docs-to-scopes.py           # 只出报告
+./venv/bin/python scripts/migrate-kb-docs-to-scopes.py --apply   # 写, 最后跑一次同步并等它结束
+# 3. KB 的 forbid 换成 principal.id, 并推送更新后的工具描述(先 schema 后 forbid)
+./venv/bin/python scripts/setup-agentcore.py --only-tool-binding
+# 4. 主 Agent(上面那 5 条: sync-agent-code + agentcore deploy + 3 条 restore) + 8 个子 Agent
+./venv/bin/python a2a-agent-registry/deploy.py --skip registry
+# 5. 品牌注册表写 deviceIds(只在没有时写种子值), 并发布进 chatbot 和模拟器的 config.js
+./venv/bin/python scripts/setup-brands.py            # 只出报告
+./venv/bin/python scripts/setup-brands.py --apply
+```
+
+- 第 2 步不能早于第 1 步: 旧 kb-query 只认旧 sidecar, 先挪文档会让所有文档在部署前都查不到。迁移报告里
+  `unresolved` / `ambiguous`(邮箱对应不到用户, 或跨品牌对应到多个用户)的文档原地保留, 控制台 KB 页显示为"未迁移"。
+- 第 3、4 步连着做: 两步之间, 还没更新的 Agent 传给 KB 的 `user_id` 不是 sub(语音和知识问答子 Agent 传 email),
+  会被新的 forbid 拒掉; 反过来先做第 4 步, 新 Agent 传的 sub 又会被旧的 email forbid 拒掉。
+- KB 还在旧索引 `smarthome-kb-index` 上的部署, 另外跑一次 `./venv/bin/python scripts/rebuild-kb-index.py`
+  (先报告, 再 `--apply`)。完整的 `setup-agentcore.py` 会沿用已有的 S3_VECTORS KB, 不会换索引。脚本同名重建 KB、
+  更新 `__kb_config__` / admin Lambda 的 `KB_ID` / `agentcore-state.json`, 跑一次同步, 有文档没索引成功就非零退出;
+  已经在 `smarthome-kb-index-v2` 上时直接返回。旧索引保留, 新索引能正常回答之后再删。
+- 在 config.js 改成 no-cache 之前就缓存过它的浏览器要强制刷新一次(Ctrl+Shift+R / Cmd+Shift+R), 否则还是旧的品牌
+  列表和设备列表。以后在控制台 **品牌 → 设备** 改了设备列表, 要再跑一次 `setup-brands.py --apply` 模拟器才会跟上
+  (设备 Lambda 约 1 分钟内自己生效)。
+- 验证: AWS-B 的用户问"我有哪些设备"应得到 8 个, 让它开烤箱应回未知设备, AWS-B 的模拟器显示 8 个设备; 在 KB 页给
+  某个品牌传一份文档并同步, 只有该品牌的用户能查到。各项机制见
+  [管理员手册 §4.6 / §11.1](admin_manual_管理员使用手册.md#46-品牌数据设备配额与预算2026-10-02-起)。
+
 下文用到的 `$ID_TOKEN` 是**管理员**的 idToken。管理员密码由 Secrets Manager 生成
 (`smarthome/admin-password`), 不在 `cdk-outputs.json` 里; 用仓库里的 helper 取 token, 密码不会经过
 shell 或终端输出:

@@ -527,7 +527,13 @@ def _control_device_tool_schema_base() -> list:
                 "when several share it. Out-of-range numbers are clamped rather "
                 "than rejected and the reply says so, so report the value that "
                 "was actually applied."
-                + (f" Devices: {catalog_hint}." if catalog_hint else "")
+                # The schema is shared by every brand, and a brand may offer only
+                # part of the catalog (its `deviceIds`), so the list is labelled as
+                # the whole catalog: a device outside the caller's brand comes back
+                # as "Unknown device" with the caller's own list.
+                + (f" Devices in the full catalog (a brand may offer fewer; "
+                   f"discover_devices returns this user's own): {catalog_hint}."
+                   if catalog_hint else "")
             ),
             "inputSchema": {
                 "type": "object",
@@ -596,8 +602,9 @@ def _discover_devices_tool_schema() -> list:
 
 
 def _kb_tool_schema() -> list:
-    """The KB schema. Its `user_id` is the caller's EMAIL, bound to the token's
-    email tag rather than to principal.id (see tool_binding)."""
+    """The KB schema. Its `user_id` is the caller's SUB, bound to principal.id like
+    the device tools' (see tool_binding); the brand is read by the Lambda from the
+    caller's binding, not passed (shared/kb_scopes.py)."""
     return tool_binding.with_user_id([{
         "name": "query_knowledge_base",
         "description": (
@@ -1018,6 +1025,14 @@ def _ensure_online_eval_config(ac_control, name: str, log_group: str,
 # method mismatch"). A gateway's authorizer type cannot be changed in place, so this
 # is a NEW gateway; the old AWS_IAM `smarthome-optimization-gateway` is left as it
 # was (past A/B test records still name it) and is no longer routed to.
+# Bedrock writes the chunk text and its own metadata blob into every vector. Left
+# filterable they count against S3 Vectors' 2 KB of filterable metadata per vector
+# and longer chunks fail to ingest; non-filterable they still come back with each
+# result. Our own keys (scope / brand / owner, shared/kb_scopes.py) stay filterable.
+KB_INDEX_METADATA_CONFIGURATION = {
+    "nonFilterableMetadataKeys": ["AMAZON_BEDROCK_TEXT", "AMAZON_BEDROCK_METADATA"],
+}
+
 OPTIMIZATION_GATEWAY_NAME = "smarthome-optimization-gw-jwt"
 
 
@@ -1843,7 +1858,12 @@ def main():
 
         account_id = get_account_id()
         vector_bucket_name = f"smarthome-kb-vectors-{account_id}"
-        index_name = "smarthome-kb-index"
+        # v2: the first index was created without a metadata configuration, so
+        # S3 Vectors counted Bedrock's chunk text as FILTERABLE metadata (2 KB per
+        # vector) and every document with a longer chunk failed to ingest, for
+        # months (2 of 3 docs in every job since 2026-04). The configuration is
+        # immutable, hence a new index; scripts/rebuild-kb-index.py moves a live KB.
+        index_name = "smarthome-kb-index-v2"
         s3v = boto3.client("s3vectors", region_name=REGION)
 
         # Step A: Create the S3 Vector bucket (idempotent).
@@ -1867,6 +1887,7 @@ def main():
                 dataType="float32",
                 dimension=1024,
                 distanceMetric="cosine",
+                metadataConfiguration=KB_INDEX_METADATA_CONFIGURATION,
             )
             print(f"  Created S3 vector index {index_name}")
         except s3v.exceptions.ConflictException:
@@ -2009,15 +2030,19 @@ def main():
                         print(f"  Warning: could not migrate existing KB: {e}")
         except Exception as e:
             print(f"  Warning: Failed to create Knowledge Base: {e}")
-        # Create default KB folders (__shared__ + admin user)
-        print("  Creating default KB folders...")
+        # The platform folder only. Brand and user documents live under
+        # brands/<id>/ and users/<sub>/, created by their first upload; no folder
+        # is keyed by email any more, because an email is not unique across brands
+        # (shared/kb_scopes.py). Retrieval is decided by each document's sidecar,
+        # not by its folder, so the marker is only for people browsing the bucket.
+        print("  Creating the platform KB folder...")
         s3_setup = boto3.client("s3", region_name=REGION)
-        for folder in ["__shared__/", "admin@smarthome.local/"]:
-            try:
-                s3_setup.put_object(Bucket=kb_docs_bucket, Key=folder, Body=b"", ContentType="application/x-directory")
-            except Exception:
-                pass
-        print(f"  Created __shared__/ and admin@smarthome.local/ in s3://{kb_docs_bucket}")
+        try:
+            s3_setup.put_object(Bucket=kb_docs_bucket, Key="platform/", Body=b"",
+                                ContentType="application/x-directory")
+            print(f"  Created platform/ in s3://{kb_docs_bucket}")
+        except Exception as e:
+            print(f"  Warning: could not create platform/ in s3://{kb_docs_bucket}: {e}")
 
     else:
         print("\nSkipping KB initialization (missing KB infrastructure outputs)")

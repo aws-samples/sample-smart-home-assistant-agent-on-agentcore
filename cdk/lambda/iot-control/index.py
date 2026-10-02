@@ -12,6 +12,11 @@ token and never let a model supply it.
 Topic shape is `smarthome/{sub}/{deviceId}/command`. It was keyed by device
 *type* until deviceId replaced it, which is what makes two of the same kind
 ("living room light" vs "bedroom light") separately addressable.
+
+Per-brand catalogs: only the caller's BRAND's devices accept commands. The brand is
+read from the binding of that same Cedar-bound `user_id`, and a device outside the
+brand's `deviceIds` is refused exactly like an unknown one, before anything is
+published (shared/device_catalog.py, "Per-brand catalogs").
 """
 
 import base64
@@ -25,6 +30,7 @@ import logging
 # be a hardcoded DEVICE_COMMANDS table here, which had drifted from the
 # simulator's (it rejected led mode 'solid' and oven mode 'preheat', both of
 # which the UI has always rendered).
+import brands
 import device_catalog
 
 logger = logging.getLogger()
@@ -106,6 +112,33 @@ def _extract_user_sub(event, context):
     return None
 
 
+SKILLS_TABLE_NAME = os.environ.get("SKILLS_TABLE_NAME", "")
+_skills = None
+
+
+def _skills_table():
+    global _skills
+    if _skills is None:
+        _skills = boto3.resource(
+            "dynamodb", region_name=os.environ.get("AWS_REGION", "us-west-2"),
+        ).Table(SKILLS_TABLE_NAME)
+    return _skills
+
+
+def _brand_row(user_sub):
+    """The caller's brand registry row, or None (unbound: the whole catalog).
+
+    Raises when it cannot be decided, and the handler then refuses: fail closed, for
+    the reason at device_catalog.BRAND_SCOPE_UNAVAILABLE. iot-discovery and
+    iot-query carry the same function.
+    """
+    if not SKILLS_TABLE_NAME:
+        raise device_catalog.BrandScopeError("SKILLS_TABLE_NAME is not configured")
+    table = _skills_table()
+    bound = brands.binding(table, user_sub)
+    return device_catalog.brand_row_for(bound, brands.registry(table) if bound else {})
+
+
 def handler(event, context):
     """
     Handle incoming tool invocations from AgentCore Gateway.
@@ -134,6 +167,12 @@ def handler(event, context):
         if not user_sub:
             return {"error": "caller identity missing — cannot determine device owner"}
 
+        try:
+            brand_row = _brand_row(user_sub)
+        except Exception as exc:  # noqa: BLE001 - any failure to decide the scope refuses
+            logger.error("brand catalog unavailable for %s: %s", user_sub, exc)
+            return {"error": device_catalog.BRAND_SCOPE_UNAVAILABLE}
+
         # AgentCore Gateway sends event as a flat map of input properties.
         # `device_id` addresses one specific unit and is what the agent should
         # send; `device_type` is accepted so existing skills and the voice
@@ -146,7 +185,8 @@ def handler(event, context):
         if isinstance(command, str):
             command = json.loads(command)
 
-        device, err = device_catalog.resolve_device(device_id, device_type)
+        # Only the brand's devices resolve; any other is "Unknown device".
+        device, err = device_catalog.resolve_device(device_id, device_type, brand_row)
         if err:
             return {"error": err}
 

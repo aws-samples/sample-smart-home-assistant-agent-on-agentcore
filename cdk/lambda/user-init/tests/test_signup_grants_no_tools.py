@@ -25,7 +25,6 @@ def mod():
     with patch("boto3.resource"), patch("boto3.client") as client:
         import index
     index.table = MagicMock()
-    index.s3_client = MagicMock()
     index._clients_created = [c.args[0] if c.args else c.kwargs.get("service_name")
                               for c in client.call_args_list]
     yield index
@@ -55,12 +54,14 @@ def test_the_trigger_holds_no_policy_client_and_no_cedar_builder(mod):
         assert not hasattr(mod, name), name
 
 
-def test_the_kb_folder_is_still_created(mod, monkeypatch):
+def test_sign_up_creates_no_email_keyed_kb_folder(mod, monkeypatch):
+    """It used to create `<email>/`; an email is not unique across brands, and a
+    user's documents are owned by sub (shared/kb_scopes.py), written on upload."""
     monkeypatch.setattr(mod.brands, "registry", lambda t: {})
-    monkeypatch.setattr(mod, "KB_DOCS_BUCKET", "kb-bucket")
-    mod.handler(_ev(), None)
-    mod.s3_client.put_object.assert_called_once()
-    assert mod.s3_client.put_object.call_args.kwargs["Key"] == "u@x/"
+    assert mod.handler(_ev(), None)["userName"] == "u"
+    assert "s3" not in mod._clients_created
+    for name in ("_create_kb_folder", "s3_client", "KB_DOCS_BUCKET"):
+        assert not hasattr(mod, name), name
 
 
 def test_other_triggers_and_a_missing_sub_do_nothing(mod, monkeypatch):

@@ -151,10 +151,15 @@ def slugify(name: str) -> str:
 # Triggers
 # ---------------------------------------------------------------------------
 
-def _sensor_metrics() -> dict[str, list[str]]:
-    """Metric name -> device ids that report it, from the catalog."""
+def _sensor_metrics(brand_row: dict | None = None) -> dict[str, list[str]]:
+    """Metric name -> device ids that report it, from the catalog.
+
+    Only the brand's sensors with `brand_row` (the brand's registry row; see
+    device_catalog, "Per-brand catalogs"), so a brand without a sensor cannot save a
+    threshold scene that no reading will ever fire.
+    """
     out: dict[str, list[str]] = {}
-    for device in device_catalog.devices():
+    for device in device_catalog.devices(brand_row):
         if not device_catalog.is_readonly(device):
             continue
         for metric in (device.get("capabilities") or {}):
@@ -162,13 +167,17 @@ def _sensor_metrics() -> dict[str, list[str]]:
     return out
 
 
-def validate_trigger(trigger: dict) -> tuple[dict, list[str]]:
+def validate_trigger(trigger: dict,
+                     brand_row: dict | None = None) -> tuple[dict, list[str]]:
     """Normalise a trigger and report which fields were inferred.
 
     Returns `(trigger, auto_inferred)`. `auto_inferred` names the fields this
     function filled in, and is surfaced to the user: a scene that fires at a time
     the user never stated is worse than one that refuses to save, so an inference
     is always reported rather than applied silently.
+
+    `brand_row` limits the devices and sensor metrics a trigger may name to the
+    owner's brand; None (the default) is the whole catalog.
     """
     if not isinstance(trigger, dict):
         raise ScenarioError("trigger must be an object")
@@ -207,7 +216,7 @@ def validate_trigger(trigger: dict) -> tuple[dict, list[str]]:
             raise ScenarioError("a time trigger has no subject; omit it")
 
     elif scene_type == SCENE_DEVICE_STATE:
-        known = device_catalog.device_ids()
+        known = device_catalog.device_ids(brand_row)
         if subject not in known:
             raise ScenarioError(
                 f"subject must be a device id for a device_state trigger. "
@@ -281,7 +290,7 @@ def validate_trigger(trigger: dict) -> tuple[dict, list[str]]:
         out["calculationType"] = CALC_EQUAL
 
     else:  # SCENE_SENSOR
-        metrics = _sensor_metrics()
+        metrics = _sensor_metrics(brand_row)
         if subject not in metrics:
             raise ScenarioError(
                 f"subject must be a sensor metric for a sensor trigger. "
@@ -359,13 +368,18 @@ def describe_trigger(trigger: dict) -> str:
 # Actions
 # ---------------------------------------------------------------------------
 
-def validate_actions(actions) -> tuple[list[dict], list[str]]:
+def validate_actions(actions,
+                     brand_row: dict | None = None) -> tuple[list[dict], list[str]]:
     """Validate device actions against the catalog, returning normalised copies.
 
     Validated at WRITE time as well as at execution time, on purpose. The
     execution path validates because it must; this validates so that a scene the
     user was told was saved cannot turn out to be unrunnable hours later, when
     nobody is watching and there is no one to ask for a correction.
+
+    That is also why `brand_row` (the owner's brand registry row) matters here: an
+    action on a device outside the brand would be saved, then refused as unknown by
+    iot-control at 07:30. None (the default) is the whole catalog.
 
     Values are clamped by `device_catalog.validate_command`, and the CLAMPED
     command is what gets stored — otherwise the stored scene and the executed one
@@ -394,7 +408,8 @@ def validate_actions(actions) -> tuple[list[dict], list[str]]:
                 f"{{\"action\": \"setPower\", \"power\": true}}")
         # resolve_device reports failure as (None, reason) rather than raising.
         device, reason = device_catalog.resolve_device(
-            device_id=device_id or None, device_type=device_type or None)
+            device_id=device_id or None, device_type=device_type or None,
+            brand_row=brand_row)
         if device is None:
             raise ScenarioError(f"deviceActions[{index}]: {reason}")
 
@@ -435,8 +450,13 @@ def _storable(command: dict) -> dict:
 def build_scenario(user_id: str, name: str, trigger: dict, actions,
                    description: str = "", is_template: bool = False,
                    is_active: bool = True, now: str = "",
-                   source: str = SOURCE_AGENT) -> dict:
-    """A validated scenario row. Raises ScenarioError on anything unstorable."""
+                   source: str = SOURCE_AGENT,
+                   brand_row: dict | None = None) -> dict:
+    """A validated scenario row. Raises ScenarioError on anything unstorable.
+
+    `brand_row` is the owner's brand registry row, which limits the scene to that
+    brand's devices; None (the default) is the whole catalog.
+    """
     if not user_id:
         raise ScenarioError("userId is required")
     clean_name = (name or "").strip()
@@ -445,8 +465,8 @@ def build_scenario(user_id: str, name: str, trigger: dict, actions,
     if len(clean_name) > MAX_NAME_LEN:
         raise ScenarioError(f"name must be at most {MAX_NAME_LEN} characters")
 
-    norm_trigger, auto = validate_trigger(trigger)
-    norm_actions, warnings = validate_actions(actions)
+    norm_trigger, auto = validate_trigger(trigger, brand_row=brand_row)
+    norm_actions, warnings = validate_actions(actions, brand_row=brand_row)
 
     scenario_id = slugify(clean_name)
     key = template_key(scenario_id) if is_template else strategy_key(scenario_id)

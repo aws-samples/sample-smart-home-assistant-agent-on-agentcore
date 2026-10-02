@@ -43,9 +43,15 @@ import user_keys
 # names every configurable object is stored under. Both copied from shared/.
 import brands
 import config_layers
+# Knowledge-base scopes: the key and sidecar of an upload, which must match the
+# filter the kb-query Lambda retrieves with. Byte-identical copy of shared/kb_scopes.py.
+import kb_scopes
 # Tool grants per layer -> the Cedar permit/forbid per tool. Byte-identical copy of
 # shared/tool_grants.py, which the deploy back-fill and the layer migration use too.
 import tool_grants
+# Brand quota/budget fields -> the gateways' rate limits. Byte-identical copy of
+# shared/brand_quotas.py (shared/tests/test_brand_quotas_parity.py).
+import brand_quotas
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -1334,19 +1340,360 @@ def list_brands(event):
             logger.warning("brand registry row %r is not a valid brand id; not listed",
                            brand_id)
             continue
-        row = registry[brand_id]
-        entry = {
-            "id": brand_id,
-            "displayName": row.get("displayName") or brand_id,
-            "login": row.get("login") or ("oidc" if row.get("idpName") else "password"),
-            "color": row.get("color") or "",
-            "appClientIds": sorted(str(c) for c in row.get("appClientIds") or []),
-            "scope": scope,
-        }
-        if row.get("idpName"):
-            entry["idpName"] = row["idpName"]
-        out.append(entry)
-    return response(200, {"brands": out, "defaultBrand": brands.DEFAULT_BRAND})
+        out.append(_brand_entry(brand_id, registry[brand_id]))
+    return response(200, {"brands": out, "defaultBrand": brands.DEFAULT_BRAND,
+                          # The catalog a brand's `deviceIds` picks from, for the
+                          # Brands page's Devices tab. Here rather than on a route of
+                          # its own: the admin Lambda's resource policy is near its
+                          # cap, and the catalog is a dozen rows.
+                          "deviceCatalog": _device_catalog_summary()})
+
+
+def _device_catalog_summary() -> list[dict]:
+    """[{deviceId, deviceType, room, displayName}] for the whole catalog, or []."""
+    try:
+        import device_catalog
+        return [{"deviceId": d["deviceId"], "deviceType": d.get("deviceType", ""),
+                 "room": d.get("room", ""), "displayName": d.get("displayName") or {}}
+                for d in device_catalog.devices()]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("device catalog unreadable: %s", exc)
+        return []
+
+
+# ---------------------------------------------------------------------------
+# PUT /brands — a brand's data fields, and the gateway rate limits they imply
+# ---------------------------------------------------------------------------
+
+# Total time one PUT may spend waiting for rate limits to reach ACTIVE. API Gateway's
+# integration timeout is a hard 29s; this leaves room for the registry write and the
+# response.
+RATE_LIMIT_POLL_SECONDS = 20
+RATE_LIMIT_POLL_INTERVAL = 1.0
+_a2a_gateway_id_cache: dict = {"id": ""}
+
+
+def _a2a_gateway_id() -> str:
+    """The A2A gateway's id, found by NAME (`smarthome-a2a-gw`), or "".
+
+    There is no env var for it on purpose, for the reason `_a2a_gateway_url` gives:
+    this Lambda's script-patched env is wiped whenever a cdk deploy changes the
+    declared environment. ListGateways needs `bedrock-agentcore:ListGateways`, which
+    the CDK stack grants for exactly this lookup. Cached per container once found.
+    """
+    if _a2a_gateway_id_cache["id"]:
+        return _a2a_gateway_id_cache["id"]
+    for page in agentcore_control.get_paginator("list_gateways").paginate():
+        for gw in page.get("items", []):
+            if gw.get("name") == A2A_GATEWAY_NAME and gw.get("gatewayId"):
+                _a2a_gateway_id_cache["id"] = gw["gatewayId"]
+                return gw["gatewayId"]
+    return ""
+
+
+def _rate_limit_gateways() -> tuple[list[tuple[str, str]], list[dict]]:
+    """[(label, gatewayId)] to apply the brand rate limits to, and the failures.
+
+    Both gateways carry the end user's idToken, so both can key on its `brand`
+    claim: the tool gateway (MCP tools, Cedar) and the A2A gateway (sub-agents).
+    A gateway that cannot be found is a failure, not a skip: a quota enforced on one
+    door and not the other is not the quota the admin set.
+    """
+    found, failed = [], []
+    if GATEWAY_ID:
+        found.append(("tools", GATEWAY_ID))
+    else:
+        failed.append({"gateway": "tools", "reason":
+                       "GATEWAY_ID is not configured on the admin Lambda (re-run "
+                       "scripts/setup-agentcore.py, which sets it)"})
+    try:
+        a2a_id = _a2a_gateway_id()
+    except Exception as exc:  # noqa: BLE001
+        a2a_id = ""
+        failed.append({"gateway": "a2a", "reason": f"could not list gateways: {exc}"})
+    else:
+        if a2a_id:
+            found.append(("a2a", a2a_id))
+        else:
+            failed.append({"gateway": "a2a", "reason":
+                           f"no gateway named {A2A_GATEWAY_NAME!r} in this account"})
+    return found, failed
+
+
+def _client_error_reason(exc: Exception) -> str:
+    err = (getattr(exc, "response", None) or {}).get("Error") or {}
+    if err:
+        return f"{err.get('Code', type(exc).__name__)}: {err.get('Message', '')}".strip()
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _list_rate_limits(gateway_id: str) -> list[dict]:
+    out, token = [], None
+    while True:
+        kwargs = {"gatewayIdentifier": gateway_id, "maxResults": 100}
+        if token:
+            kwargs["nextToken"] = token
+        page = agentcore_control.list_gateway_rate_limits(**kwargs)
+        out.extend(page.get("rateLimits") or [])
+        token = page.get("nextToken")
+        if not token:
+            return out
+
+
+def _apply_brand_rate_limits(registry: dict) -> dict:
+    """Converge both gateways on the rate limits `registry` implies.
+
+    Idempotent and whole: every call derives BOTH limits from the full registry and
+    creates, updates or deletes to match, so a save also repairs whatever an earlier
+    failed save left behind. Rate limits with other ids are never touched.
+
+    Writes are issued on every gateway first and polled after, so the two gateways
+    wait in parallel inside one budget. The service has no *_FAILED status for a rate
+    limit: a failure is an API error, or a limit still not ACTIVE when the budget
+    runs out (it may yet converge; saving again re-checks).
+
+    Returns {"ok", "gateways": [{gateway, gatewayId, rateLimits: [{rateLimitId,
+    action, status}]}], "failed": [{gateway, rateLimitId?, reason}]}.
+    """
+    targets, failed = _rate_limit_gateways()
+    desired = brand_quotas.desired_rate_limits(registry)
+    report, pending = [], []
+    for label, gateway_id in targets:
+        gw = {"gateway": label, "gatewayId": gateway_id, "rateLimits": []}
+        report.append(gw)
+        try:
+            steps = brand_quotas.plan(desired, _list_rate_limits(gateway_id))
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"gateway": label, "reason": _client_error_reason(exc)})
+            continue
+        for step in steps:
+            rid, spec, action = step["rateLimitId"], step["spec"], step["action"]
+            row = {"rateLimitId": rid, "action": action, "status": ""}
+            gw["rateLimits"].append(row)
+            try:
+                if action == "create":
+                    agentcore_control.create_gateway_rate_limit(
+                        gatewayIdentifier=gateway_id, rateLimitId=rid,
+                        description=spec["description"],
+                        dimensionKeys=spec["dimensionKeys"], entries=spec["entries"])
+                elif action == "update":
+                    agentcore_control.update_gateway_rate_limit(
+                        gatewayIdentifier=gateway_id, rateLimitId=rid,
+                        description=spec["description"], entries=spec["entries"])
+                elif action == "delete":
+                    agentcore_control.delete_gateway_rate_limit(
+                        gatewayIdentifier=gateway_id, rateLimitId=rid)
+                elif action == "conflict":
+                    row["status"] = "CONFLICT"
+                    failed.append({"gateway": label, "rateLimitId": rid,
+                                   "reason": step["reason"]})
+                    continue
+                elif action == "absent":
+                    row["status"] = "ABSENT"
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                row["status"] = "ERROR"
+                failed.append({"gateway": label, "rateLimitId": rid,
+                               "reason": _client_error_reason(exc)})
+                continue
+            pending.append((label, gateway_id, row))
+
+    deadline = time.time() + RATE_LIMIT_POLL_SECONDS
+    while pending:
+        still = []
+        for label, gateway_id, row in pending:
+            try:
+                got = agentcore_control.get_gateway_rate_limit(
+                    gatewayIdentifier=gateway_id, rateLimitId=row["rateLimitId"])
+                status = got.get("status", "")
+            except Exception as exc:  # noqa: BLE001
+                code = ((getattr(exc, "response", None) or {}).get("Error") or {}).get("Code")
+                if row["action"] == "delete" and code == "ResourceNotFoundException":
+                    row["status"] = "DELETED"
+                    continue
+                row["status"] = "ERROR"
+                failed.append({"gateway": label, "rateLimitId": row["rateLimitId"],
+                               "reason": _client_error_reason(exc)})
+                continue
+            row["status"] = status
+            if status != "ACTIVE":
+                still.append((label, gateway_id, row))
+        pending = still
+        if pending:
+            if time.time() >= deadline:
+                for label, _gid, row in pending:
+                    failed.append({"gateway": label, "rateLimitId": row["rateLimitId"],
+                                   "reason": f"still {row['status'] or 'pending'} after "
+                                             f"{RATE_LIMIT_POLL_SECONDS}s; it may yet "
+                                             f"converge, save again to re-check"})
+                break
+            time.sleep(RATE_LIMIT_POLL_INTERVAL)
+    return {"ok": not failed, "gateways": report, "failed": failed}
+
+
+_BRAND_FIELDS = ("quota", brand_quotas.BUDGET_FIELD, "deviceIds")
+
+
+def _validate_device_ids(value) -> list[str] | None:
+    """`deviceIds` from a body -> the sorted list to store, or None to remove it.
+
+    None removes the restriction (the whole catalog). `[]` is kept: a brand with
+    no devices, which device_catalog.brand_device_ids reads as exactly that.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(d, str) for d in value):
+        raise brand_quotas.QuotaError("deviceIds must be a list of device ids or null")
+    import device_catalog
+    known = set(device_catalog.device_ids())
+    unknown = sorted(set(value) - known)
+    if unknown:
+        raise brand_quotas.QuotaError(f"unknown device id(s) {unknown}; "
+                                      f"the catalog has {sorted(known)}")
+    return sorted(set(value))
+
+
+def update_brand(event):
+    """PUT /brands — set a brand's quota, monthly token budget and device subset.
+
+    Body `{id, quota?, tokenBudgetMonthly?, deviceIds?}`. Only the fields PRESENT
+    are changed; a present `null` removes that field (no quota, no budget, the whole
+    catalog). `quota` is replaced whole when given (validate_quota).
+
+    The registry row is written first, then, when `quota` was given, both gateways'
+    rate limits are reconciled from the WHOLE registry (`_apply_brand_rate_limits`).
+    Registry first because the limits are derived from it: a failed apply leaves the
+    row saying what the admin asked for and the next save converges the gateways,
+    whereas applying first and then failing the write would enforce a quota that no
+    row records. A failed apply is a 409 `{error, saved: true, failed: [...]}`,
+    never a 200 (the console must not report a quota as enforced when it is not).
+
+    200 `{brand: <the GET /brands entry>, rateLimits?: <apply report>}`.
+    """
+    try:
+        body = json.loads(event.get("body") or "{}")
+    except ValueError:
+        return response(400, {"error": "body must be JSON"})
+    if not isinstance(body, dict):
+        return response(400, {"error": "body must be a JSON object"})
+    brand_id = str(body.get("id") or "").strip()
+    if not config_layers.valid_brand_id(brand_id):
+        return response(400, {"error": f"{brand_id!r} is not a brand id (1-32 lower-case "
+                                       f"letters, digits and hyphens)"})
+    unknown = sorted(set(body) - {"id", *_BRAND_FIELDS})
+    if unknown:
+        return response(400, {"error": f"unknown field(s) {unknown}; PUT /brands sets "
+                                       f"{list(_BRAND_FIELDS)}"})
+    given = [f for f in _BRAND_FIELDS if f in body]
+    if not given:
+        return response(400, {"error": f"nothing to change; give one of {list(_BRAND_FIELDS)}"})
+    try:
+        if not user_keys.known_brand(table, brand_id):
+            return response(400, {"error": f"no active brand {brand_id!r} in the brand registry"})
+    except user_keys.UserKeyError as exc:
+        return response(exc.status, {"error": type(exc).__name__, "message": str(exc)})
+
+    values = {}
+    try:
+        if "quota" in body:
+            values["quota"] = brand_quotas.validate_quota(body["quota"])
+        if brand_quotas.BUDGET_FIELD in body:
+            values[brand_quotas.BUDGET_FIELD] = brand_quotas.validate_budget(
+                body[brand_quotas.BUDGET_FIELD])
+        if "deviceIds" in body:
+            values["deviceIds"] = _validate_device_ids(body["deviceIds"])
+    except brand_quotas.QuotaError as exc:
+        return response(400, {"error": str(exc)})
+
+    sets, removes, names, vals = [], [], {}, {}
+    for i, (field, value) in enumerate(values.items()):
+        names[f"#f{i}"] = field
+        if value is None:
+            removes.append(f"#f{i}")
+        else:
+            sets.append(f"#f{i} = :v{i}")
+            vals[f":v{i}"] = value
+    names["#u"] = "updatedBy"
+    names["#t"] = "updatedAt"
+    sets += ["#u = :by", "#t = :at"]
+    vals[":by"] = _caller_id(event)
+    vals[":at"] = now_iso()
+    expression = "SET " + ", ".join(sets) + (" REMOVE " + ", ".join(removes) if removes else "")
+    try:
+        new_row = table.update_item(
+            Key={"userId": brands.REGISTRY_USER_ID, "skillName": brand_id},
+            UpdateExpression=expression,
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=vals,
+            # Never create a registry row: a brand is made by setup-brands.py, with
+            # its app clients and IdP. This only edits one that exists.
+            ConditionExpression="attribute_exists(userId)",
+            ReturnValues="ALL_NEW",
+        ).get("Attributes") or {}
+    except Exception as exc:  # noqa: BLE001
+        code = ((getattr(exc, "response", None) or {}).get("Error") or {}).get("Code")
+        if code == "ConditionalCheckFailedException":
+            return response(400, {"error": f"no brand {brand_id!r} in the brand registry"})
+        logger.exception("brand registry write failed")
+        return response(503, {"error": "BrandRegistryUnavailable",
+                              "message": _client_error_reason(exc)})
+
+    # The rest of the registry, with this row as just written. Not a fresh read
+    # alone: a query straight after the write may not see it yet.
+    try:
+        registry = dict(brands.registry(table, refresh=True))
+    except Exception as exc:  # noqa: BLE001
+        return response(409, {"error": "saved, but the registry could not be re-read to "
+                                       "apply the rate limits; save again",
+                              "saved": True,
+                              "failed": [{"gateway": "*", "reason": _client_error_reason(exc)}]})
+    if (new_row.get("status") or "active") == "active":
+        registry[brand_id] = new_row
+    else:
+        registry.pop(brand_id, None)
+
+    entry = _brand_entry(brand_id, new_row)
+    if "quota" not in values:
+        return response(200, {"brand": entry})
+    try:
+        applied = _apply_brand_rate_limits(registry)
+    except brand_quotas.QuotaError as exc:
+        return response(409, {"error": str(exc), "saved": True,
+                              "failed": [{"gateway": "*", "reason": str(exc)}]})
+    if not applied["ok"]:
+        return response(409, {
+            "error": "saved, but the gateway rate limits did not all apply",
+            "saved": True, "brand": entry, "rateLimits": applied,
+            "failed": applied["failed"]})
+    return response(200, {"brand": entry, "rateLimits": applied})
+
+
+def _brand_entry(brand_id: str, row: dict) -> dict:
+    """The GET /brands entry for one registry row; PUT /brands answers with it too.
+
+    The data fields PUT /brands edits are OMITTED when the row has none, because
+    absent has a meaning of its own: no quota, no budget, the whole device catalog.
+    A `null` or `[]` here would say something else (`[]` is a brand with no devices).
+    """
+    entry = {
+        "id": brand_id,
+        "displayName": row.get("displayName") or brand_id,
+        "login": row.get("login") or ("oidc" if row.get("idpName") else "password"),
+        "color": row.get("color") or "",
+        "appClientIds": sorted(str(c) for c in row.get("appClientIds") or []),
+        "scope": config_layers.brand_scope(brand_id),
+    }
+    if row.get("idpName"):
+        entry["idpName"] = row["idpName"]
+    quota = brand_quotas.quota_of(row)
+    if quota:
+        entry["quota"] = quota
+    budget = brand_quotas.budget_of(row)
+    if budget is not None:
+        entry["tokenBudgetMonthly"] = budget
+    if isinstance(row.get("deviceIds"), (list, tuple, set)):
+        entry["deviceIds"] = sorted(str(d) for d in row["deviceIds"])
+    return entry
 
 
 # Curated list of Strands SDK + AgentCore built-in tools we expose to admins
@@ -3399,8 +3746,108 @@ def _get_kb_config():
 
 
 
+# Knowledge-base documents are grouped by the scopes of kb_scopes.py: platform/<file>,
+# brands/<id>/<file>, users/<sub>/<file>, each with a sidecar the retrieval filter
+# matches. Anything else in the bucket is LEGACY, written before scopes knew brands:
+# `__shared__/<file>` and `<email>/<file>`, whose sidecars say `scope=__shared__` or
+# `scope=<email>`, which no caller's filter matches any more. They are still listed,
+# as scope "legacy", so an admin can see what scripts/migrate-kb-docs-to-scopes.py has
+# not moved yet (an email several users share, say) and delete it.
+KB_LEGACY_SCOPE = "legacy"
+
+
+def _kb_objects(prefix: str = "") -> list:
+    """Every object under `prefix`. Paginated: one listing stops at 1000 keys, and a
+    count or a list cut off there would quietly under-report the bucket."""
+    objects, kwargs = [], {"Bucket": KB_DOCS_BUCKET, "Prefix": prefix}
+    while True:
+        resp = s3_client.list_objects_v2(**kwargs)
+        objects.extend(resp.get("Contents", []))
+        if not resp.get("IsTruncated") or not resp.get("NextContinuationToken"):
+            return objects
+        kwargs["ContinuationToken"] = resp["NextContinuationToken"]
+
+
+def _kb_document(key) -> tuple | None:
+    """(scope description, document name) for a document key, else None.
+
+    None for a sidecar, a folder marker, and a key with an empty or `..` segment:
+    none of those is a document an admin uploads or deletes.
+    """
+    if not isinstance(key, str) or not key or key.startswith("/") or key.endswith("/"):
+        return None
+    if key.endswith(kb_scopes.METADATA_SUFFIX) or ".." in key.split("/"):
+        return None
+    found = kb_scopes.of_key(key)
+    if found:
+        scope, name = found
+        return scope.attributes(), name
+    head, sep, rest = key.partition("/")
+    if not sep:
+        return {"scope": KB_LEGACY_SCOPE, "prefix": ""}, key
+    return {"scope": KB_LEGACY_SCOPE, "prefix": head}, rest
+
+
+def _kb_add_owner_emails(entries: list) -> None:
+    """Add `ownerEmail` beside each user scope's `owner`, for display only.
+
+    One directory read per distinct owner. The owner stays the sub: an email can
+    name users of two brands, and is never what a document is stored under.
+    """
+    owners = sorted({e["owner"] for e in entries if e.get("owner")})
+    emails = {sub: user_keys.email_for_sub(cognito_client, COGNITO_USER_POOL_ID, sub)
+              for sub in owners}
+    for e in entries:
+        if e.get("owner"):
+            e["ownerEmail"] = emails.get(e["owner"], "")
+
+
+def _kb_scope_from_request(token, *, for_upload: bool):
+    """A wire scope from the console -> (kb_scopes.Scope, None) or (None, error response).
+
+    `platform`; `brand:<id>`, which for an upload must be an active brand in the
+    registry (a listing also takes the id of a brand since removed, so its documents
+    can still be found and deleted); `user:<sub or email>`, resolved through
+    user_keys to the one sub it names (an email several users share is a 409, an
+    email nobody has a 404). Anything else, including the legacy `__shared__` and a
+    bare email, is a 400.
+    """
+    try:
+        kind, value = kb_scopes.parse_token(token)
+    except ValueError as exc:
+        return None, response(400, {"error": str(exc)})
+    try:
+        if kind == kb_scopes.BRAND:
+            if for_upload and not user_keys.known_brand(table, value):
+                return None, response(400, {
+                    "error": f"no active brand {value!r} in the brand registry"})
+            return kb_scopes.Scope(kb_scopes.BRAND, brand=value), None
+        if kind == kb_scopes.USER:
+            resolved = _resolve_user(value)
+            if user_keys.is_scope(resolved.key) or not kb_scopes.valid_owner(resolved.key):
+                return None, response(400, {
+                    "error": f"{value!r} does not name a user: user:<sub or email>"})
+            return kb_scopes.Scope(kb_scopes.USER, owner=resolved.key), None
+    except user_keys.UserKeyError as exc:
+        return None, response(exc.status, {"error": str(exc), "reason": type(exc).__name__})
+    return kb_scopes.Scope(kb_scopes.PLATFORM), None
+
+
+def _kb_scope_order(entry: dict) -> tuple:
+    rank = {kb_scopes.PLATFORM: 0, kb_scopes.BRAND: 1, kb_scopes.USER: 2}
+    return (rank.get(entry.get("scope"), 3), entry.get("brand", ""),
+            entry.get("ownerEmail") or entry.get("owner", ""), entry.get("prefix", ""))
+
+
 def get_kb_status(_event):
-    """GET /knowledge-bases — return KB status and document counts per scope."""
+    """GET /knowledge-bases: KB status, and document counts per scope.
+
+    `scopes` is one entry per scope that holds documents, as
+    `{scope, brand?, owner?, ownerEmail?, documentCount}` (legacy ones as
+    `{scope: "legacy", prefix, documentCount}`), platform first, then brands, users,
+    legacy. A scope with no documents is not listed; the console adds the empty ones
+    an admin can upload to from the brand registry and the user list.
+    """
     kb_id, ds_id = _get_kb_config()
 
     result = {
@@ -3418,19 +3865,20 @@ def get_kb_status(_event):
         except Exception as e:
             result["status"] = f"ERROR: {str(e)}"
 
-    # List scopes (top-level prefixes in KB docs bucket)
     if KB_DOCS_BUCKET:
         try:
-            resp = s3_client.list_objects_v2(Bucket=KB_DOCS_BUCKET, Delimiter="/")
-            for prefix in resp.get("CommonPrefixes", []):
-                scope = prefix["Prefix"].rstrip("/")
-                # Count files in this scope (exclude .metadata.json files)
-                scope_resp = s3_client.list_objects_v2(Bucket=KB_DOCS_BUCKET, Prefix=f"{scope}/")
-                doc_count = sum(
-                    1 for obj in scope_resp.get("Contents", [])
-                    if not obj["Key"].endswith(".metadata.json")
-                )
-                result["scopes"].append({"scope": scope, "documentCount": doc_count})
+            groups: dict = {}
+            for obj in _kb_objects():
+                found = _kb_document(obj["Key"])
+                if not found:
+                    continue
+                desc = found[0]
+                group = groups.setdefault(tuple(sorted(desc.items())),
+                                          {**desc, "documentCount": 0})
+                group["documentCount"] += 1
+            scopes = list(groups.values())
+            _kb_add_owner_emails(scopes)
+            result["scopes"] = sorted(scopes, key=_kb_scope_order)
         except Exception as e:
             logger.warning(f"Failed to list KB scopes: {e}")
 
@@ -3438,96 +3886,112 @@ def get_kb_status(_event):
 
 
 def list_kb_documents(event):
-    """GET /knowledge-bases/documents?scope=__shared__ — list documents in a scope."""
+    """GET /knowledge-bases?action=documents[&scope=...]: documents, each with its scope.
+
+    `scope` is `all` (the default: every document, legacy ones included), `legacy`,
+    or one wire scope (`platform`, `brand:<id>`, `user:<sub or email>`). Each document
+    carries its own `{scope, brand?, owner?, ownerEmail?}`, so the console shows
+    whose a document is even in the `all` view.
+    """
     if not KB_DOCS_BUCKET:
         return response(500, {"error": "KB_DOCS_BUCKET not configured"})
 
     params = event.get("queryStringParameters") or {}
-    scope = params.get("scope", "__shared__")
+    token = (params.get("scope") or "all").strip()
+    prefix = ""
+    if token not in ("all", KB_LEGACY_SCOPE):
+        scope, error = _kb_scope_from_request(token, for_upload=False)
+        if error:
+            return error
+        token, prefix = scope.token(), scope.prefix
 
-    prefix = f"{scope}/"
-    resp = s3_client.list_objects_v2(Bucket=KB_DOCS_BUCKET, Prefix=prefix)
-
-    files = []
-    for obj in resp.get("Contents", []):
-        key = obj["Key"]
-        # Skip metadata sidecar files
-        if key.endswith(".metadata.json"):
+    documents = []
+    for obj in _kb_objects(prefix):
+        found = _kb_document(obj["Key"])
+        if not found:
             continue
-        relative = key[len(prefix):]
-        if not relative:
+        desc, name = found
+        if token == KB_LEGACY_SCOPE and desc["scope"] != KB_LEGACY_SCOPE:
             continue
-        files.append({
-            "name": relative,
-            "key": key,
+        documents.append({
+            "name": name,
+            "key": obj["Key"],
             "size": obj["Size"],
             "lastModified": obj["LastModified"].isoformat(),
+            **desc,
         })
-
-    return response(200, {"scope": scope, "documents": files})
+    _kb_add_owner_emails(documents)
+    documents.sort(key=lambda d: (_kb_scope_order(d), d["name"]))
+    return response(200, {"scope": token, "documents": documents})
 
 
 def get_kb_upload_url(event):
-    """POST /knowledge-bases/documents/upload-url — get presigned PUT URL and create metadata sidecar."""
+    """POST /knowledge-bases {action: upload-url, scope, filename, contentType}.
+
+    Writes the document's sidecar and returns a presigned PUT URL for the document.
+    `scope` is REQUIRED (see `_kb_scope_from_request`). It used to default to
+    `__shared__`, and any string was taken as a scope, so a typo or a forgotten field
+    published a document to every user, or to a scope no filter matches. The key
+    and the sidecar both come from kb_scopes, the module the kb-query Lambda builds
+    its retrieval filter from, so what is written here is what is matched there.
+    """
     if not KB_DOCS_BUCKET:
         return response(500, {"error": "KB_DOCS_BUCKET not configured"})
 
     body = json.loads(event.get("body") or "{}")
-    scope = body.get("scope", "__shared__")
     filename = body.get("filename", "")
+    if not kb_scopes.valid_filename(filename):
+        return response(400, {"error": "Invalid filename: one path segment, not a "
+                                       "*.metadata.json name"})
+    scope, error = _kb_scope_from_request(body.get("scope"), for_upload=True)
+    if error:
+        return error
 
-    if not filename or "/" in filename or "\\" in filename:
-        return response(400, {"error": "Invalid filename"})
+    key = scope.key(filename)
+    content_type = body.get("contentType") or "application/octet-stream"
+    if not isinstance(content_type, str):
+        return response(400, {"error": "contentType must be a string"})
 
-    key = f"{scope}/{filename}"
-    content_type = body.get("contentType", "application/octet-stream")
-
-    # Generate presigned upload URL
+    # The sidecar first: a document that lands without one has no `scope` and is
+    # retrievable by nobody, which an admin would discover only by asking for it.
+    s3_client.put_object(
+        Bucket=KB_DOCS_BUCKET,
+        Key=kb_scopes.sidecar_key(key),
+        Body=json.dumps(scope.sidecar()),
+        ContentType="application/json",
+    )
     url = s3_client.generate_presigned_url(
         "put_object",
         Params={"Bucket": KB_DOCS_BUCKET, "Key": key, "ContentType": content_type},
         ExpiresIn=900,
     )
-
-    # Pre-create metadata sidecar file (Bedrock KB expects simple key-value pairs)
-    metadata_key = f"{key}.metadata.json"
-    metadata_content = {
-        "metadataAttributes": {
-            "scope": scope,
-        }
-    }
-    s3_client.put_object(
-        Bucket=KB_DOCS_BUCKET,
-        Key=metadata_key,
-        Body=json.dumps(metadata_content),
-        ContentType="application/json",
-    )
-
-    return response(200, {"uploadUrl": url, "key": key})
+    described = scope.attributes()
+    _kb_add_owner_emails([described])
+    return response(200, {"uploadUrl": url, "key": key, **described})
 
 
 def delete_kb_document(event):
-    """POST /knowledge-bases/documents/delete — delete a document and its metadata sidecar."""
+    """POST /knowledge-bases {action: delete, key}: delete one document and its sidecar.
+
+    `key` must name a document: not a sidecar (deleting only that would leave the
+    document unscoped, retrievable by nobody and listed as if it were fine), not a
+    folder marker, no `..` segment. Its scope does not matter, so a legacy document
+    the migration left behind can be removed too.
+    """
     if not KB_DOCS_BUCKET:
         return response(500, {"error": "KB_DOCS_BUCKET not configured"})
 
     body = json.loads(event.get("body") or "{}")
     key = body.get("key", "")
-
-    if not key:
-        return response(400, {"error": "key is required"})
-
-    # Delete the document and its metadata sidecar
-    objects_to_delete = [{"Key": key}]
-    metadata_key = f"{key}.metadata.json"
-    objects_to_delete.append({"Key": metadata_key})
+    found = _kb_document(key)
+    if not found:
+        return response(400, {"error": "key must name a document (not a sidecar or a folder)"})
 
     s3_client.delete_objects(
         Bucket=KB_DOCS_BUCKET,
-        Delete={"Objects": objects_to_delete},
+        Delete={"Objects": [{"Key": key}, {"Key": kb_scopes.sidecar_key(key)}]},
     )
-
-    return response(200, {"message": f"Document '{key}' deleted"})
+    return response(200, {"message": f"Document '{key}' deleted", "key": key, **found[0]})
 
 
 def start_kb_sync(event):
@@ -5067,6 +5531,17 @@ def import_scenarios(event):
     if len(scenes) > 50:
         return response(400, {"error": "at most 50 scenes per import"})
 
+    # The owner's brand bounds which devices a scene may name, by the same rule
+    # iot-control applies when it runs one: a scene that names another brand's
+    # appliance would import fine and fail every time it fires.
+    import device_catalog
+    try:
+        bound = brands.binding(table, owner)
+        brand_row = device_catalog.brand_row_for(
+            bound, brands.registry(table) if bound else {})
+    except device_catalog.BrandScopeError as exc:
+        return response(409, {"error": f"cannot scope scenes to the owner's brand: {exc}"})
+
     now = datetime.now(timezone.utc).isoformat()
     scenarios_table = _scenarios_table()
     created, failed = [], []
@@ -5087,6 +5562,7 @@ def import_scenarios(event):
                 is_active=scene.get("isActive", True),
                 now=now,
                 source="import",
+                brand_row=brand_row,
             )
         except sc.ScenarioError as exc:
             failed.append({"index": index, "name": scene.get("name", ""),
@@ -5236,14 +5712,29 @@ def handle_submit_feedback(event):
     query, and embeds `turnId` so re-voting the same turn overwrites rather than
     double-counting. A user who changes their mind must not move the average
     twice.
+
+    WHOSE vote it is comes from the verified token, not the body. The row is keyed
+    by the caller's `sub` and records their `brand` (the claim, else their binding),
+    which is what the dashboard's per-brand satisfaction reads. The body's `userId`
+    is ignored for an ordinary user, the way the agent ignores it: the chatbot sends
+    whatever identifier it has, and a value that does not name the caller is logged
+    and dropped rather than honoured. Keyed by email, two brands' users with one
+    email would have shared a row.
+
+    The one exception is an admin attributing a vote to SOMEONE ELSE, which is how
+    the simulator (scripts/sim) files its personas' votes. Even then the named user
+    is resolved through the directory to exactly one sub (an email several users
+    share is a 409, never a guess), and the brand is that user's binding.
     """
     body = json.loads(event.get("body") or "{}")
-    user_id = (body.get("userId") or "").strip()
-    if not user_id:
-        return response(400, {"error": "userId required"})
-    guard = _require_self_or_admin(event, user_id)
-    if guard:
-        return guard
+    caller_sub = _caller_sub(event)
+    if not caller_sub:
+        return response(401, {"error": "a verified caller is required to vote"})
+    named = str(body.get("userId") or "").strip()
+    on_behalf = bool(named) and not _is_self(event, named)
+    if on_behalf and not check_admin(event):
+        logger.warning("feedback: ignoring a body userId that does not name the caller")
+        on_behalf = False
 
     vote = (body.get("vote") or "").strip()
     if vote not in VALID_FEEDBACK_VOTES:
@@ -5262,6 +5753,20 @@ def handle_submit_feedback(event):
     if not turn_id:
         return response(400, {"error": "turnId required"})
     session_id = (body.get("sessionId") or "").strip()
+
+    if on_behalf:
+        try:
+            resolved = _resolve_user(named)
+        except user_keys.UserKeyError as exc:
+            return response(exc.status, {"error": type(exc).__name__, "message": str(exc)})
+        if user_keys.layer(resolved.key) != "user":
+            return response(400, {"error": f"{named!r} is a configuration scope, not a user"})
+        user_id = resolved.key
+        brand = _bound_brand(user_id)
+    else:
+        user_id = caller_sub
+        claimed = str(_claims(event).get("brand") or "").strip()
+        brand = claimed if config_layers.valid_brand_id(claimed) else _bound_brand(user_id)
 
     reason = (body.get("reason") or "").strip()[:MAX_FEEDBACK_REASON_CHARS]
     turn_prompt = (body.get("turnPrompt") or "").strip()[:MAX_FEEDBACK_PROMPT_CHARS]
@@ -5306,11 +5811,36 @@ def handle_submit_feedback(event):
         item["turnPrompt"] = turn_prompt
     if agent_dim:
         item["agentDim"] = agent_dim
+    if brand:
+        # Left off when unknown rather than stored as "": the dashboard then falls
+        # back to the binding, which a "" would short-circuit.
+        item["brand"] = brand
 
     _feedback_table().put_item(Item=item)
-    logger.info("feedback recorded user=%s vote=%s source=%s agents=%s",
-                user_id[:12], vote, source, agent_dim)
+    logger.info("feedback recorded user=%s brand=%s vote=%s source=%s agents=%s",
+                user_id[:12], brand or "-", vote, source, agent_dim)
     return response(200, {"ok": True, "feedbackKey": item["feedbackKey"]})
+
+
+def _claims(event) -> dict:
+    """The verified idToken claims API Gateway's Cognito authorizer passed on."""
+    return ((event.get("requestContext") or {}).get("authorizer") or {}).get("claims") or {}
+
+
+def _bound_brand(sub: str) -> str:
+    """The brand `sub` is bound to (brands.py), or "" when unbound or unreadable.
+
+    "" rather than an error: a vote or a span is still worth recording when the
+    brand cannot be read, and an unattributed row is visible as such.
+    """
+    if not sub:
+        return ""
+    try:
+        bound = brands.binding(table, sub) or ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("brand binding unreadable for %s: %s", sub[:12], exc)
+        return ""
+    return bound if config_layers.valid_brand_id(bound) else ""
 
 
 def _live_session_owner(event, user_id: str) -> str:
@@ -5490,6 +6020,8 @@ def _dispatch(event, context):
 
     if resource == "/brands" and method == "GET":
         return list_brands(event)
+    if resource == "/brands" and method == "PUT":
+        return update_brand(event)
 
     # User & tool permission routes
     if resource == "/users" and method == "GET":

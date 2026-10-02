@@ -165,11 +165,12 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 | Discover | **Integration Registry** | 工具集成概览 + 从 AWS Agent Registry 读取记录：**A2A Agent** 子页读已批准记录（显示名称/端点/能力/发布者），**Skills** 子页读全部已注册技能（含 DRAFT / 待审批 / 已驳回，状态列区分） |
 | **Build** | **Models** | 设置全局默认 LLM 模型；按用户覆盖文字模型与视觉模型。清单由 `ListFoundationModels` + `ListInferenceProfiles` **实时拉取**（本部署 88 个），不再硬编码 |
 | Build | **Skills** | 编辑/删除技能（完整 [Agent Skills 规范](https://agentskills.io/specification) 字段）；技能目录文件管理（S3 预签名 URL）；全局 + 按用户覆盖。**新技能只能从 AWS Agent Registry 导入已批准记录** —— 控制台不再本地创建技能，统一由 Registry 注册与审批 |
-| Build | **Prompt** | 编辑文字/语音 agent 的 system prompt（全局默认 + 按用户追加），运行时叠加拼接 |
+| Build | **Prompt** | 编辑文字/语音 agent 与各子 Agent 的 system prompt（平台默认 + 品牌人设 + 按用户追加，范围可选品牌），运行时叠加拼接；追加层永远不会替换出厂 prompt |
 | Build | **Tool Policy** | 按用户配置可调用的工具（Cedar 策略）；内置工具与 Gateway 工具并列并用 Badge 区分；ENFORCE / LOG_ONLY 切换。每个 Gateway 工具旁列出**谁在用它** —— 撤掉 `control_device` 会同时停掉聊天指令、定时场景和两个子 Agent |
-| Build | **子 Agent 策略（SubAgent Policy）** | 按 skill 授权 A2A 专家 Agent（`#/subAgentPolicy`）：范围选「全局默认（所有用户）」或某个用户，展开 agent 勾选 skill 后保存。授权落成 Cognito 组 / token claim，用户**重新登录**后生效；在用户范围下单独配置成空列表即可把全局授权从该用户身上收回 |
+| Build | **子 Agent 策略（SubAgent Policy）** | 按 skill 授权 A2A 专家 Agent（`#/subAgentPolicy`）：范围选「全局默认（所有用户）」或某个用户（品牌这一层在「品牌」页编辑，预览按平台 → 品牌 → 用户三层显示），展开 agent 勾选 skill 后保存。授权落成 Cognito 组 / token claim，用户**重新登录**后生效；在用户范围下单独配置成空列表即可把全局授权从该用户身上收回 |
+| Build | **品牌（Brands）** | 编辑某个品牌这一层（`#/brands`，平台 → 品牌 → 用户的中间层）：人设（文字/语音 prompt 追加）、模型、子 Agent 允许/屏蔽/继承、工具允许/屏蔽/继承（Cedar `getTag("brand")`）、对该品牌关闭的平台 skill、入口环境、设备目录、请求配额（Gateway 限流）与月度 Token 预算 |
 | Build | **Memories** | 查看每个用户的长期记忆（事实 + 偏好 + 情景，来自 AgentCore Memory 的四种内置策略） |
-| Build | **Knowledge Base** | 上传文档到企业知识库（PDF、TXT、MD、DOCX、CSV 等）；一键触发 Bedrock KB 向量化同步；按用户隔离 |
+| Build | **Knowledge Base** | 上传文档到企业知识库（PDF、TXT、MD、DOCX、CSV 等）；一键触发 Bedrock KB 向量化同步；每个文档属于平台、某个品牌或某个用户（按 sub）三种范围之一 |
 | Build | **Identity** | 已注册用户表，**以及全部用户管理**：新增用户、提权/降权、删除（原先在 Overview，已统一收敛到此处；不能对自己降权或删除） |
 | **Deploy** | **Instance Type** | 计算实例类型（当前 MicroVM，EC2 规划中） |
 | Deploy | **Sessions** | 每次登录的运行时会话列表（用户 / 类型 / 会话 ID / 最近活跃 / 近 7 天 Token，**并标出 token 归属的 agent**）、一键 Stop，以及 **Remote Shell**（在 Runtime 容器里执行 shell 命令，stdout/stderr 流式回传） |
@@ -181,7 +182,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 
 #### Agent 运维统计大屏（Overview 页内）
 
-面向"统一入口 Super App"管理员的运维视图，按监控大屏布局：顶部一条六信号状态条，下面三行成对面板。架构图默认折叠，打开页面即见运维数据。顶部可切换时间范围（24h / 7d / 30d / 60d / 90d，作用于全部面板）；成本归因维度（按用户 / 入口环境 / Agent 运行时）位于「Token 成本归因」面板内，因为它只影响该面板。每张图都配表格视图。
+面向"统一入口 Super App"管理员的运维视图，按监控大屏布局：顶部一条六信号状态条，下面三行成对面板。架构图默认折叠，打开页面即见运维数据。顶部可切换时间范围（24h / 7d / 30d / 60d / 90d，作用于除预算外的全部面板，预算固定按本月）；品牌筛选在时间范围旁边（没有品牌维度的面板标注「全部品牌」）；成本归因维度（按用户 / 入口环境 / Agent 运行时 / 品牌）位于「Token 成本归因」面板内，因为它只影响该面板。每张图都配表格视图。
 
 > **「按入口环境」不是按客户计费。** 它聚合的是 `tenant_env` 的三种模式（`default` / `ab-bundles` / `ab-targets`），也就是 A/B 分流组之间的成本对比 —— 本项目没有独立的租户实体。真正的按客户归因需要先引入 tenant 实体（如 Cognito 组或 `tenantId` 属性）。
 
@@ -189,12 +190,12 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 |--------|---------|---------|
 | 实时健康（活跃会话、TTFT P95/P99、错误率、QPS） | `AWS/Bedrock-AgentCore` 指标 + span 日志组，跨全部已登记 Runtime 汇总并附每个 Runtime 的分解 | ✅ |
 | Token 成本趋势与归因（输入/输出各一根柱子） | Strands `chat` span。自 2026-08-05 起写在**每个 runtime 自己的** `/aws/bedrock-agentcore/runtimes/{id}-DEFAULT` 里；账号级 `aws/spans` 仍一并查询以保留切换前的历史 | ✅ Token；❌ 美元成本 |
-| 成本预算消耗 | — | ❌ 模拟数据 |
+| 成本预算消耗（按品牌，本月至今 UTC） | 品牌注册表的 `tokenBudgetMonthly` 对比同一批 Token span | ✅ Token（只做报表，不拦截） |
 | 评估通过率与漂移 | `Bedrock-AgentCore/Evaluations` | ✅ 单变体；❌ A/B 对比 |
 | 活跃版本与发布状态 | Runtime Endpoint/Version + CloudTrail | ✅ 版本；⚠️ 灰度阶段为推导值 |
 | 用户满意度（CSAT、赞踩比、逐日负评率、按被委派专家拆分） | `smarthome-feedback` 表，来自 Chatbot 每轮回复下的 👍/👎 | ✅ |
 
-无真实数据来源的卡片会显示 **演示数据** 标记，点开有说明"要变成真实数据需要什么" —— 现在只剩「成本预算消耗」一张（Cost Explorer 只到账号级，无法按用户/Agent 拆分）。满意度卡片 2026-08-11 起是真实的：Chatbot 每轮回复下加了 👍/👎，投票携带该轮的**委派 trace**，所以「哪个专家招来的踩」第一次可回答；**没有投票时显示「尚无反馈」而不是 CSAT 0** —— 把「没数据」画成「评分极低」和编造数据是同一类错误。几个口径要点：**TTFT 不存在于 CloudWatch 指标中**，只能从 span 属性取；**美元成本无法按用户/Agent 拆分**（Cost Explorer 只到账号级），所以只归因 Token 数量；**灰度阶段没有原生字段**，由 Gateway A/B test 与 `tenant_env` 推导而来；**每个 Runtime 必须显式登记** —— span 与评估指标上的 `service.name` 是精确匹配，大屏聚合的是由 `AGENT_RUNTIME_ARN` + `VOICE_AGENT_RUNTIME_ARN` + `DASHBOARD_EXTRA_RUNTIME_ARNS` 构成的白名单（A2A 部署脚本会自动登记自己）。详见 [`docs/architecture-and-design.md` §9.15](docs/architecture-and-design.md#915-agent-operations-dashboard)。
+已经没有模拟数据的卡片：「成本预算消耗」2026-10-02 起是真实的，按品牌对比本月至今的 Token 用量与该品牌的月度 Token 预算。满意度卡片 2026-08-11 起是真实的：Chatbot 每轮回复下加了 👍/👎，投票携带该轮的**委派 trace**，所以「哪个专家招来的踩」第一次可回答；**没有投票时显示「尚无反馈」而不是 CSAT 0** —— 把「没数据」画成「评分极低」和编造数据是同一类错误。几个口径要点：**TTFT 不存在于 CloudWatch 指标中**，只能从 span 属性取；**美元成本无法按用户/Agent 拆分**（Cost Explorer 只到账号级），所以只归因 Token 数量；**灰度阶段没有原生字段**，由 Gateway A/B test 与 `tenant_env` 推导而来；**每个 Runtime 必须显式登记** —— span 与评估指标上的 `service.name` 是精确匹配，大屏聚合的是由 `AGENT_RUNTIME_ARN` + `VOICE_AGENT_RUNTIME_ARN` + `DASHBOARD_EXTRA_RUNTIME_ARNS` 构成的白名单（A2A 部署脚本会自动登记自己）。详见 [`docs/architecture-and-design.md` §9.15](docs/architecture-and-design.md#915-agent-operations-dashboard)。
 
 > 大屏默认是空的 —— 需要真实流量才有数据。用下面的[模拟用户脚本](#生成测试数据模拟真实用户)一条命令生成。
 
@@ -927,11 +928,12 @@ The side navigation groups 18 pages by agent lifecycle stage:
 | Discover | **Integration Registry** | Tool integration overview + **A2A Agents sub-tab**: approved A2A records from AWS Agent Registry with endpoint / auth / capabilities / publisher (details drawer shows the full agent card), and a **Skills sub-tab** listing every registered skill at any status (DRAFT / pending / approved / rejected), told apart by the Status column |
 | **Build** | **Models** | Set the global default LLM; override text and vision models per user (Kimi, Claude 4.5/4.6, DeepSeek, Qwen, Llama 4, OpenAI GPT, ...) |
 | Build | **Skills** | Edit/delete skills with full [Agent Skills spec](https://agentskills.io/specification) fields; manage skill directory files via S3 presigned URLs; global + per-user overrides. **New skills arrive only by importing an approved record from AWS Agent Registry** — the console no longer creates one locally, so registration and review stay in the Registry |
-| Build | **Prompt** | Edit the text / voice agent system prompts (global default + per-user addendum); runtime concatenates additively |
+| Build | **Prompt** | Edit the text / voice agent and sub-agent system prompts (platform default + brand persona + per-user addendum; a brand can be the scope); the runtime concatenates them, and an addendum never replaces the shipped prompt |
 | Build | **Tool Policy** | Configure per-user tool permissions (Cedar policies); built-in and gateway tools listed side-by-side with source badges; toggle ENFORCE / LOG_ONLY. Each gateway tool also names **who calls it** — revoking `control_device` stops chat commands, scheduled scenes and two specialists |
-| Build | **SubAgent Policy** | Grant A2A specialist agents per skill (`#/subAgentPolicy`): pick the scope (global default or one user), expand an agent, tick skills, save. Grants become Cognito groups / token claims and take effect after the user **signs in again**; an explicit empty list in a user scope takes a global grant away from that one user |
+| Build | **SubAgent Policy** | Grant A2A specialist agents per skill (`#/subAgentPolicy`): pick the scope (global default or one user; the brand layer is edited on the Brands page and the preview shows platform, brand and user), expand an agent, tick skills, save. Grants become Cognito groups / token claims and take effect after the user **signs in again**; an explicit empty list in a user scope takes a global grant away from that one user |
+| Build | **Brands** | Edit one brand's layer (`#/brands`, between platform and user): persona (text / voice prompt addendum), model, sub-agents allow / block / inherit, tools allow / block / inherit (Cedar `getTag("brand")`), platform skills disabled for the brand, entry environment, device catalog, request quota (gateway rate limits) and monthly token budget |
 | Build | **Memories** | View each user's long-term memory (facts + preferences + episodes, from AgentCore Memory's four built-in strategies) |
-| Build | **Knowledge Base** | Upload documents to the enterprise KB (PDF, TXT, MD, DOCX, CSV, ...); one-click Bedrock KB vectorization sync; per-user isolation |
+| Build | **Knowledge Base** | Upload documents to the enterprise KB (PDF, TXT, MD, DOCX, CSV, ...); one-click Bedrock KB vectorization sync; each document is in one scope: the platform, a brand, or a user (by sub) |
 | Build | **Identity** | Registered-users table **and all user management**: create, promote/demote admin, delete. (These lived on Overview previously; consolidated here. Self-demotion and self-deletion stay disabled.) |
 | **Deploy** | **Instance Type** | Compute class configuration (MicroVM today, EC2 planned) |
 | Deploy | **Sessions** | Per-login runtime sessions (user / kind / session ID / last active / 7-day tokens, **labelled with the owning agent**); Stop with one click; **Remote Shell** streams shell commands inside the runtime container — admin-only SSH-style debug console |
@@ -943,7 +945,7 @@ The side navigation groups 18 pages by agent lifecycle stage:
 
 #### Agent operations dashboard (on Overview)
 
-A monitoring-wall view for the administrator of a unified consumer entry point: a six-signal status strip on top, then three rows of paired panels. The architecture diagram is collapsed by default so the metrics are on screen when the page opens. Time range (24h / 7d / 30d / 60d / 90d) sits at the top and scopes every panel; the cost-attribution dimension (by user / entry environment / agent runtime) lives inside the **Token cost attribution** panel because it only affects that panel. Every chart has a table view.
+A monitoring-wall view for the administrator of a unified consumer entry point: a six-signal status strip on top, then three rows of paired panels. The architecture diagram is collapsed by default so the metrics are on screen when the page opens. Time range (24h / 7d / 30d / 60d / 90d) sits at the top and scopes every panel but the budget, which is always the current month; a brand filter sits beside it (panels with no brand dimension are labelled "all brands"); the cost-attribution dimension (by user / entry environment / agent runtime / brand) lives inside the **Token cost attribution** panel because it only affects that panel. Every chart has a table view.
 
 > **"By entry environment" is not per-customer billing.** It aggregates the three `tenant_env` modes (`default` / `ab-bundles` / `ab-targets`) — a cost comparison across A/B routing groups. This project has no separate tenant entity; real per-customer attribution would need one first (a Cognito group or a `tenantId` attribute).
 
@@ -951,12 +953,12 @@ A monitoring-wall view for the administrator of a unified consumer entry point: 
 |---|---|---|
 | Live health (active sessions, TTFT P95/P99, error rate, QPS) | `AWS/Bedrock-AgentCore` metrics + the span log groups, summed across every registered runtime with a per-runtime breakdown | ✅ |
 | Token cost trend + attribution (input and output get a bar each; per-agent on Sessions) | Strands `chat` spans. Since 2026-08-05 these land in **each runtime's own** `/aws/bedrock-agentcore/runtimes/{id}-DEFAULT`; the account-wide `aws/spans` is still queried alongside so pre-cutover history survives | ✅ tokens; ❌ dollar cost |
-| Budget consumption | — | ❌ simulated |
+| Budget consumption (per brand, month-to-date UTC) | the brand registry's `tokenBudgetMonthly` against the same token spans | ✅ tokens (reporting only, not enforced) |
 | Evaluation scores & drift | `Bedrock-AgentCore/Evaluations` | ✅ single-variant; ❌ A/B |
 | Active version & release state | Runtime Endpoint/Version + CloudTrail | ✅ versions; ⚠️ rollout stage derived |
 | User satisfaction (CSAT, thumbs ratio, daily negative rate, per-specialist split) | `smarthome-feedback`, written by the chatbot's per-turn 👍/👎 | ✅ |
 
-Cards without a real source carry a **Demo data** badge whose popover states what a real source would require — just one card now (budget: Cost Explorer resolves only to account level). Satisfaction became real on 2026-08-11: the chatbot grew a per-turn 👍/👎 and each vote carries that turn's **delegation trace**, so "which specialist draws the thumbs-down" is answerable for the first time. With no votes the card says "no feedback yet" rather than reporting a CSAT of 0 — drawing missing data as a bad score is the same class of mistake as inventing a good one. Four caveats worth knowing: **TTFT is not a CloudWatch metric** (it exists only as a span attribute); **dollar cost cannot be split per user or agent** (Cost Explorer resolves only to account level), so only token counts are attributed; **rollout stage has no native field** — it is derived from Gateway A/B tests plus `tenant_env`; and **every runtime must be registered explicitly** — `service.name` on spans and eval metrics is an exact match, so the dashboard aggregates over an allowlist built from `AGENT_RUNTIME_ARN` + `VOICE_AGENT_RUNTIME_ARN` + `DASHBOARD_EXTRA_RUNTIME_ARNS` (the A2A deploy script registers its own runtimes). Full detail in [`docs/architecture-and-design.md` §9.15](docs/architecture-and-design.md#915-agent-operations-dashboard).
+No card is simulated any more: budget consumption became real on 2026-10-02, comparing each brand's month-to-date tokens with its monthly token budget. Satisfaction became real on 2026-08-11: the chatbot grew a per-turn 👍/👎 and each vote carries that turn's **delegation trace**, so "which specialist draws the thumbs-down" is answerable for the first time. With no votes the card says "no feedback yet" rather than reporting a CSAT of 0 — drawing missing data as a bad score is the same class of mistake as inventing a good one. Four caveats worth knowing: **TTFT is not a CloudWatch metric** (it exists only as a span attribute); **dollar cost cannot be split per user or agent** (Cost Explorer resolves only to account level), so only token counts are attributed; **rollout stage has no native field** — it is derived from Gateway A/B tests plus `tenant_env`; and **every runtime must be registered explicitly** — `service.name` on spans and eval metrics is an exact match, so the dashboard aggregates over an allowlist built from `AGENT_RUNTIME_ARN` + `VOICE_AGENT_RUNTIME_ARN` + `DASHBOARD_EXTRA_RUNTIME_ARNS` (the A2A deploy script registers its own runtimes). Full detail in [`docs/architecture-and-design.md` §9.15](docs/architecture-and-design.md#915-agent-operations-dashboard).
 
 > The dashboard starts empty — it needs real traffic. Generate some with the [simulated-users script](#generate-test-data-simulated-users).
 

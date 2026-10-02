@@ -4,6 +4,7 @@ import Header from '@cloudscape-design/components/header';
 import Box from '@cloudscape-design/components/box';
 import Popover from '@cloudscape-design/components/popover';
 import Icon from '@cloudscape-design/components/icon';
+import Badge from '@cloudscape-design/components/badge';
 import SpaceBetween from '@cloudscape-design/components/space-between';
 import { DemoDataBadge } from './DemoDataBadge';
 
@@ -13,6 +14,9 @@ interface Props {
   info?: string;
   /** Provenance key when this panel's numbers are simulated. */
   demoProvenanceKey?: string;
+  /** Shown as a grey badge beside the title when a filter on the page could not
+   *  scope this panel (e.g. "All brands" under a brand filter). */
+  scopeNote?: string;
   actions?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -27,7 +31,7 @@ interface Props {
  * it carries (derived rollout stage, TTFT provenance, the 28:1 token ratio) are
  * exactly the kind of thing an operator reads once and then wants out of the way.
  */
-export function Panel({ title, info, demoProvenanceKey, actions, children }: Props) {
+export function Panel({ title, info, demoProvenanceKey, scopeNote, actions, children }: Props) {
   return (
     <Container
       fitHeight
@@ -55,6 +59,7 @@ export function Panel({ title, info, demoProvenanceKey, actions, children }: Pro
           <SpaceBetween direction="horizontal" size="xs">
             <span>{title}</span>
             {demoProvenanceKey && <DemoDataBadge provenanceKey={demoProvenanceKey} />}
+            {scopeNote && <Badge color="grey">{scopeNote}</Badge>}
           </SpaceBetween>
         </Header>
       }

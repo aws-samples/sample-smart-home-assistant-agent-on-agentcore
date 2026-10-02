@@ -13,9 +13,17 @@ sign in through, and never from anything the browser sends.
 
   storage (table `smarthome-skills`, key userId / skillName)
     registry  ("__brand__", <brandId>)  displayName, appClientIds[], login,
-                                        idpName, deviceTypes[], defaultModelId,
-                                        status
+                                        idpName, color, defaultModelId, status,
+                                        deviceIds[], quota, tokenBudgetMonthly
     binding   (<sub>, "__brand__")      brand, source, boundAt
+
+  registry fields that scope what a brand's users get (each absent = no limit)
+    deviceIds[]          the catalog subset its users have; [] is none at all
+                         (device_catalog.brand_device_ids). Applied by the IoT
+                         Lambdas, which read the brand from the caller's binding.
+    quota                {requestsPerMinute, perUserRequestsPerMinute}, applied
+                         as Gateway rate limits (brand_quotas.py)
+    tokenBudgetMonthly   int, tokens per calendar month (dashboard budget card)
 
   who writes a binding, and from what
     PostConfirmation (self sign-up)    the app client's brand   (user-init)

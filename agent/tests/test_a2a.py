@@ -752,7 +752,7 @@ def test_the_device_brief_is_appended_to_the_delegated_message(monkeypatch):
 
     monkeypatch.setattr(a2a_mod, "_send_a2a_message", _fake_send)
     monkeypatch.setattr(a2a_mod, "_device_context",
-                        lambda msg: "\n\nDevices already identified: living-strip-1")
+                        lambda msg, brand="": "\n\nDevices already identified: living-strip-1")
 
     tools = build_a2a_tools(grants={"energy-optimization-agent": ["estimate_savings"]},
                             registry_id="reg")
@@ -778,7 +778,7 @@ def test_no_brief_leaves_the_message_byte_for_byte_unchanged(monkeypatch):
         a2a_mod, "_send_a2a_message",
         lambda endpoint_url, message, user_token=None, card_dict=None,
         session_id="": sent.append(message) or "ok")
-    monkeypatch.setattr(a2a_mod, "_device_context", lambda msg: "")
+    monkeypatch.setattr(a2a_mod, "_device_context", lambda msg, brand="": "")
 
     tools = build_a2a_tools(grants={"energy-optimization-agent": ["estimate_savings"]},
                             registry_id="reg")
@@ -822,3 +822,87 @@ def test_the_real_brief_names_devices_and_stays_small():
     assert "living-strip-1" in ctx
     assert "discover_devices" in ctx  # still offered as the fallback
     assert len(ctx) < 2000
+
+
+# ---------------------------------------------------------------------------
+# The brief is scoped to the caller's brand
+#
+# Each brand sells a subset of the catalog. A brief naming a device the brand does
+# not have would send the specialist to command something iot-control refuses as
+# unknown, so the brief is built from the brand's devices only, and a branded
+# caller whose brand row cannot be read gets no brief at all.
+# ---------------------------------------------------------------------------
+
+AWS_B_ROW = {"skillName": "aws-b", "deviceIds": [
+    "living-strip-1", "bedroom-light-1", "living-fan-1", "living-plug-1",
+    "living-sensor-1", "living-led-1", "bedroom-humidifier-1", "living-purifier-1"]}
+
+
+def test_the_brand_claim_reaches_the_brief_from_the_closure(monkeypatch):
+    """Pinned like the token: the LLM-facing signature still takes only a message."""
+    from tools import a2a as a2a_mod
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {"energy-optimization-agent": CARD_ENERGY})
+    seen = []
+    monkeypatch.setattr(
+        a2a_mod, "_send_a2a_message",
+        lambda endpoint_url, message, user_token=None, card_dict=None,
+        session_id="": "ok")
+    monkeypatch.setattr(a2a_mod, "_device_context",
+                        lambda msg, brand="": seen.append(brand) or "")
+
+    tools = build_a2a_tools(grants={"energy-optimization-agent": ["estimate_savings"]},
+                            registry_id="reg", user_token="tok", brand="aws-b")
+    _invoke_tool(tools[0], "dim the bedroom")
+    assert seen == ["aws-b"]
+
+
+def test_a_branded_brief_never_names_a_device_the_brand_does_not_sell(monkeypatch):
+    from tools import a2a as a2a_mod
+
+    rows = {"aws-b": AWS_B_ROW}
+    monkeypatch.setattr(a2a_mod, "_brand_row", lambda brand: rows.get(brand))
+    if not a2a_mod._device_context("preheat the oven"):
+        pytest.skip("device_brief not present in this checkout's agent/ build")
+    assert a2a_mod._device_context("preheat the oven", "aws-b") == ""
+    lights = a2a_mod._device_context("dim the living room lights", "aws-b")
+    assert "living-strip-1" in lights and "living-tvlight-1" not in lights
+
+
+def test_a_branded_caller_whose_row_cannot_be_read_gets_no_brief(monkeypatch):
+    """Not a whole-catalog brief: that could name devices the brand does not sell."""
+    import brands
+    from tools import a2a as a2a_mod
+
+    monkeypatch.setattr(a2a_mod, "_skills_table_handle", object())
+
+    def _down(table, refresh=False):
+        raise RuntimeError("skills table unavailable")
+
+    monkeypatch.setattr(brands, "registry", _down)
+    assert a2a_mod._device_context("preheat the oven", "aws-b") == ""
+
+
+def test_a_brand_with_no_active_row_gets_no_brief(monkeypatch):
+    import brands
+    from tools import a2a as a2a_mod
+
+    monkeypatch.setattr(a2a_mod, "_skills_table_handle", object())
+    monkeypatch.setattr(brands, "registry", lambda table, refresh=False: {})
+    assert a2a_mod._device_context("preheat the oven", "aws-retired") == ""
+
+
+def test_a_caller_with_no_brand_is_briefed_from_the_whole_catalog_without_a_read(monkeypatch):
+    """Platform staff, as the device Lambdas serve them."""
+    import brands
+    from tools import a2a as a2a_mod
+
+    def _must_not_read(table, refresh=False):
+        raise AssertionError("no brand means no registry read")
+
+    monkeypatch.setattr(brands, "registry", _must_not_read)
+    ctx = a2a_mod._device_context("preheat the oven", "")
+    if not ctx:
+        pytest.skip("device_brief not present in this checkout's agent/ build")
+    assert "kitchen-oven-1" in ctx

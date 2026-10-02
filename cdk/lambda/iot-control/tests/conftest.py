@@ -24,6 +24,8 @@ for path in (LAMBDA_DIR, os.path.join(REPO_ROOT, "shared")):
         sys.path.append(path)
 
 os.environ.setdefault("AWS_REGION", "us-west-2")
+# The brand lookup refuses without a skills table; tests install a fake one.
+os.environ.setdefault("SKILLS_TABLE_NAME", "test-skills")
 os.environ.setdefault("IOT_ENDPOINT", "example-ats.iot.us-west-2.amazonaws.com")
 
 
@@ -38,3 +40,51 @@ def lambda_module():
         spec.loader.exec_module(module)
         return module
     return _load
+
+
+class _FakeSkills:
+    """The two reads the brand lookup makes on `smarthome-skills`.
+
+    `bindings` is {sub: brandId}, the rows (<sub>, "__brand__"); `registry` is
+    {brandId: row}, the rows ("__brand__", <brandId>). `fail` makes every read raise,
+    which is what a throttled or unreachable table looks like to the Lambda.
+    """
+
+    def __init__(self, bindings=None, registry=None, fail=False):
+        self.bindings = dict(bindings or {})
+        self.registry = dict(registry or {})
+        self.fail = fail
+        self.reads = []
+
+    def get_item(self, Key):
+        self.reads.append(("get_item", dict(Key)))
+        if self.fail:
+            raise RuntimeError("skills table unavailable")
+        brand = self.bindings.get(Key.get("userId")) if Key.get("skillName") == "__brand__" else None
+        if not brand:
+            return {}
+        return {"Item": {"userId": Key["userId"], "skillName": "__brand__", "brand": brand}}
+
+    def query(self, **kwargs):
+        self.reads.append(("query", kwargs))
+        if self.fail:
+            raise RuntimeError("skills table unavailable")
+        return {"Items": [{"userId": "__brand__", "skillName": brand_id, **row}
+                          for brand_id, row in self.registry.items()]}
+
+
+@pytest.fixture
+def brand_table():
+    """Point a loaded module's brand lookup at a fake skills table.
+
+    Also clears brands.registry's one-minute cache, which would otherwise carry one
+    test's registry into the next.
+    """
+    def _install(module, bindings=None, registry=None, fail=False):
+        import brands
+
+        brands._reset_cache_for_tests()
+        fake = _FakeSkills(bindings=bindings, registry=registry, fail=fail)
+        module._skills_table = lambda: fake
+        return fake
+    return _install

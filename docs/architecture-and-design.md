@@ -22,6 +22,7 @@
 - [9.4. Admin Console Design](#94-admin-console-design)
 - [9.4.1. User Provisioning (Identity Tab)](#941-user-provisioning-identity-tab)
 - [9.4.2. Configuration Layers: Platform, Brand, User](#942-configuration-layers-platform-brand-user)
+- [9.4.3. Brand Data: Devices, Documents, Usage and Quotas](#943-brand-data-devices-documents-usage-and-quotas)
 - [9.5. Per-User Tool Permission Management](#95-per-user-tool-permission-management)
 - [9.5.1. SubAgent Policy](#951-subagent-policy)
 - [9.6. Enterprise Knowledge Base](#96-enterprise-knowledge-base)
@@ -54,7 +55,7 @@ The Smart Home Assistant Agent is a full-stack application that demonstrates AI-
 
 | Subsystem | Technology | Purpose |
 |-----------|-----------|---------|
-| Device Simulator | React + TypeScript + Cloudscape + MQTT + Cognito | Per-user authenticated visual simulation of the device fleet declared in `shared/device-catalog.json` (12 devices across 3 rooms); each user sees only their own scope via `smarthome/<userSub>/<deviceId>/...` topics |
+| Device Simulator | React + TypeScript + Cloudscape + MQTT + Cognito | Per-user authenticated visual simulation of the device fleet declared in `shared/device-catalog.json` (12 devices across 3 rooms; each brand renders only its part of it, §9.4.3); each user sees only their own scope via `smarthome/<userSub>/<deviceId>/...` topics |
 | Chatbot | React + TypeScript + Cloudscape + HTTP POST | Natural-language interface to the AI agent. Fully Cloudscape-native UI (including bubbles/input), renders agent replies as markdown, supports image attachments (≤3 images, ≤20 MB each) that route to a vision model |
 | AI Agent (text) | Strands Agent on AgentCore Runtime `smarthome` (Claude Sonnet 4.6 `us.anthropic.claude-sonnet-4-6` default; per-user Bedrock model override, e.g. Kimi K2.5) | Text chat via `POST /invocations`; identity read only from the verified idToken; wraps per-user MCP tools (control_device, discover_devices, query_device_state, query_sensor_history, query_knowledge_base) to inject the verified `user_id`, which the Gateway's Cedar binding re-checks; image turns bypass the text model and return the vision model's caption |
 | AI Agent (voice) | Strands BidiAgent on AgentCore Runtime `smarthomevoice` (Nova Sonic) | Bi-directional voice streaming via `/ws`; finalized transcripts persisted to the same AgentCore Memory the text agent uses |
@@ -67,7 +68,7 @@ The Smart Home Assistant Agent is a full-stack application that demonstrates AI-
 | Live scene sync | scene-sync A2A agent + the simulator's screen/music props | Drives a room in real time — backlight following the picture, lights on the beat — and waits on the reported Bluetooth link instead of assuming a pairing succeeded. Holds device tools and no table, the mirror of task-management (see §9.17). |
 | Admin Console | React + TypeScript + Cloudscape + REST API | Agent Harness Control Center with AWS-Console-style left-nav: Discover (Overview, **Agents**, Integration Registry), Build (Models, Skills, Prompt, Tool Policy, Memories, Knowledge Base, Identity), Deploy (Instance Type, Sessions), Assess (Agent Guardrails, Observability, Evaluations, Optimization). Supports light/dark themes. |
 | Skill ERP | React + TypeScript + Cloudscape + REST API | End-user skill + A2A agent publishing: authors SKILL.md and A2A records, publishes to AWS Agent Registry for curator approval |
-| Enterprise Knowledge Base | Bedrock KB + **S3 Vectors** + S3 | RAG retrieval with per-user document isolation via S3 prefix + metadata filtering. Vector store is the pay-per-vector S3 Vectors service (no fixed monthly floor). |
+| Enterprise Knowledge Base | Bedrock KB + **S3 Vectors** + S3 | RAG retrieval with platform / brand / user document scopes enforced by metadata filtering (§9.6). Vector store is the pay-per-vector S3 Vectors service (no fixed monthly floor). |
 | Infrastructure | AWS CDK (TypeScript) | One-click deployment of all resources |
 
 ---
@@ -188,7 +189,7 @@ AgentCore Runtime --> Strands Agent (activates all-devices-on skill)
                                        v
                                 iot-discovery Lambda
                                        |
-                                       | Returns the device catalog (deviceId, room, capabilities, actions)
+                                       | Returns the brand's catalog devices (deviceId, room, capabilities, actions)
                                        v
                                 Agent receives device list
                                        |
@@ -386,7 +387,7 @@ Internet
 |  | - Policy Engine: Cedar per-user permit policies (ENFORCE)   |  |
 |  |   principal.id from JWT sub claim for per-user control      |  |
 |  | - Cedar forbid per per-user tool: user_id must equal        |  |
-|  |   principal.id (KB: the token's email tag)                  |  |
+|  |   principal.id (the knowledge base too, since 2026-10-02)   |  |
 |  +------------------------------------------------------------+  |
 |                                                                   |
 |  Layer 5: Admin API (Cognito + Group Check)                      |
@@ -429,7 +430,7 @@ Layers 2-5 changed on 2026-10-02. Three of the changes each closed a cross-user 
 | Cognito Auth Role | iot:Receive, iot:Publish | `topic/smarthome/${aws:PrincipalTag/usersub}/*` (the IoT policy attached at login stays broad; for an authenticated Cognito identity the effective permission is the intersection with IAM) |
 | Cognito Auth Role | bedrock-agentcore:UpdateBrowserStream | `*` (inline `AgentCoreRuntimeInvoke`, written by `setup-agentcore.py`; the runtime-invoke actions in the same policy no longer authorise anything, since every runtime refuses SigV4) |
 | iot-control Lambda | iot:Publish | `arn:...:topic/smarthome/*` |
-| iot-discovery Lambda | (none) | Returns the device catalog (`shared/device-catalog.json`) |
+| iot-control, iot-discovery, iot-query Lambdas | dynamodb:GetItem, Query | `arn:...:table/smarthome-skills` (the caller's brand binding and the brand registry, to serve only the brand's devices; §9.4.3) |
 | admin-api Lambda | dynamodb:* | `arn:...:table/smarthome-skills` |
 | admin-api Lambda | dynamodb:Scan, GetItem, UpdateItem, DeleteItem | `arn:...:table/smarthome-runtime-sessions` |
 | admin-api Lambda | dynamodb:PutItem, Scan | `arn:...:table/smarthome-feedback` (write a vote, aggregate for the dashboard) |
@@ -437,6 +438,7 @@ Layers 2-5 changed on 2026-10-02. Three of the changes each closed a cross-user 
 | admin-api Lambda | cognito-idp:ListUsers, AdminListGroupsForUser | Cognito User Pool |
 | admin-api Lambda | bedrock-agentcore:ListActors, ListMemoryRecords | `*` (AgentCore Memory) |
 | admin-api Lambda | bedrock-agentcore:Create/Get/Update/Delete Policy* | `*` (policy engine + gateway management) |
+| admin-api Lambda | bedrock-agentcore:Create/Get/Update/Delete/List GatewayRateLimit(s), BatchPutGatewayRateLimits, ListGateways | `*` (brand quotas as gateway rate limits, `PUT /brands`; §9.4.3) |
 | admin-api Lambda | iam:PassRole, iam:PutRolePolicy | AgentCore roles |
 | AgentCore Runtime Role | bedrock:InvokeModel (+ WithResponseStream / WithBidirectionalStream) | `*` (default Claude Sonnet 4.6, per-user overrides, vision and Nova Sonic models) |
 | AgentCore Runtime Role | dynamodb:Query, GetItem, Scan | `arn:...:table/smarthome-skills` |
@@ -542,7 +544,10 @@ the MQTT topic segment and the agent's handle for the device, plus the
 writes, with `implies` side effects such as `setSpeed` implying `power: true`).
 The same file drives three consumers: the simulator renders a card per entry,
 `iot-control` validates (and clamps) commands against it, and `iot-discovery`
-returns it to the agent.
+returns it to the agent. Each brand sells a subset of it (the registry's
+`deviceIds`, §9.4.3): the simulator renders only the signed-in brand's devices
+(`devices/brandDevices.ts`; AWS-B shows 8 of the 12) and the device Lambdas serve
+only those, so the page never shows a control the agent cannot reach.
 
 Every component shares one state hook, `useDeviceState(device, userSub)`
 (`device-simulator/src/state/useDeviceState.ts`), which subscribes to
@@ -609,7 +614,7 @@ window.__CONFIG__ = {
 };
 ```
 
-This approach avoids baking environment-specific values into the webpack bundle, enabling the same build to work across environments. The CDK stack's `BucketDeployment` for the device-sim bundle uses `prune: false` so the `AwsCustomResource`-written `config.js` survives every deploy. `setup-agentcore.py` rewrites the same file in step 6 (to refresh IoT endpoint / identity pool values); both writers must emit the full set of Cognito fields — missing `cognitoUserPoolId`/`cognitoClientId` breaks sign-in with "Both UserPoolId and ClientId are required".
+This approach avoids baking environment-specific values into the webpack bundle, enabling the same build to work across environments. `scripts/setup-brands.py` adds the brand list (`brands: [{id, displayName, clientId, login, idpName?, color, deviceIds?}]`) to the same file, served `no-cache`; each brand's `deviceIds` is read from its live registry row, so a device list changed on **Brands → Devices** reaches the simulator only when `setup-brands.py --apply` is run again. The CDK stack's `BucketDeployment` for the device-sim bundle uses `prune: false` so the `AwsCustomResource`-written `config.js` survives every deploy. `setup-agentcore.py` rewrites the same file in step 6 (to refresh IoT endpoint / identity pool values); both writers must emit the full set of Cognito fields — missing `cognitoUserPoolId`/`cognitoClientId` breaks sign-in with "Both UserPoolId and ClientId are required".
 
 ---
 
@@ -850,8 +855,8 @@ def get_memory_session_manager(session_id, actor_id):
 - **Short-term**: Conversation messages stored automatically per session via `AgentCoreMemorySessionManager`
 - **Long-term**: Strategies extract facts, preferences, summaries and completed episodes asynchronously and make them available as context in future sessions
 - **Retrieval**: Each namespace has configurable `top_k` and `relevance_score` thresholds for context injection
-- **Session/Actor IDs**: `session_id` from the AgentCore Runtime request context; `actor_id` from the verified idToken (`agent/caller.py`: email, else `sub`), never from the request body
-- **Actor ID sanitization**: AgentCore Memory requires actor IDs matching `[a-zA-Z0-9][a-zA-Z0-9-_/]*`. Since Cognito emails contain `@` and `.`, `_sanitize_actor_id()` replaces invalid characters with `_` (e.g., `user@example.com` → `user_example_com`).
+- **Session/Actor IDs**: `session_id` from the AgentCore Runtime request context; `actor_id` from the verified idToken (`agent/caller.py`): `{brand}_{sub}` (`shared/memory_actor.py`), never from the request body. A token with no brand claim has no actor and no memory, never a shared one.
+- **Actor ID sanitization**: AgentCore Memory requires actor IDs matching `[a-zA-Z0-9][a-zA-Z0-9-_/]*`; `_sanitize_actor_id()` replaces anything else with `_`. The actor used to be the email (`user@example.com` → `user_example_com`), which two brands can share; it moved to `{brand}_{sub}` on 2026-10-02 and `scripts/migrate-memory-actors.py` copied the long-term records.
 - **Env var**: `MEMORY_SMARTHOMEMEMORY_ID` is auto-set by the `agentcore` CLI on deploy (follows `MEMORY_<NAME>_ID` convention)
 
 ### 8.3 Tool Access via AgentCore Gateway (MCP)
@@ -884,8 +889,8 @@ The MCP protocol allows the agent to dynamically discover available tools (devic
 
 Some backend tools need the caller's identity (KB retrieval, device control, device discovery, device state and sensor history). AgentCore Gateway's `client_context.custom` does **not** forward the caller's JWT claims to Lambda targets — it only passes Gateway metadata (`bedrockAgentCoreToolName`, target/gateway IDs). So the agent wraps these MCP tools with a thin Strands `@tool` on the client side, and the Gateway checks the value it was given:
 
-1. The agent takes the user's `sub` and email from the verified idToken (`agent/caller.py`) once per invocation.
-2. For `control_device`, `discover_devices`, `query_device_state`, `query_sensor_history` (partitioned by `sub`) and `query_knowledge_base` (partitioned by email), it replaces the raw MCP tool with a wrapper of the same short name (`scoped_suffixes` in `agent/agent.py`). The wrapper calls `mcp_client.call_tool_sync(name=<prefixed MCP tool name>)` and injects `user_id` into the arguments.
+1. The agent takes the user's `sub` from the verified idToken (`agent/caller.py`) once per invocation.
+2. For `control_device`, `discover_devices`, `query_device_state`, `query_sensor_history` and `query_knowledge_base`, all partitioned by `sub` (the knowledge base by email until 2026-10-02, §9.6), it replaces the raw MCP tool with a wrapper of the same short name (`scoped_suffixes` in `agent/agent.py`). The wrapper calls `mcp_client.call_tool_sync(name=<prefixed MCP tool name>)` and injects `user_id` into the arguments.
 3. The LLM sees only the short name and the non-identity arguments. Whatever it tries to pass as `user_id` is overwritten by the wrapper before the Lambda call. Prompt-injection attacks can't escalate to another user's scope.
 4. **The Gateway binds the argument to the caller in Cedar** (`scripts/tool_binding.py`). Steps 1-3 stop the *model* from naming another user; they did not stop a *user*: anyone in the pool with a valid idToken and a tool permit could call the Gateway's MCP endpoint directly with someone else's `sub`, and the Lambda would believe it, because the permit names the tool, not the argument. Each per-user tool now also carries one forbid, which wins over any permit:
 
@@ -894,8 +899,8 @@ Some backend tools need the caller's identity (KB retrieval, device control, dev
    unless { context.input has user_id && context.input.user_id == principal.id };
    ```
 
-   For `query_knowledge_base` the condition is `principal.hasTag("email") && context.input has user_id && context.input.user_id == principal.getTag("email")`. Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email denied with `Policy evaluation denied due to UserIdBinding_<tool>`. Engine overhead measured at about 45 ms per call.
-5. The Lambda refuses any request that arrives without a `user_id` argument, so requests that bypass the wrapper fail fast.
+   `query_knowledge_base` has the same condition since 2026-10-02; it compared `user_id` with the token's `email` tag before (§9.6). Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email denied with `Policy evaluation denied due to UserIdBinding_<tool>`. Engine overhead measured at about 45 ms per call.
+5. The device Lambdas refuse any request that arrives without a `user_id` argument, so requests that bypass the wrapper fail fast; kb-query answers one with platform documents only (§9.6).
 
 Two facts the binding depends on, both found by deploying it. **`user_id` must be declared** in the tool's gateway `inputSchema`: Cedar cannot see an undeclared argument, so the policy is ACTIVE and denies every call, the caller's own included, while the Lambda still receives the argument. The schemas used to leave `user_id` out on purpose, so that no model would see a field to fill in; they now declare it (described as platform-set), and the model still never sees it, because the text path wraps these tools, the voice path strips it from the specs (`voice_session._strip_user_id_from_spec`) and the sub-agents' `tools.py` signatures are AST-checked to have none. **The `has` guard is mandatory**: without it `CreatePolicy` fails ("unable to guarantee safety of access to optional attribute"). The rollout was LOG_ONLY first, then ACTIVE; `setup-agentcore.py --only-tool-binding [--log-only]` re-applies it (schemas first, then the forbids). A full setup applies it too, but it needs the policy engine, which the first tool grant saved through the admin API attaches; on a brand-new deployment the setup prints a loud warning instead, and `--only-tool-binding` must be run after the first tool grant is saved (Tool Policy or Brands page). A sign-up no longer attaches it: user-init stopped writing tool grants (§9.4.1).
 
@@ -1007,7 +1012,7 @@ The following diagram shows the complete lifecycle of a single user request as i
                     |                               |
                     |   3. caller.verified_caller(): |
                     |      re-verify the token,      |
-                    |      actor_id = email or sub   |
+                    |      actor_id = {brand}_{sub}  |
                     |   4. session_guard.claim(sub); |
                     |      parse prompt from payload |
                     +---------------+---------------+
@@ -1255,14 +1260,15 @@ S3: smarthome-skill-files-{accountId}
 | `GET` | `/sessions` | List all user runtime sessions |
 | `GET` | `/users` | List all Cognito users with groups and their bound `brand` (`""` when unbound) |
 | `POST` | `/users` | `{action: "create", email, brand?}`: create a user and bind them to `brand` (default `aws-a`; unknown brand → 400) — §9.4.1 |
-| `GET` | `/brands` | Active brands in the registry, each with its scope key `__brand_<id>__` (503 when the registry is unreadable) — §9.4.2 |
+| `GET` | `/brands` | Active brands in the registry, each with its scope key `__brand_<id>__` and, when set, `quota`, `tokenBudgetMonthly`, `deviceIds`; plus `deviceCatalog` (503 when the registry is unreadable) — §9.4.2 |
+| `PUT` | `/brands` | `{id, quota?, tokenBudgetMonthly?, deviceIds?}`: only the fields given change, `null` removes one. A `quota` re-derives the `brand-pool` / `brand-user` rate limits on the tool and A2A gateways from the whole registry (`shared/brand_quotas.py`) and polls them to ACTIVE; 409 `{error, saved: true, failed}` when they do not all apply |
 | `GET` | `/tools` | List all gateway tools (reads tool schemas from targets) |
 | `GET` | `/users/{scope}/permissions` | One layer's tool grants: `layer`, `allowedTools`, `deniedTools`, `inherited`, `effective`, `available` — §9.5 |
 | `PUT` | `/users/{scope}/permissions` | Save `allowedTools` / `deniedTools` at that layer and rebuild the affected Cedar policies; 409 with `failedPolicies` when one does not end ACTIVE |
 | `GET` | `/memories` | List all memory actors |
 | `GET` | `/memories/{actorId}` | Get long-term memory records (facts + preferences) for an actor |
-| `GET` | `/dashboard?range=24h\|7d\|30d` | Ops-dashboard fast half — health metrics, evaluation scores, release/version state (see [§9.15](#915-agent-operations-dashboard)) |
-| `GET` | `/dashboard?range=…&part=spans&dim=user\|tenant\|agent` | Ops-dashboard slow half — TTFT percentiles and token trend/attribution from a Logs Insights query over the runtime span groups (~5-20s; see the note in §9.4) |
+| `GET` | `/dashboard?range=24h\|7d\|30d\|60d\|90d[&brand=<id>]` | Ops-dashboard fast half — health metrics, evaluation scores, release/version state, satisfaction (see [§9.15](#915-agent-operations-dashboard)) |
+| `GET` | `/dashboard?range=…&part=spans&dim=user\|tenant\|agent\|brand[&brand=<id>]` | Ops-dashboard slow half — TTFT percentiles, token trend/attribution and the per-brand budget from Logs Insights queries over the runtime span groups (~5-20s; see the note in §9.4). `brand` scopes the panels that can be scoped; the payload's `brandFilter` names those that cannot |
 
 **Authorization:** All admin API endpoints require a valid Cognito JWT. The Lambda additionally checks that the caller belongs to the `admin` Cognito group (returns 403 if not).
 
@@ -1397,9 +1403,11 @@ Each page load gets a **fresh runtime session ID** generated once in the chatbot
 - `agent/session_guard.py` binds a session to the first verified `sub` that reaches it, in memory and in the marker file `/mnt/workspace/.session-owner` (the volume survives a stop/resume, the process does not). A second user on the same id is refused, on `/invocations` and on `/ws` alike.
 - The guard cannot protect `InvokeAgentRuntimeCommand`, which runs a shell in the microVM without entering our process. Only an unguessable id does, which is why the id is random and never shown to other users.
 
-**User identification:** The actor comes **only** from the verified idToken (`agent/caller.py`): its email, else its `sub`. The container reads the token from `Authorization`, which the runtime's CUSTOM_JWT authorizer has validated and the `requestHeaderAllowlist` lets through, and verifies it again (`agent/user_identity.py`, a copy of `shared/user_identity.py` held identical below its body anchor by `shared/tests/test_user_identity_parity.py`: JWKS signature, `iss`, `aud` in `COGNITO_APP_CLIENT_IDS`, `token_use == "id"`, `exp`), because a deploy that silently reverts the runtime to AWS_IAM would otherwise leave the container trusting any token. No verified token means the turn is refused; there is no shared default actor. A `userId` in the body is ignored and a mismatch is logged. Previously the agent read `payload.get("userId")` (the runtime strips `X-Amzn-Bedrock-AgentCore-Runtime-User-Id`), which let any signed-in user read another user's memory, skills and settings by naming their email, while the device tools stayed safe only because they took `sub` from the token.
+**User identification:** The actor comes **only** from the verified idToken (`agent/caller.py`): `{brand}_{sub}`, from its `brand` claim and `sub` (`shared/memory_actor.py`). The container reads the token from `Authorization`, which the runtime's CUSTOM_JWT authorizer has validated and the `requestHeaderAllowlist` lets through, and verifies it again (`agent/user_identity.py`, a copy of `shared/user_identity.py` held identical below its body anchor by `shared/tests/test_user_identity_parity.py`: JWKS signature, `iss`, `aud` in `COGNITO_APP_CLIENT_IDS`, `token_use == "id"`, `exp`), because a deploy that silently reverts the runtime to AWS_IAM would otherwise leave the container trusting any token. No verified token means the turn is refused; there is no shared default actor. A `userId` in the body is ignored and a mismatch is logged. Previously the agent read `payload.get("userId")` (the runtime strips `X-Amzn-Bedrock-AgentCore-Runtime-User-Id`), which let any signed-in user read another user's memory, skills and settings by naming their email, while the device tools stayed safe only because they took `sub` from the token.
 
 **Session tracking:** On each invocation, the agent records `{userId, sessionId, kind, lastActiveAt}` to a dedicated DynamoDB table (`smarthome-runtime-sessions`, PK `userId`, SK `sessionKey = "{kind}#{sessionId}"`). Each per-login session gets its own row — no overwrites — so the Admin Console's Sessions tab can render the full per-user history. The `kind` attribute is `text` for text-runtime rows (written by `agent._record_session`) and `voice` for the voice runtime (written by `voice_session._record_voice_session`); the UI's `Kind` column maps to the correct runtime ARN when stopping (`POST /sessions/{id}/stop?kind=text|voice`). This table is independent of the `smarthome-skills` table — runtime sessions and skill storage are unrelated concerns.
+
+**Usage attribution (since 2026-10-02).** The row is keyed by the caller's `sub`; it also carries `email` (display only) and `brand`, the verified token's claim, left off when there is none. `brand` is what the dashboard's per-brand token totals and budget join on: spans carry `session.id`, this row maps it to a brand (§9.15). The same two facts go on the request's current OTel span as `smarthome.user` (the sub) and `smarthome.brand` (`agent/usage_span.py`, set with `set_attribute`, never as baggage, so they do not travel to third-party A2A agents), and every sub-agent tags its request span the same way once the caller is verified (`a2a-agent-registry/common/server.py`). Attribution never fails a turn: a broken OTel install only skips the tag.
 
 **Per-session 7-day token usage:** The Sessions tab also shows each session's total token consumption over the last 7 days. Each `chat` span (emitted by `strands.telemetry.tracer`) carries both `attributes.session.id` and `attributes.gen_ai.usage.total_tokens`. The admin Lambda runs a CloudWatch Logs Insights query on `GET /sessions` that sums `total_tokens` grouped by `session.id` for the last 7 days and joins the result onto the DynamoDB session rows as `totalTokens7d`. The query is the backing dataset for the CloudWatch "GenAI Observability → Bedrock AgentCore → All sessions" dashboard, so the numbers match what an admin sees in that console view.
 
@@ -2117,8 +2125,8 @@ deploy.sh (one-click wrapper)
     |           |     CloudFormation: AgentCore-smarthome-default
     |           |     -> Runtime, Gateway, Memory, Policy Engine, IAM Role
     |           +---> Fetch resource IDs (from CFN stack outputs)
-    |           +---> Initialize KB (S3 Vector bucket + index, Bedrock KB, S3 data source,
-    |           |     default __shared__/ + admin@/ folders)
+    |           +---> Initialize KB (S3 Vector bucket + index smarthome-kb-index-v2,
+    |           |     Bedrock KB, S3 data source, platform/ folder)
     |           +---> Patch runtime env vars (MODEL_ID, AWS_REGION, SKILLS_TABLE_NAME,
     |           |     COGNITO_USER_POOL_ID, COGNITO_APP_CLIENT_IDS)
     |           +---> Patch runtime via runtime_inbound.update_runtime: CUSTOM_JWT
@@ -2292,9 +2300,9 @@ admin-console/
 | Build | **Prompt** | Edit the text-agent and voice-agent system prompts for the platform, a brand or a user; the platform prompt replaces the built-in one, and the brand persona and the user addendum are appended (see [§8.10](#810-agent-system-prompts-text--voice)) |
 | Build | **Tool Policy** | Tool grants for the platform (**Platform defaults (all users)**) and per user, each tool **Inherit / Allow / Block** with the inherited layers and the effective result beside it. Lists built-in Strands/AgentCore tools and Gateway-scanned tools side-by-side with Cloudscape `Badge`s tagging the source. Cedar policy enforcement with ENFORCE/LOG_ONLY toggle. A2A grants used to live here; they moved to SubAgent Policy (see [§9.5](#95-per-user-tool-permission-management)) |
 | Build | **SubAgent Policy** | Which A2A specialists each user may reach. Scope selector for `__global__` plus each Cognito user, a checkbox tree of approved sub-agents and their AgentCard skills, and an effective-permission preview showing what each user inherits from the platform and their brand and what their own grants replace. Granting here is sufficient — the orchestrator discovers and routes to the sub-agent with no prompt or code change (see [§9.5.1](#951-subagent-policy)) |
-| Build | **Brands** | One brand's layer of every object on one page: persona (text and voice addenda), model, sub-agents and tools (each inherit / allow / block), platform skills disabled for the brand, and entry environment (see [§9.4.2](#942-configuration-layers-platform-brand-user)) |
+| Build | **Brands** | One brand's layer of every object on one page: persona (text and voice addenda), model, sub-agents and tools (each inherit / allow / block), platform skills disabled for the brand, and entry environment (see [§9.4.2](#942-configuration-layers-platform-brand-user)); plus the brand's data: **Devices** (its part of the catalog) and **Quota & budget** (see [§9.4.3](#943-brand-data-devices-documents-usage-and-quotas)) |
 | Build | **Memories** | Long-term memory viewer — per-user facts and preferences from AgentCore Memory. Actor IDs are resolved back to the user's email via the sanitizer mirror. |
-| Build | **Knowledge Base** | Enterprise KB document management, sync, and per-user access control via Bedrock KB |
+| Build | **Knowledge Base** | Enterprise KB document management and sync. Each document is in one scope, picked as **Platform**, a brand, or a user (by sub); documents not yet migrated from the old layout are listed as "legacy" with a warning (see [§9.6](#96-enterprise-knowledge-base)) |
 | Build | **Identity** | Registered-users table (Cognito User Pool, with each user's bound **Brand**) **and all user management** — create user (with a brand), promote/demote admin, delete. These actions used to live on Overview; they were consolidated here on 2026-07-29 so Overview is architecture + demos + metrics only. Self-demotion and self-deletion stay disabled. |
 | Deploy | **Instance Type** | Compute class configuration (MicroVM today, EC2 planned) |
 | Deploy | **Sessions** | Runtime session monitoring listing every per-login AgentCore Runtime session from the `smarthome-runtime-sessions` table (one row per login, not overwritten) with User ID, Kind (Text/Voice), Session ID, Last Active, Total Tokens (7d), **Remote Shell** button, and Stop button. Kind column distinguishes text-runtime vs voice-runtime sessions — clicking Stop passes `?kind=text\|voice` so the correct runtime ARN is targeted, and the DynamoDB record is deleted on success so the stopped row clears immediately. Remote Shell opens a modal that streams shell commands into the runtime container via `InvokeAgentRuntimeCommand` (see §9.10), including a row of example-command chips for common ops. |
@@ -2312,10 +2320,10 @@ admin-console/
 | `smarthome-skill-files-{accountId}` S3 Bucket | Skill directory files (scripts, references, assets) with CORS |
 | `smarthome-runtime-sessions` DynamoDB Table | Per-login AgentCore Runtime session log (PK `userId`, SK `"{kind}#{sessionId}"`). Backs the admin Sessions tab and redeploy-time invalidation. |
 | `smarthome-feedback` DynamoDB Table | Per-turn user 👍/👎 (PK `userId`, SK `"{sessionId}#{turnId}"`). Backs the Overview satisfaction card, which was mock data until this table existed (§9.15.3). Keyed by turn, not by timestamp, so re-voting overwrites instead of double-counting. |
-| `smarthome-kb-docs-{accountId}` S3 Bucket | Knowledge base documents organized by scope prefix (`__shared__/`, `user@email/`) |
-| `smarthome-kb-vectors-{accountId}` S3 Vector bucket + `smarthome-kb-index` | Vector store for KB document embeddings (S3 Vectors, created imperatively by `setup-agentcore.py` — no CDK L1 construct exists yet) |
+| `smarthome-kb-docs-{accountId}` S3 Bucket | Knowledge base documents by scope: `platform/`, `brands/<id>/`, `users/<sub>/`, each with a metadata sidecar (§9.6) |
+| `smarthome-kb-vectors-{accountId}` S3 Vector bucket + `smarthome-kb-index-v2` | Vector store for KB document embeddings (S3 Vectors, created imperatively by `setup-agentcore.py` — no CDK L1 construct exists yet) |
 | Bedrock Knowledge Base (`SmartHomeEnterpriseKB`) | Semantic retrieval with `cohere.embed-multilingual-v3` embedding model, `storageConfiguration.type=S3_VECTORS` |
-| `smarthome-kb-query` Lambda | Gateway target for agent KB retrieval with JWT-based user identity extraction |
+| `smarthome-kb-query` Lambda | Gateway target for agent KB retrieval; the caller is the Cedar-bound `user_id` (sub), their brand is read from their binding |
 | CloudFront Distribution | HTTPS CDN |
 | `config.js` (written by setup script) | Injects `adminApiUrl`, `agentRuntimeArn`, `bundlesRuntimeArn`, `voiceAgentRuntimeArn`, `optimizationGatewayUrl`, `optimizationDefaultTarget`, `cognitoUserPoolId`, `cognitoClientId`, `cognitoIdentityPoolId`, `region`, `chatbotUrl`, `deviceSimulatorUrl`, `skillErpUrl`. The `bundlesRuntimeArn` field is consumed by the chatbot's per-tenant routing (§8.13) — empty string when the bundles runtime hasn't been provisioned yet, in which case any tenant configured for `ab-bundles` mode falls back to `default`. |
 
@@ -2362,8 +2370,9 @@ row allows (the migration in §9.5 gives each brand the main gateway's tools) fr
 their first token on, because the binding exists before it is issued, whichever way
 they arrived. The
 `userInitLambda` on the **PostConfirmation** trigger now only binds a self-registered
-user to the brand of the app client they signed up through and creates their
-knowledge-base folder; it writes no `__permissions__` row and no Cedar policy, and
+user to the brand of the app client they signed up through (since 2026-10-02 it no
+longer creates an `<email>/` knowledge-base folder either, and has no bucket access;
+§9.6); it writes no `__permissions__` row and no Cedar policy, and
 the stack no longer gives it any policy-engine or gateway permission. It used to
 write every gateway tool into the new user's own row and rebuild one policy per tool
 with its own single-region copy of the builder, which knew nothing of brand permits
@@ -2448,6 +2457,87 @@ pages offer brand scopes in their pickers too; SubAgent Policy and Tool Policy o
 the platform and users, and show the brand as what a user inherits; the entry-environment
 table has a per-brand section (§8.13), while Optimization recommendations and bundles
 are not layered by brand. User options are keyed by sub and labelled with the brand.
+The Brands page's **Devices** and **Quota & budget** tabs edit the brand's data,
+which has no platform or user layer (§9.4.3).
+
+### 9.4.3 Brand Data: Devices, Documents, Usage and Quotas
+
+§9.4.2 layers what a brand's users are *configured* with. Their data is scoped by
+brand too, and always from server-side state: the verified token's `brand` claim, or
+the binding `(<sub>, "__brand__")` that claim is written from. No tool argument or
+end-user request names a brand. The brand's registry row `("__brand__", <id>)`
+(`shared/brands.py`) carries three fields that scope it, each absent meaning no limit:
+
+| Registry field | Meaning | Applied by |
+|---|---|---|
+| `deviceIds: [deviceId, ...]` | the part of the catalog the brand sells; absent = the whole catalog, `[]` = none | the three IoT Lambdas, the delegation device brief, scene validation, the device simulator |
+| `quota: {requestsPerMinute, perUserRequestsPerMinute}` | gateway requests per minute for the whole brand, and for each of its users | AgentCore Gateway rate limits on the tool and A2A gateways |
+| `tokenBudgetMonthly` | tokens per calendar month (UTC) | the dashboard's budget card (§9.15); reporting only, nothing enforces it |
+
+`PUT /brands` `{id, quota?, tokenBudgetMonthly?, deviceIds?}` edits them (Brands →
+**Devices**, **Quota & budget**): only the fields given change, `null` removes one,
+unknown device ids are a 400, and it never creates a brand (`scripts/setup-brands.py`
+does, with its app clients and IdP). `setup-brands.py` seeds AWS-B's 8 `deviceIds`
+only when the row has none (`if_not_exists`), so a re-run never resets what the console
+set; AWS-A has no field, so the whole catalog.
+
+**Devices.** `shared/device_catalog.py` filters the one catalog by a brand row
+(`brand_row_for`, `devices(brand_row)`, `resolve_device(..., brand_row)`), with
+byte-identical copies beside each Lambda. iot-discovery, iot-control and iot-query
+read the brand from the binding of their Cedar-bound `user_id` (the sub) and the
+registry (cached for a minute per container, so an edit can take that long to reach
+them). A device outside the brand is indistinguishable from one that does not exist:
+`Unknown device '<id>'. Known devices: <the caller's own list>`, before anything is
+published, which is the truth from the user's side and tells one brand's users nothing
+about what another sells. An **unbound** caller (platform staff) gets the whole
+catalog. A **bound** caller whose binding or registry cannot be read, or whose brand
+has no active row, is refused ("Could not determine which devices this account has"):
+fail closed, because serving the whole catalog would let the agent "successfully"
+command appliances the brand does not sell, on topics no simulator of that brand
+subscribes to. The same row bounds:
+
+- the device brief on each delegation (`agent/tools/a2a.py` passes the token's brand
+  to `shared/device_brief.py`; an unreadable row means no brief, not a whole-catalog one);
+- scenes (`shared/scenarios.py`): the task-management agent and the admin import
+  validate triggers and actions against the owner's brand, so a saved scene cannot
+  name a device iot-control will refuse when it fires. When the brand cannot be read,
+  task-management builds no scene tools and the import answers 409;
+- the device simulator, from the `deviceIds` `setup-brands.py` publishes in config.js
+  (§6.3).
+
+The `control_device` schema is shared by every brand, so its device list is labelled
+as the full catalog and points at `discover_devices` for the user's own. Verified on
+2026-10-02: an AWS-B user discovers 8 devices, a command to the oven through the
+gateway comes back as an unknown device, and the AWS-B simulator shows 8.
+
+**Documents** are scoped platform / brand / user and owned by sub (§9.6). **Usage**:
+session rows and request spans carry the brand (§8.9), each vote records it
+(§9.15.3), and the dashboard groups and filters by it (§9.15).
+
+**Quotas.** `shared/brand_quotas.py` (byte-identical copy in the admin Lambda) derives
+two AgentCore Gateway customer rate limits from the whole registry, applied
+identically to the tool gateway and the A2A gateway:
+
+| Rate limit | Dimension keys | Entry per brand with a quota |
+|---|---|---|
+| `brand-pool` | `$.context.jwt.brand` | `{brand: <id>}` at `requestsPerMinute`: one bucket shared by all the brand's users |
+| `brand-user` | `$.context.jwt.brand`, `$.context.jwt.sub` | `{brand: <id>, sub: "*"}` at `perUserRequestsPerMinute`: one bucket per user, so one user cannot drain the pool |
+
+Both are evaluated. `*` is legal only in trailing positions, which is why the brand
+comes first. There is no `*` default entry: an absent quota means no limit, and a
+token whose claim cannot be resolved (an unbound staff account has no `brand`) matches
+no entry and skips the limit; the service also fails open. `PUT /brands` with a
+`quota` re-derives both limits from the registry, creates, updates or deletes to
+match (other rate limits on the gateways are left alone), and polls them to ACTIVE
+inside a 20 s budget; anything short of that is a 409 `{saved: true, failed}`. The row
+is written first, so saving again converges the gateways. A limit counts **gateway
+requests**, not chat turns: every MCP call (`tools/list` included) and every
+delegation is one, and one chat turn makes several.
+
+**Enforcement is approximate, measured.** On 2026-10-02, with 3 requests/min per
+user, a burst of 30 calls in 13 s saw 13 rejected with 429 "Rate limit exceeded" and
+17 allowed: the gateway fleet does not meter exactly. Treat these as fair-use limits,
+not metering, and set them well above normal use.
 
 ### 9.5 Per-User Tool Permission Management
 
@@ -2659,7 +2749,7 @@ forbid(
 };
 ```
 
-`control_device`, `discover_devices`, `query_device_state` and `query_sensor_history` bind to `principal.id`; `query_knowledge_base` partitions by email and binds to `principal.hasTag("email") && … == principal.getTag("email")`. The forbid only works if the tool's gateway `inputSchema` **declares** `user_id` — undeclared, Cedar never sees the argument and the ACTIVE policy denies every call, the caller's own included (measured) — and the `has` guard is mandatory or `CreatePolicy` fails. Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email all denied with `Policy evaluation denied due to UserIdBinding_...`; about 45 ms of engine overhead per call. Rolled out `LOG_ONLY` first, then `ACTIVE`; re-apply with `setup-agentcore.py --only-tool-binding [--log-only]`. How the model is still kept from seeing `user_id` is in §8.3.
+`control_device`, `discover_devices`, `query_device_state`, `query_sensor_history` and `query_knowledge_base` all bind to `principal.id`. The knowledge base compared `user_id` with the token's `email` tag until 2026-10-02, when its documents moved to ownership by sub (an email is not unique across brands; §9.6); nothing binds to the email any more. The forbid only works if the tool's gateway `inputSchema` **declares** `user_id` — undeclared, Cedar never sees the argument and the ACTIVE policy denies every call, the caller's own included (measured) — and the `has` guard is mandatory or `CreatePolicy` fails. Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email all denied with `Policy evaluation denied due to UserIdBinding_...`; about 45 ms of engine overhead per call. Rolled out `LOG_ONLY` first, then `ACTIVE`; re-apply with `setup-agentcore.py --only-tool-binding [--log-only]`. How the model is still kept from seeing `user_id` is in §8.3.
 
 **Cedar Schema (discovered via `StartPolicyGeneration`):**
 
@@ -2826,9 +2916,9 @@ rejected as `Claim 'client_id' value mismatch with configuration` — while an
 *ungranted* user got that message **plus** `Authorization denied`. That difference is
 what showed the group check was already passing and only the client check was
 failing; without comparing the two messages it reads as "claims do not work". The
-idToken is the right token regardless: the container needs `sub` and `email` (the
-knowledge base scopes by email) and requires `token_use == "id"`, and an access token
-has neither `aud` nor `email`.
+idToken is the right token regardless: the container reads `sub`, `email` and the
+`brand` claim from it and requires `token_use == "id"`, and an access token has
+neither `aud` nor `email`.
 
 `Authorization` must be in the Runtime's `requestHeaderAllowlist`. The Runtime edge
 consumes that header for the authorizer and does **not** pass it to the container
@@ -2957,44 +3047,43 @@ do not reach this.
 
 ### 9.6 Enterprise Knowledge Base
 
-The enterprise knowledge base provides RAG (Retrieval-Augmented Generation) capabilities, allowing the AI agent to answer questions based on uploaded company documents.
+The enterprise knowledge base provides RAG (Retrieval-Augmented Generation) capabilities, allowing the AI agent to answer questions based on uploaded company documents. One Bedrock knowledge base and one S3 data source serve every brand; isolation is by document metadata, not by index.
 
 **Architecture:**
 
 ```
-Admin Console                          Agent (Chatbot)
-     │                                       │
-     │ Upload/Delete/Sync                    │ query_knowledge_base(query)
-     │                                       │
-     v                                       v
-┌─────────────┐                    ┌──────────────────┐
-│  Admin API  │                    │ AgentCore Gateway │ ← validates JWT
-│  Lambda     │                    │  (MCP)            │
-└──────┬──────┘                    └────────┬─────────┘
-       │                                    │
-       │ S3 PutObject                       │ Lambda invoke
-       │ + metadata sidecar                 │
-       v                                    v
-┌──────────────────┐              ┌──────────────────┐
-│  S3 Bucket       │              │  kb-query Lambda  │ ← extracts email from JWT
-│  (kb-docs)       │              │                   │
-│  __shared__/     │  Ingestion   │  bedrock:Retrieve │
-│  user@email/     │◄────────────►│  + metadata filter│
-└──────────────────┘              └──────────────────┘
-       │                                    │
-       │ StartIngestionJob                  │ filter: scope=__shared__ OR scope=user_email
-       v                                    v
-┌──────────────────┐              ┌──────────────────────┐
-│  Bedrock KB      │              │  S3 Vectors          │
-│  (SmartHome      │──────────────│  bucket:             │
-│   EnterpriseKB)  │  PutVectors  │   smarthome-kb-      │
-│  storage:        │  QueryVectors│   vectors-{acct}     │
-│  S3_VECTORS      │              │  index:              │
-└──────────────────┘              │   smarthome-kb-index │
-       │                          │   (1024 dims, cosine)│
-       │                          └──────────────────────┘
-       │ cohere.embed-multilingual-v3
-       │ (1024 dimensions, Chinese/English)
+Admin Console                          Agent (text, voice) or knowledge-qa sub-agent
+     │ upload / delete / sync               │ query_knowledge_base(query)
+     │ scope = platform | brand:<id>        │ user_id = the caller's sub, injected
+     │       | user:<sub or email>          v
+     v                              ┌────────────────────┐
+┌──────────────┐                    │ AgentCore Gateway  │  validates the JWT; Cedar:
+│ Admin API    │                    │ (MCP)              │  user_id == principal.id
+│ Lambda       │                    └─────────┬──────────┘
+└──────┬───────┘                              │ Lambda invoke
+       │ sidecar PutObject,                   v
+       │ presigned PUT URL          ┌────────────────────┐
+       v                            │ kb-query Lambda    │  brand from the binding
+┌────────────────┐                  │ bedrock:Retrieve   │  (<sub>, "__brand__");
+│ S3 kb-docs     │                  │ + metadata filter  │  platform OR own brand
+│  platform/     │                  └─────────┬──────────┘  OR own documents
+│  brands/<id>/  │                            │ Retrieve
+│  users/<sub>/  │                            v
+└───────┬────────┘                  ┌────────────────────────┐
+        │  StartIngestionJob        │ Bedrock KB             │
+        └──────────────────────────►│ SmartHomeEnterpriseKB  │
+                                    │ storage: S3_VECTORS    │
+                                    └───────────┬────────────┘
+                                                │ PutVectors / QueryVectors
+                                                v
+                                    ┌────────────────────────┐
+                                    │ S3 Vectors             │
+                                    │ smarthome-kb-vectors-  │
+                                    │   {acct}               │
+                                    │ smarthome-kb-index-v2  │
+                                    │ (1024 dims, cosine)    │
+                                    └────────────────────────┘
+  embeddings: cohere.embed-multilingual-v3 (1024 dimensions, Chinese/English)
 ```
 
 **Vector store: S3 Vectors** (serverless, pay-per-vector).
@@ -3004,54 +3093,85 @@ type, exposing `PutVectors` / `QueryVectors` APIs that Bedrock calls on behalf
 of the KB during ingestion and retrieval. There is no fixed cost — billing is
 per vector stored and per query.
 
-**Per-User Document Isolation:**
+**Document scopes (since 2026-10-02).** Every document is in exactly one of three
+scopes, written as a sidecar `<key>.metadata.json` that the ingestion job reads.
+`shared/kb_scopes.py` is the one definition of the layout, the sidecar and the
+retrieval filter; the admin API, the kb-query Lambda (byte-identical copies, held by
+`shared/tests/test_kb_scopes_parity.py`) and the migration script all read it, because
+a drift between what is written and what is matched either hides a brand's documents
+from its own users or shows them to another brand, and neither raises an error.
 
-Documents are organized by S3 prefix, with metadata sidecar files enabling query-time filtering:
+| Scope | Sidecar `metadataAttributes` | Stored at | Retrievable by |
+|---|---|---|---|
+| platform | `{"scope": "platform"}` | `platform/<file>` | every caller |
+| brand | `{"scope": "brand", "brand": "<id>"}` | `brands/<id>/<file>` | callers bound to that brand |
+| user | `{"scope": "user", "owner": "<sub>"}` | `users/<sub>/<file>` | that user only |
 
-```
-smarthome-kb-docs-{accountId}/
-├── __shared__/                              # Shared documents (all users)
-│   ├── product-guide.pdf
-│   └── product-guide.pdf.metadata.json      # {"metadataAttributes": {"scope": "__shared__"}}
-├── alice@example.com/                       # Alice's private documents
-│   ├── notes.pdf
-│   └── notes.pdf.metadata.json              # {"metadataAttributes": {"scope": "alice@example.com"}}
-└── bob@example.com/                         # Bob's private documents
-    └── ...
-```
+The owner is the **sub**, not the email: two brands can each have a user with the same
+email, and an email-scoped document would be retrievable by both. Access is decided
+by the sidecar alone (the data source has no inclusion prefixes); the key layout is
+for people and for the console's grouping, which is why a moved document needs its
+sidecar rewritten too.
 
-When the agent queries the KB, the `kb-query` Lambda applies a metadata filter:
+The kb-query Lambda builds the filter for the verified caller (`kb_scopes.retrieval_filter`):
 ```python
 filter = {
     "orAll": [
-        {"equals": {"key": "scope", "value": "__shared__"}},
-        {"equals": {"key": "scope", "value": user_email}},  # from JWT
+        {"equals": {"key": "scope", "value": "platform"}},
+        {"andAll": [{"equals": {"key": "scope", "value": "brand"}},
+                    {"equals": {"key": "brand", "value": caller_brand}}]},
+        {"andAll": [{"equals": {"key": "scope", "value": "user"}},
+                    {"equals": {"key": "owner", "value": caller_sub}}]},
     ]
 }
 ```
+A caller with no brand gets the platform documents and their own; a `user_id` that
+is not shaped like a sub (an email, a `{brand}_{sub}` Memory actor) is no identity
+and gets the platform documents only; a failed binding read drops only the brand
+clause. Every failure narrows the result, none widens it.
 
 **Security — Secure Tool Wrapper (LLM-Proof Identity Injection):**
 
-The LLM never controls the `user_id` parameter. Instead, the agent code replaces the MCP `query_knowledge_base` tool with a **local wrapper** that auto-injects the user identity:
+The LLM never controls the `user_id` parameter. The text agent replaces the MCP
+`query_knowledge_base` tool with a local wrapper whose only argument is `query`, and
+which calls through `_call_scoped` like the device tools, so `user_id` is the
+caller's sub from the verified token (`agent/agent.py`). The voice agent strips
+`user_id` from the spec Nova Sonic sees and injects the same sub
+(`voice_session._wrap_scoped_voice_tool`), and the knowledge-qa sub-agent passes
+`caller.sub` (`a2a-agent-registry/knowledge-qa/tools.py`).
 
-```python
-# In agent.py invoke_agent():
-# 1. Filter out the MCP KB tool (which has user_id in its schema)
-non_kb_tools = [t for t in mcp_tools if t.tool_name != "query_knowledge_base"]
+Identity chain: **Cognito JWT → AgentCore Runtime (CUSTOM_JWT) → `agent/caller.py` (re-verified) → tool wrapper closure → `user_id` = the token's `sub` → Gateway Cedar (`UserIdBinding_query_knowledge_base`: `user_id == principal.id`) → kb-query Lambda (brand read from the binding `(<sub>, "__brand__")`) → metadata filter**. The brand is never an argument: the Lambda reads the same row the pre-token trigger writes into the `brand` claim, so no request can name another brand. The Lambda used to prefer an email read from the Gateway's Lambda context over the argument; nothing checks that context against the token, so it now takes identity from the Cedar-bound argument only. A turn without a verified token is refused before any tool runs.
 
-# 2. Create a local wrapper — LLM only sees "query" parameter
-@tool
-def query_knowledge_base(query: str) -> str:
-    # user_id injected from verified actor_id, NOT from LLM
-    result = mcp_client.call_tool_sync("query_knowledge_base",
-        {"query": query, "user_id": actor_id})  # actor_id from JWT → Runtime
-    return result
+**Fixed on 2026-10-02:**
 
-# 3. Agent uses the wrapper instead of the MCP tool
-agent = create_agent(tools=non_kb_tools + [query_knowledge_base], ...)
-```
+- **Every text-path KB call was refused for about 4 hours.** Moving the Memory actor
+  to `{brand}_{sub}` (`shared/memory_actor.py`) made the text agent pass that actor as the KB `user_id`,
+  which the then email binding refused. The KB now uses the sub on every
+  path and the binding is `principal.id`.
+- **Two of three documents were not in the index.** The first S3 Vectors index was created
+  without a metadata configuration, so the chunk text Bedrock stores in every vector
+  counted as *filterable* metadata, capped at 2 KB per vector: 2 of 3 documents had
+  failed every ingestion since 2026-04 ("Filterable metadata must have at most 2048
+  bytes"). A metadata configuration is immutable, so `scripts/rebuild-kb-index.py`
+  moved the live KB to a new index `smarthome-kb-index-v2` with
+  `nonFilterableMetadataKeys: [AMAZON_BEDROCK_TEXT, AMAZON_BEDROCK_METADATA]`
+  (`KB_INDEX_METADATA_CONFIGURATION` in `setup-agentcore.py`): it recreates the KB
+  under the same name with a data source over the same bucket, repoints
+  `__kb_config__`, the admin Lambda's `KB_ID` / `KB_DATA_SOURCE_ID` and
+  `agentcore-state.json`, and fails unless one ingestion indexes every document. Our
+  own keys (`scope`, `brand`, `owner`) stay filterable. Ingestion now indexes all
+  documents. The old index is left in place.
 
-Identity chain: **Cognito JWT → AgentCore Runtime (CUSTOM_JWT) → `agent/caller.py` (re-verified; `actor_id` = the token's email) → tool wrapper closure → `user_id` MCP parameter → Gateway Cedar (`user_id` must equal the token's `email` tag) → kb-query Lambda → metadata filter**. The LLM cannot fabricate, omit, or alter the identity, and since the Cedar binding (§9.5) neither can a user calling the Gateway directly. A turn without a verified token is refused before any tool runs; at the Lambda, a call with no identity still returns only `__shared__` documents (safe default).
+**Migration from the email layout.** `scripts/migrate-kb-docs-to-scopes.py` (report by
+default, `--apply` to write) moves `__shared__/<path>` to `platform/<path>` and
+`<email>/<path>` to `users/<sub>/<path>` with new sidecars. The email must resolve to
+exactly one Cognito user; none or several (possible across brands) is reported and
+left, for an admin to decide. Per document it writes the new sidecar, copies, verifies
+the copy, and only then deletes the old object and sidecar; it never overwrites a
+different document, is idempotent, and when anything moved ends with one ingestion
+job it waits for. Run it right after the kb-query Lambda that filters by the new
+scopes is deployed: before that, the old Lambda still matches the old sidecars. Documents it leaves are listed
+in the console as **legacy** and are retrievable by nobody until moved or deleted.
 
 **DynamoDB Schema:**
 
@@ -3076,33 +3196,46 @@ exists for `s3vectors` yet. They are created imperatively by
 The `setup-agentcore.py` script handles one-time KB setup:
 1. Creates S3 Vector bucket `smarthome-kb-vectors-{accountId}` via
    `s3vectors.create_vector_bucket` (idempotent).
-2. Creates the vector index `smarthome-kb-index` (dimension 1024 for
-   Cohere multilingual v3, `distanceMetric=cosine`, `dataType=float32`).
+2. Creates the vector index `smarthome-kb-index-v2` (dimension 1024 for
+   Cohere multilingual v3, `distanceMetric=cosine`, `dataType=float32`,
+   `metadataConfiguration=KB_INDEX_METADATA_CONFIGURATION`).
 3. Creates Bedrock Knowledge Base with `storageConfiguration.type=S3_VECTORS`
    and `s3VectorsConfiguration.indexArn` pointing at the index above. If a
    KB named `SmartHomeEnterpriseKB` already exists under a different storage
    type (e.g. a prior AOSS-backed deploy), the script flips the data source's
    `dataDeletionPolicy` to `RETAIN`, deletes the old KB, waits for removal,
-   then recreates it on S3 Vectors.
+   then recreates it on S3 Vectors. An existing S3_VECTORS KB is reused whatever
+   its index, so a deployment still on `smarthome-kb-index` moves with
+   `scripts/rebuild-kb-index.py`, not with a re-run of setup.
 4. Creates S3 data source pointing to the KB docs bucket.
 5. Stores KB config in DynamoDB.
-6. Creates default S3 folders (`__shared__/`, `admin@smarthome.local/`).
+6. Creates the `platform/` folder marker. Brand and user prefixes appear with their
+   first upload; user-init no longer creates a folder per user (§9.4.1).
 7. Registers `kb-query` Lambda as an AgentCore Gateway target.
 8. Post-deploy: patches Gateway target with inline tool schema to bypass S3
    schema caching. The schema declares `user_id` (described as platform-set)
    because the Cedar binding can only read a declared argument; the model never
-   sees it (§8.3).
+   sees it (§8.3). `--only-tool-binding` re-applies the schemas and then the forbids.
 
 **Admin API Endpoints (consolidated under `GET/POST /knowledge-bases`):**
 
+A scope on the wire is one string: `platform`, `brand:<id>` (an active brand in the
+registry for an upload; a removed brand's id still lists) or `user:<sub or email>`
+(an email is resolved to the one sub it names: several users is a 409, nobody a 404).
+Anything else, including the legacy `__shared__` or a bare email, is a 400. Responses
+describe a scope as `{scope, brand?, owner?, ownerEmail?}`; `ownerEmail` is display only.
+
 | Method | Action | Purpose |
 |--------|--------|---------|
-| `GET` | `status` | KB status, scopes, document counts |
-| `GET` | `documents` | List documents in a scope (filters out `.metadata.json`) |
+| `GET` | `status` | KB status, and document counts per scope that holds documents (platform, brands, users, then legacy) |
+| `GET` | `documents` | List documents, `scope=all` (default), `legacy`, or one scope; each carries its own scope (filters out `.metadata.json`) |
 | `GET` | `sync-status` | Latest ingestion job statuses |
-| `POST` | `upload-url` | Generate presigned PUT URL + create metadata sidecar |
-| `POST` | `delete` | Delete document + metadata sidecar |
+| `POST` | `upload-url` | `{scope, filename, contentType}`, `scope` required: writes the sidecar first, then returns a presigned PUT URL |
+| `POST` | `delete` | Delete document + metadata sidecar (any scope, legacy included; not a sidecar alone) |
 | `POST` | `sync` | Start Bedrock KB ingestion job |
+
+`scope` used to default to `__shared__` and any string was taken as a scope, so a
+forgotten field published a document to every user, or to a scope no filter matched.
 
 ### 9.7 Voice Mode (Nova Sonic Bi-directional Streaming)
 
@@ -3207,9 +3340,9 @@ Device Simulator (browser) receives MQTT messages, updates UI state
 ```
 
 **Identity and per-user gateway auth.** The voice path takes identity exactly as
-the text path does (`agent/caller.py`): the actor is the verified token's email,
-else its `sub`, and skills, prompt and memory are keyed by it, device rows by the
-`sub`. A connection with no verifiable token, or one whose `sub` is not the
+the text path does (`agent/caller.py`): memory is keyed by `{brand}_{sub}` from
+the verified token, and skills, prompt, settings and device rows by the `sub`, each
+with its brand layer (§9.4.2). A connection with no verifiable token, or one whose `sub` is not the
 session's owner (§8.9), gets an `error` frame and is closed with code **4401**
 before any model, memory or gateway work, rather than running under a shared
 default actor. The same verified token is forwarded as `Authorization: Bearer` to
@@ -3348,7 +3481,7 @@ system prompt references those exact names so Nova Sonic emits matching
 Sonic receives the tool specs verbatim, and the gateway schemas now declare
 `user_id` for the Cedar binding (§8.3), so `_strip_user_id_from_spec` removes it
 from what the model is shown and `_wrap_scoped_voice_tool` injects the verified
-value (sub for the device tools, email for the knowledge base), discarding any
+value (the sub, for the knowledge base too since 2026-10-02), discarding any
 `user_id` the model emits anyway. The wrapper is a `PythonAgentTool` carrying the
 gateway's own spec, not a `@tool` over `**kwargs`: from strands 1.56 the decorator
 builds a pydantic model from the signature, so `**kwargs` became one **required**
@@ -4426,8 +4559,7 @@ read `cognito:groups`. Both conclusions were wrong; re-measured 2026-10-02:
   `principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"a2a-x\"*"`
   matches a group; the tag holds the claim as compact JSON text, so quote the name
   to tell `a2a-x` from `a2a-x.skill`. `email` and `token_use` tags work the same way,
-  which is what the tool-argument binding uses for the knowledge base (§9.5), and so
-  does the custom `brand` claim (measured 2026-10-02: `getTag("brand")` matched an
+  and so does the custom `brand` claim (measured 2026-10-02: `getTag("brand")` matched an
   AWS-B token and a non-matching value did not), which the brand clauses of the tool
   permits and forbids match (§9.5). The
   generated schema still gives `AgentCore::OAuthUser` no `groups` attribute, so the
@@ -4971,6 +5103,10 @@ request with their ids and the capability bounds a specialist cannot guess
 (ranges, enum values, segment counts). Appended by the *tool* rather than
 requested in the prompt, because a latency fix that depends on the model
 remembering to include device details every time is a fix that works unevenly.
+It lists only the caller's brand's devices: the tool is built with the token's
+`brand` claim pinned in its closure, like the token, and a brand whose registry row
+cannot be read gets no brief at all rather than a whole-catalog one that could send
+the specialist to a device iot-control refuses (§9.4.3).
 
 Trimmed twice, and the second cut is the point: filtering by relevance alone would
 still hand over the full 12-device capability table (~1,800 tokens), removing a
@@ -5146,7 +5282,13 @@ and into the dashboard's service-name allowlist (§9.15). Two caveats:
   per-**turn** attribution across a delegation was impossible; verified live, one
   delegated turn now reports orchestrator and specialist tokens under a single
   `session.id`. Ids shorter than AgentCore's 33-character minimum (e.g. warmup
-  turns) are not forwarded.
+  turns) are not forwarded. The consequence: parallel delegations to the **same**
+  specialist in one turn are one runtime session, and AgentCore answers a concurrent
+  invocation of one session with 409 Conflict (measured 2026-10-02: a compound
+  question the model split into four parallel calls to the knowledge specialist got
+  one answer and three 409s). `agent/tools/a2a.py` therefore runs delegations to one
+  specialist session one at a time (`_session_lock`, keyed by endpoint and session
+  id); delegations to different specialists still run in parallel.
 - **Upstream evaluation measures the caller, not the callee.** An A2A call
   appears in the orchestrator's session as a `tool_use`/`tool_result` span pair,
   which grades whether the orchestrator *chose and used* the delegate correctly —
@@ -5370,10 +5512,39 @@ does this table:
 |---|------|--------|-------|
 | 1 | Health (active sessions, TTFT P95/P99, error rate, QPS) | `AWS/Bedrock-AgentCore` metrics + the runtime span groups, summed across every configured runtime and also returned per-runtime as `health.runtimes[]` | ✅ |
 | 2 | Token trend + attribution (input/output split, and per-agent on the Sessions tab) | Strands `chat` spans, read from each runtime's own group **and** legacy `aws/spans` (§9.4) | ✅ tokens; ❌ dollar cost |
-| 3 | Budget consumption | — | ❌ simulated |
+| 3 | Budget consumption (per brand, month-to-date UTC) | brand registry `tokenBudgetMonthly` against the same token spans, joined session.id → sessions row `brand` (`_fetch_budget`) | ✅ tokens (reporting only, not enforced) |
 | 4 | Evaluation scores & drift | `Bedrock-AgentCore/Evaluations` | ✅ single-variant; ❌ A/B |
 | 5 | Active version & release state | `ListAgentRuntimeEndpoints` / `…Versions`, CloudTrail | ✅ versions; ⚠️ rollout stage derived |
 | 6 | User satisfaction (CSAT, thumbs ratio, negative-rate trend, per-specialist split) | `smarthome-feedback`, written by the chatbot's per-turn 👍/👎 | ✅ |
+
+No card is simulated any more; the **Demo data** badge is still in the code but no
+panel sets it.
+
+**Per brand (since 2026-10-02).** A span carries `session.id`; the sessions-table
+row maps it to a `brand` (the verified claim, §8.9), and a row from before that field
+resolves through the user's binding `(<sub>, "__brand__")`. A session that resolves
+to no brand (an email-keyed row from before the sub migration, an unbound user, or a
+session the table never saw) is reported as `(unattributed)` rather than dropped, so
+the per-brand figures visibly do not add up to the fleet total instead of silently
+not doing so. On that join:
+
+- **`dim=brand`** buckets token attribution by brand; **`dim=user`** buckets by the
+  row key (the sub), labelled with the email, because users of two brands can share an
+  email; **`dim=tenant`** takes the user's own `tenant_env` row, else their brand's,
+  else `default`, the order the chatbot routes by (§8.13).
+- **`brand=<id>`** filters the page, the filter in the console's top row. Scoped: the
+  token trend, totals and attribution, the budget, satisfaction (each vote records its
+  brand, §9.15.3) and the release panel's tenant-override count (the brand's users,
+  plus the brand-level entry environment as one override). Not scoped, and labelled
+  **all brands** in the console because they have no brand dimension: health and
+  latency (CloudWatch runtime metrics), evaluations and A/B (dimensioned by eval
+  config and `service.name`), release versions and endpoints (platform objects), and
+  the TTFT percentiles, which cannot be recombined per brand from per-session rows.
+  The payload's `brandFilter` lists both sets.
+- **Budget** (card 3): per brand, month-to-date tokens in UTC whatever the page's
+  range, against the registry's `tokenBudgetMonthly` (§9.4.3), from one more Logs
+  Insights query sharing the spans deadline. Every active brand is listed, with no
+  budget shown as such; a failed query reports usage as unknown, not zero.
 
 **Time ranges: 24h / 7d / 30d / 60d / 90d.** The two long windows were added on
 2026-08-11, after measuring rather than before: a single 90d Logs Insights query
@@ -5431,9 +5602,9 @@ The constraints below all came from measurement rather than assumption:
   is labelled account-wide.
 - **Dollar cost cannot be attributed per user or agent.** Cost Explorer resolves
   Bedrock spend only to account level. Token *counts* are attributable (join
-  `session.id` against the `smarthome-runtime-sessions` table for the email);
+  `session.id` against the `smarthome-runtime-sessions` table for the user and brand);
   dollars are not. There is also no feature-level instrumentation, so the
-  attribution dimensions are user / entry environment / agent runtime only.
+  attribution dimensions are user / entry environment / agent runtime / brand only.
 - **Every runtime must be enumerated explicitly.** OTel stamps
   `service.name = {agentRuntimeName}.{endpointName}` on each span and eval
   metric, and both the CloudWatch dimension and the health metrics' `Resource`
@@ -5483,9 +5654,11 @@ a hard 29s that cannot be raised — giving each query its own 20s budget risked
 raised 30s → 60s for headroom.
 
 **Caching.** Results are cached 5 minutes in the existing `smarthome-skills`
-table under `__dashboard_cache_{range}#{part}#{dim}__` sort keys, following the
+table under `__dashboard_cache_{range}#{part}[#{dim}][#b={brand}]__` sort keys
+(`dim` on the spans part only), following the
 same reserved-SK pattern as `optimization.py` and `tenant_env.py` — no extra
-table. The key space is bounded at 12 rows overwritten in place, so the table's
+table. The key space is bounded (range × part × dim, once per brand filter value) and
+overwritten in place, so the table's
 disabled TTL is harmless (expiry is checked on read). Logs Insights bills by
 bytes scanned and admins reload Overview often, which is the whole point of the
 cache.
@@ -5592,8 +5765,8 @@ was the `user-feedback` skill writing JSON files into a runtime's
 never aggregatable into a figure. `mockData.ts` documented that gap honestly, and
 the card carried a **Demo data** badge.
 
-**The table.** `smarthome-feedback`, partitioned by `userId` with sort key
-`<sessionId>#<turnId>`:
+**The table.** `smarthome-feedback`, partitioned by `userId` (the voter's verified
+`sub`) with sort key `<sessionId>#<turnId>`:
 
 | Field | Purpose |
 |---|---|
@@ -5603,6 +5776,16 @@ the card carried a **Demo data** badge.
 | `agentDim` | The turn's delegation trace: which specialists it consulted |
 | `turnPrompt` | What was asked, truncated to 200 chars |
 | `ts` | Server-stamped; a caller-supplied value is honoured only for an admin |
+| `brand` | The voter's brand: the token's claim, else their binding; left off when unknown (since 2026-10-02) |
+
+**Whose vote it is comes from the token, not the body** (since 2026-10-02). The row
+is keyed by the caller's `sub`; a body `userId` that does not name the caller is
+logged and ignored, so the chatbot may send whatever identifier it has. Keyed by
+email, two brands' users with one email would have shared a row. The one exception
+is an admin filing a vote on someone else's behalf (the user simulator): the named
+user is resolved to exactly one sub (an email several users share is a 409) and the
+brand is that user's binding. The dashboard reads a row's own `brand`, else the
+voter's binding; an email-keyed row from before either stays unattributed.
 
 **The sort key leads with the turn, not the timestamp.** Leading with `ts` looked
 attractive (a per-day range query instead of an attribute filter) and broke the
@@ -5736,7 +5919,7 @@ output). Only `boto3` + `requests`, both already in the venv.
   skipping the wait produces convincing but bogus "tool unavailable" data.
 - **One key for per-user rows.** Tool permissions, model settings, `tenant_env`
   and skills are all keyed by Cognito **sub** (the admin API resolves an email in
-  the path to it); only AgentCore Memory is still keyed by email. The runtime ARN is not a CDK
+  the path to it), and AgentCore Memory by `{brand}_{sub}`. The runtime ARN is not a CDK
   output at all — it is read from the admin Lambda's env, which
   `setup-agentcore.py` patches and a bare `cdk deploy` resets to a placeholder.
 
@@ -5753,7 +5936,9 @@ A **scene** is a trigger plus a list of device actions: *when this happens, put
 these devices in these states*. The task-management A2A agent writes them,
 an EventBridge Scheduler-driven Lambda executes them, and the Admin Console can
 list them. All three share `shared/scenarios.py`, so what gets validated at write
-time is what gets executed. This section is the design; the operator view
+time is what gets executed. That includes the owner's brand: a trigger or an action
+may name only the brand's devices (§9.4.3), because iot-control refuses any other at
+execution time. This section is the design; the operator view
 (reconciling schedules, testing a scene without waiting for its time, export/import)
 is in the admin manual [§9.6](admin_manual_管理员使用手册.md#96-场景联动与定时自动化),
 whose credential subsection summarises
@@ -6219,6 +6404,9 @@ Two findings from the live test:
   validated and then every `PutItem` failed with `AccessDenied`. Read-only was
   right while the agent was the only author; JSON import makes the console one too.
 
+Import validates against the owner's brand catalog, as the agent does (§9.4.3); an
+owner whose brand cannot be determined is a 409 for the whole document.
+
 #### Self-service publishing
 
 Already covered by §9.8: any confirmed Cognito user can publish a skill or an A2A
@@ -6313,14 +6501,16 @@ with Identity Pool credentials (the Browser tool is not a runtime).
 
 #### Admin-API `POST /sessions?action=feedback` (chatbot-facing)
 
-Records one 👍/👎 on one agent turn (§9.15.3). Same `?action=` dispatch and the
-same self-or-admin rule as above, and like those it is handled **before** the
+Records one 👍/👎 on one agent turn (§9.15.3). Same `?action=` dispatch as above,
+and like those it is handled **before** the
 `check_admin` gate — every voter is an ordinary user, so behind the gate all of
 them would 403 and the chatbot would show a button that appears to do nothing.
 
 - **Request:** `Authorization: Bearer <idToken>`; body
-  `{userId, vote: "up"|"down", turnId, sessionId?, reason?, turnPrompt?, agentDim?[]}`.
-  `source: "sim"` and a caller-supplied `ts` are accepted **only** from an admin
+  `{userId?, vote: "up"|"down", turnId, sessionId?, reason?, turnPrompt?, agentDim?[]}`.
+  The vote is the verified caller's, keyed by their `sub` and recorded with their
+  `brand`; a `userId` that names someone else is ignored, except from an admin, for
+  whom it files the vote as that user (resolved to one sub). `source: "sim"` and a caller-supplied `ts` are accepted **only** from an admin
   token — the dashboard's "N% simulated" disclosure is the only thing keeping the
   card honest, so an arbitrary client must not be able to file votes as simulated
   or backdate them.
@@ -6332,13 +6522,13 @@ them would 403 and the chatbot would show a button that appears to do nothing.
 
 **Endpoint:** `https://{gateway-id}.gateway.bedrock-agentcore.{region}.amazonaws.com/mcp`
 
-**Authorization:** `CUSTOM_JWT` (Cognito User Pool). The agent forwards the end user's idToken as `Bearer`; the Policy Engine evaluates Cedar per-user permit policies against it, plus a forbid on each per-user tool that refuses the call unless its `user_id` argument is the caller's own `sub` (knowledge base: email) (§9.5). The per-user tools declare `user_id` in their `inputSchema` for that reason; it is set by the agent, never by the model.
+**Authorization:** `CUSTOM_JWT` (Cognito User Pool). The agent forwards the end user's idToken as `Bearer`; the Policy Engine evaluates Cedar per-user permit policies against it, plus a forbid on each per-user tool that refuses the call unless its `user_id` argument is the caller's own `sub`, the knowledge base included (§9.5). The per-user tools declare `user_id` in their `inputSchema` for that reason; it is set by the agent, never by the model.
 
 The gateway exposes device control tools via MCP protocol. The Strands Agent connects as an MCP client to discover available tools and their schemas, then invokes them to control devices.
 
 **Lambda Targets:**
 - `control_device(device_id, command)` — Send a control command to one catalog device (via `iot-control` Lambda). `device_type` is still accepted for existing skills and the voice agent's power-on loop and resolves to the first device of that type.
-- `discover_devices()` — Return the device catalog: each device's id, type, room, capabilities (ranges, enums, units), actions and power-on/off commands (via `iot-discovery` Lambda)
+- `discover_devices()` — Return the caller's brand's part of the device catalog (§9.4.3): each device's id, type, room, capabilities (ranges, enums, units), actions and power-on/off commands (via `iot-discovery` Lambda)
 - `query_device_state` / `query_sensor_history` — current reported state and a metric over a time window (via `iot-query` Lambda, target `SmartHomeDeviceQuery`)
 - `navigate_to_page` — app deep links (via `nav-deeplink` Lambda, target `SmartHomeNavigation`)
 - `query_knowledge_base` — enterprise KB retrieval (via `kb-query` Lambda, target `SmartHomeKnowledgeBase`)
@@ -6368,7 +6558,7 @@ The gateway exposes device control tools via MCP protocol. The Strands Agent con
 }
 ```
 
-Returns `shared/device-catalog.json` (copied next to the Lambda at build time by `scripts/01-install-deps.sh`) via `device_catalog.discovery_payload()`. The list is the same for every user; the caller's `sub` is echoed back.
+Returns `shared/device-catalog.json` (copied next to the Lambda at build time by `scripts/01-install-deps.sh`) via `device_catalog.discovery_payload(brand_row)`: the devices of the caller's brand (the whole catalog for a brand without `deviceIds` and for an unbound caller), with `count` and `rooms` limited to them. The caller's `sub` is echoed back. When a bound caller's brand cannot be determined the reply is `{"error": "Could not determine which devices this account has, ..."}` (§9.4.3).
 
 ### 10.4 iot-control Lambda Response Format
 
@@ -6389,6 +6579,14 @@ Out-of-range integers are clamped rather than rejected; the published command is
 ```json
 {
   "error": "Invalid action 'xyz' for living-led-1. Valid: setPower, setMode, setBrightness, setColor"
+}
+```
+
+A device outside the caller's brand gets the unknown-device reply, listing only the
+brand's own devices, and nothing is published (§9.4.3):
+```json
+{
+  "error": "Unknown device 'kitchen-oven-1'. Known devices: living-strip-1, bedroom-light-1, ..."
 }
 ```
 

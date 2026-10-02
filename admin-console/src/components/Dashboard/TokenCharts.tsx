@@ -1,7 +1,7 @@
 import React from 'react';
 import BarChart from '@cloudscape-design/components/bar-chart';
 import Box from '@cloudscape-design/components/box';
-import { DashboardDim, DashboardSpans } from '../../api/adminApi';
+import { AttributionRow, DashboardDim, DashboardSpans } from '../../api/adminApi';
 import { ChartTheme, seriesColor } from './palette';
 import { ChartTableToggle } from './ChartTableToggle';
 import { compact, dayTick } from './format';
@@ -106,6 +106,13 @@ export function TokenTrend({ spans, loading, theme, chartHeight }: Props) {
   );
 }
 
+/** A bucket's display text: its label, disambiguated by key when two share one. */
+export function attributionLabel(row: AttributionRow, all: AttributionRow[]): string {
+  const label = row.label || row.key;
+  const shared = all.some((o) => o !== row && (o.label || o.key) === label);
+  return shared && label !== row.key ? `${label} (${row.key.slice(0, 8)})` : label;
+}
+
 /**
  * #2b Token attribution — horizontal bars, because the categories are long
  * strings (emails, model ids).
@@ -134,8 +141,11 @@ export function TokenAttribution({ spans, loading, dim, theme, chartHeight }: At
               title: t('dashboard.token.totalTokens'),
               type: 'bar',
               color: seriesColor(theme, 0),
+              // The label (an email, a brand's name) is what a person reads; the key
+              // (a sub, a brand id) is what keeps two same-email users apart. Both
+              // appear when they differ, so equal labels never merge two bars.
               data: attribution.map((r) => ({
-                x: r.key,
+                x: attributionLabel(r, attribution),
                 y: r.inputTokens + r.outputTokens,
               })),
               valueFormatter: (v: number) => compact(v, 1),
@@ -154,7 +164,7 @@ export function TokenAttribution({ spans, loading, dim, theme, chartHeight }: At
       }
       items={attribution}
       columns={[
-        { id: 'key', width: W_NAME, header: t(`dashboard.dim.${dim}`), cell: (r) => r.key },
+        { id: 'key', width: W_NAME, header: t(`dashboard.dim.${dim}`), cell: (r) => attributionLabel(r, attribution) },
         { id: 'in', width: W_NUM, header: t('dashboard.token.input'), cell: (r) => r.inputTokens.toLocaleString() },
         { id: 'out', width: W_NUM, header: t('dashboard.token.output'), cell: (r) => r.outputTokens.toLocaleString() },
         { id: 'sessions', header: t('dashboard.token.sessions'), cell: (r) => r.sessions },

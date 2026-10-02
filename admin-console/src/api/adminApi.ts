@@ -144,9 +144,54 @@ export interface BrandInfo {
   /** `__brand_<id>__`: the userId every brand-layer row is stored under, and the
    *  scope key the admin API takes wherever it takes `__global__`. */
   scope: string;
+  /** Gateway request quotas (shared/brand_quotas.py). Absent = no limit of that kind. */
+  quota?: BrandQuota;
+  /** Tokens per calendar month (UTC), a reporting line for the dashboard. Absent = no budget. */
+  tokenBudgetMonthly?: number;
+  /** The brand's subset of the device catalog. Absent = the whole catalog; `[]` = none. */
+  deviceIds?: string[];
 }
 
-export async function listBrands(): Promise<BrandInfo[]> {
+export interface BrandQuota {
+  requestsPerMinute?: number;
+  perUserRequestsPerMinute?: number;
+}
+
+/** One catalog device, as GET /brands lists it for the Devices tab. */
+export interface CatalogDevice {
+  deviceId: string;
+  deviceType: string;
+  room: string;
+  displayName: { en?: string; zh?: string } | string;
+}
+
+function toBrandInfo(b: any): BrandInfo {
+  const quota: BrandQuota = {};
+  if (b.quota && typeof b.quota === 'object') {
+    if (Number.isFinite(b.quota.requestsPerMinute)) quota.requestsPerMinute = b.quota.requestsPerMinute;
+    if (Number.isFinite(b.quota.perUserRequestsPerMinute)) {
+      quota.perUserRequestsPerMinute = b.quota.perUserRequestsPerMinute;
+    }
+  }
+  return {
+    id: b.id,
+    displayName: b.displayName || b.id,
+    login: b.login || 'password',
+    color: b.color || undefined,
+    idpName: b.idpName || undefined,
+    appClientIds: Array.isArray(b.appClientIds) ? b.appClientIds : [],
+    // Derived when absent rather than trusted blindly: every write the console
+    // makes at a brand scope goes to this key.
+    scope: b.scope || brandScope(b.id),
+    ...(Object.keys(quota).length ? { quota } : {}),
+    ...(Number.isFinite(b.tokenBudgetMonthly) ? { tokenBudgetMonthly: b.tokenBudgetMonthly } : {}),
+    // Kept distinct from "absent": [] is a brand with no devices, not the whole catalog.
+    ...(Array.isArray(b.deviceIds) ? { deviceIds: b.deviceIds.map(String) } : {}),
+  };
+}
+
+/** GET /brands: the brands, and the device catalog their `deviceIds` pick from. */
+export async function getBrandsAndCatalog(): Promise<{ brands: BrandInfo[]; deviceCatalog: CatalogDevice[] }> {
   const headers = await authHeaders();
   const res = await fetch(`${getBaseUrl()}/brands`, { headers });
   if (!res.ok) {
@@ -154,19 +199,67 @@ export async function listBrands(): Promise<BrandInfo[]> {
     throw new Error(body.error || `Failed to list brands (${res.status})`);
   }
   const data = await res.json();
-  return (Array.isArray(data.brands) ? data.brands : [])
+  const brands = (Array.isArray(data.brands) ? data.brands : [])
     .filter((b: any) => b && typeof b.id === 'string' && brandScope(b.id))
-    .map((b: any) => ({
-      id: b.id,
-      displayName: b.displayName || b.id,
-      login: b.login || 'password',
-      color: b.color || undefined,
-      idpName: b.idpName || undefined,
-      appClientIds: Array.isArray(b.appClientIds) ? b.appClientIds : [],
-      // Derived when absent rather than trusted blindly: every write the console
-      // makes at a brand scope goes to this key.
-      scope: b.scope || brandScope(b.id),
-    }));
+    .map(toBrandInfo);
+  const deviceCatalog = (Array.isArray(data.deviceCatalog) ? data.deviceCatalog : [])
+    .filter((d: any) => d && typeof d.deviceId === 'string');
+  return { brands, deviceCatalog };
+}
+
+export async function listBrands(): Promise<BrandInfo[]> {
+  return (await getBrandsAndCatalog()).brands;
+}
+
+/** PUT /brands body. A field left out is unchanged; `null` removes it. */
+export interface BrandUpdate {
+  id: string;
+  quota?: BrandQuota | null;
+  tokenBudgetMonthly?: number | null;
+  deviceIds?: string[] | null;
+}
+
+export interface RateLimitFailure {
+  gateway: string;
+  rateLimitId?: string;
+  reason: string;
+}
+
+export interface RateLimitReport {
+  ok: boolean;
+  gateways: { gateway: string; gatewayId: string;
+    rateLimits: { rateLimitId: string; action: string; status: string }[] }[];
+  failed: RateLimitFailure[];
+}
+
+/** A quota save whose gateway rate limits did not all reach ACTIVE.
+ *
+ *  Thrown, never returned, like ToolPolicyFailedError: the registry row IS saved
+ *  (`saved`), but the gateways may still enforce the old limits, and reporting that
+ *  as success is the bug this exists to prevent. */
+export class BrandRateLimitError extends Error {
+  constructor(message: string, readonly failed: RateLimitFailure[], readonly saved: boolean) {
+    super(message);
+    this.name = 'BrandRateLimitError';
+  }
+}
+
+export async function updateBrand(update: BrandUpdate): Promise<{ brand: BrandInfo; rateLimits?: RateLimitReport }> {
+  const headers = await authHeaders();
+  const res = await fetch(`${getBaseUrl()}/brands`, {
+    method: 'PUT',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(update),
+  });
+  const body = await res.json().catch(() => ({} as any));
+  if (res.status === 409) {
+    throw new BrandRateLimitError(body.error || 'Rate limits did not apply',
+      Array.isArray(body.failed) ? body.failed : [], Boolean(body.saved));
+  }
+  if (!res.ok) {
+    throw new Error(body.error || body.message || `Failed to update brand (${res.status})`);
+  }
+  return { brand: toBrandInfo(body.brand || { id: update.id }), rateLimits: body.rateLimits };
 }
 
 export interface UserSettings {
@@ -846,8 +939,19 @@ export async function getMemoryRecords(actorId: string): Promise<MemoryRecord[]>
 // Knowledge Base
 // ---------------------------------------------------------------------------
 
-export interface KBScopeInfo {
-  scope: string;
+/** A document's scope as the admin API describes it (shared/kb_scopes.py):
+ *  `platform`; `brand` + `brand`; `user` + `owner` (the SUB) + `ownerEmail` (display
+ *  only); or `legacy` + `prefix` for a document not yet migrated, which no caller
+ *  retrieves. On the wire a scope is `platform` | `brand:<id>` | `user:<sub>`. */
+export interface KBScopeDesc {
+  scope: 'platform' | 'brand' | 'user' | 'legacy' | string;
+  brand?: string;
+  owner?: string;
+  ownerEmail?: string;
+  prefix?: string;
+}
+
+export interface KBScopeInfo extends KBScopeDesc {
   documentCount: number;
 }
 
@@ -856,14 +960,21 @@ export interface KBStatus {
   knowledgeBaseId: string;
   dataSourceId: string;
   status: string;
+  /** Only the scopes that hold documents. */
   scopes: KBScopeInfo[];
 }
 
-export interface KBDocument {
+export interface KBDocument extends KBScopeDesc {
   name: string;
   key: string;
   size: number;
   lastModified: string;
+}
+
+/** The API's own words for a refusal: `error` is the message, `reason` the kind
+ *  (`AmbiguousEmail`, ...), and the user-key resolver puts its text in `message`. */
+function kbError(body: any, fallback: string): string {
+  return (body && (body.message || body.error)) || fallback;
 }
 
 export interface KBSyncJob {
@@ -884,6 +995,8 @@ export async function getKBStatus(): Promise<KBStatus> {
   return res.json();
 }
 
+/** `scope` is `all`, `legacy`, or one wire scope (`platform`, `brand:<id>`,
+ *  `user:<sub>`). Every document carries its own scope, so `all` is a real view. */
 export async function listKBDocuments(scope: string): Promise<KBDocument[]> {
   const headers = await authHeaders();
   const res = await fetch(
@@ -891,18 +1004,20 @@ export async function listKBDocuments(scope: string): Promise<KBDocument[]> {
     { headers }
   );
   if (!res.ok) {
-    const body = await res.json();
-    throw new Error(body.error || `Failed to list KB documents (${res.status})`);
+    const body = await res.json().catch(() => ({}));
+    throw new Error(kbError(body, `Failed to list KB documents (${res.status})`));
   }
   const data = await res.json();
   return data.documents || [];
 }
 
+/** `scope` must be one wire scope; the API refuses anything else (400), an email
+ *  several users share (409) and a brand not in the registry (400). */
 export async function getKBUploadUrl(
   scope: string,
   filename: string,
   contentType: string = 'application/octet-stream'
-): Promise<{ uploadUrl: string; key: string }> {
+): Promise<{ uploadUrl: string; key: string } & KBScopeDesc> {
   const headers = await authHeaders();
   const res = await fetch(`${getBaseUrl()}/knowledge-bases`, {
     method: 'POST',
@@ -910,8 +1025,8 @@ export async function getKBUploadUrl(
     body: JSON.stringify({ action: 'upload-url', scope, filename, contentType }),
   });
   if (!res.ok) {
-    const body = await res.json();
-    throw new Error(body.error || `Failed to get upload URL (${res.status})`);
+    const body = await res.json().catch(() => ({}));
+    throw new Error(kbError(body, `Failed to get upload URL (${res.status})`));
   }
   return res.json();
 }
@@ -2144,7 +2259,7 @@ export async function deleteTenantEnv(userId: string): Promise<void> {
 // in 3.2s against a 22s budget, so the longer windows cost nothing. See
 // dashboard.py's RANGES comment for why the query is NOT chunked.
 export type DashboardRange = '24h' | '7d' | '30d' | '60d' | '90d';
-export type DashboardDim = 'user' | 'tenant' | 'agent';
+export type DashboardDim = 'user' | 'tenant' | 'agent' | 'brand';
 
 export interface MetricSeries {
   timestamps: string[];
@@ -2228,6 +2343,10 @@ export interface DashboardRelease {
   abTests: { name: string; status: string; executionStatus: string; updatedAt: string }[];
   abRunning: boolean;
   tenantOverrides: number;
+  /** {brand: mode} for brands whose whole user base is on a non-default entry env. */
+  brandOverrides?: Record<string, string>;
+  /** The brand the counts above are scoped to, or null for all brands. */
+  brand?: string | null;
   /** Derived, not a native AgentCore field — see dashboard.py _rollout_stage. */
   rolloutStage: string;
   rollbackHistory: {
@@ -2246,7 +2365,12 @@ export interface SpanTrendPoint {
 }
 
 export interface AttributionRow {
+  /** The bucket: a sub (dim=user), a mode, a brand id or a service name. */
   key: string;
+  /** What to show for it: the email for a user, the display name for a brand. */
+  label?: string;
+  /** dim=user: the user's brand, when known. */
+  brand?: string | null;
   inputTokens: number;
   outputTokens: number;
   sessions: number;
@@ -2258,6 +2382,10 @@ export interface DashboardSpans {
   trend: SpanTrendPoint[];
   attribution: AttributionRow[];
   dim: DashboardDim;
+  /** The brand the token figures are scoped to, or null for all brands. */
+  brand?: string | null;
+  /** True under a brand filter: TTFT percentiles cannot be split per brand. */
+  ttftAllBrands?: boolean;
   // Where span history actually begins: the oldest instant any span log group can
   // still answer for. Probed per request because it MOVES — `aws/spans` keeps 30
   // rolling days while the per-runtime groups never expire. Null when it could not
@@ -2285,7 +2413,41 @@ export interface DashboardSatisfaction {
   simulatedShare?: number;
   trend?: Array<{ day: string; up: number; down: number; downRate: number }>;
   byAgent?: Array<{ agent: string; up: number; down: number }>;
+  /** Votes per brand ("(unattributed)" for rows whose brand cannot be resolved). */
+  byBrand?: Array<{ brand: string; up: number; down: number }>;
+  brand?: string | null;
   recentReasons?: Array<{ ts: string; vote: string; reason: string; source: string }>;
+}
+
+/** One brand's month-to-date tokens against its registry budget. */
+export interface BudgetRow {
+  brand: string;
+  displayName: string;
+  /** null = the brand has no budget set. */
+  budgetTokens: number | null;
+  /** null = usage could not be read (the spans query failed), NOT zero. */
+  usedTokens: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  ratio: number | null;
+}
+
+export interface DashboardBudget {
+  available: boolean;
+  reason?: string;
+  /** `YYYY-MM`, UTC: budgets are read against the calendar month, not the range. */
+  month: string;
+  from: string;
+  brand?: string | null;
+  brands: BudgetRow[];
+  unattributedTokens?: number | null;
+}
+
+/** What a brand filter scoped and what it could not (and why). */
+export interface DashboardBrandFilter {
+  brand: string;
+  filtered: string[];
+  notFiltered: Record<string, string>;
 }
 
 export interface DashboardFastResponse {
@@ -2299,6 +2461,8 @@ export interface DashboardFastResponse {
   abComparison: DashboardAbComparison;
   satisfaction: DashboardSatisfaction;
   release: DashboardRelease;
+  brand?: string | null;
+  brandFilter?: DashboardBrandFilter | null;
 }
 
 export interface DashboardSpansResponse {
@@ -2308,15 +2472,21 @@ export interface DashboardSpansResponse {
   cached: boolean;
   cachedAt?: string;
   spans: DashboardSpans;
+  /** Absent on a backend that predates brand budgets. */
+  budget?: DashboardBudget;
+  brand?: string | null;
+  brandFilter?: DashboardBrandFilter | null;
 }
 
 export async function getDashboardFast(
   range: DashboardRange,
   refresh = false,
+  brand = '',
 ): Promise<DashboardFastResponse> {
   const headers = await authHeaders();
   const qs = new URLSearchParams({ range });
   if (refresh) qs.set('refresh', '1');
+  if (brand) qs.set('brand', brand);
   const res = await fetch(`${getBaseUrl()}/dashboard?${qs}`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -2329,10 +2499,12 @@ export async function getDashboardSpans(
   range: DashboardRange,
   dim: DashboardDim,
   refresh = false,
+  brand = '',
 ): Promise<DashboardSpansResponse> {
   const headers = await authHeaders();
   const qs = new URLSearchParams({ range, part: 'spans', dim });
   if (refresh) qs.set('refresh', '1');
+  if (brand) qs.set('brand', brand);
   const res = await fetch(`${getBaseUrl()}/dashboard?${qs}`, { headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));

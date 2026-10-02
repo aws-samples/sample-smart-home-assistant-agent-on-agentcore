@@ -15,6 +15,10 @@ Two tools:
 Per-user isolation matches iot-control: the partition key is the caller's
 Cognito `sub`, taken from the agent-injected `user_id` rather than anything the
 LLM can set.
+
+Per-brand catalogs match it too: only the caller's BRAND's devices are read or
+listed, the brand coming from the binding of that same `user_id`, and a device
+outside the brand's `deviceIds` is "Unknown device" (shared/device_catalog.py).
 """
 
 import base64
@@ -26,6 +30,7 @@ from decimal import Decimal
 
 import boto3
 
+import brands
 import device_catalog
 
 logger = logging.getLogger()
@@ -33,6 +38,7 @@ logger.setLevel(logging.INFO)
 
 STATE_TABLE = os.environ.get("DEVICE_STATE_TABLE", "smarthome-device-state")
 HISTORY_TABLE = os.environ.get("SENSOR_HISTORY_TABLE", "smarthome-sensor-history")
+SKILLS_TABLE_NAME = os.environ.get("SKILLS_TABLE_NAME", "")
 
 # A day of 5-minute samples is 288 points per metric; the cap keeps a broad
 # question ("temperature this week") from returning thousands of rows into the
@@ -47,6 +53,24 @@ def _table(name):
     if _dynamodb is None:
         _dynamodb = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "us-west-2"))
     return _dynamodb.Table(name)
+
+
+def _skills_table():
+    return _table(SKILLS_TABLE_NAME)
+
+
+def _brand_row(user_sub):
+    """The caller's brand registry row, or None (unbound: the whole catalog).
+
+    Raises when it cannot be decided, and the handler then refuses: fail closed, for
+    the reason at device_catalog.BRAND_SCOPE_UNAVAILABLE. iot-discovery and
+    iot-control carry the same function.
+    """
+    if not SKILLS_TABLE_NAME:
+        raise device_catalog.BrandScopeError("SKILLS_TABLE_NAME is not configured")
+    table = _skills_table()
+    bound = brands.binding(table, user_sub)
+    return device_catalog.brand_row_for(bound, brands.registry(table) if bound else {})
 
 
 def _plain(value):
@@ -115,17 +139,20 @@ def _tool_name(context):
     return ""
 
 
-def query_device_state(user_sub, event):
+def query_device_state(user_sub, event, brand_row=None):
     device_id = event.get("device_id")
     device_type = event.get("device_type")
 
     if device_id or device_type:
-        device, err = device_catalog.resolve_device(device_id, device_type)
+        device, err = device_catalog.resolve_device(device_id, device_type, brand_row)
         if err:
             return {"error": err}
         wanted = [device]
     else:
-        wanted = device_catalog.devices()
+        # "All of them" is all of the BRAND's. The simulator renders only those, so
+        # any other device would read as "not reported yet" (or as a stale row from
+        # before brands had catalogs) for an appliance the user does not have.
+        wanted = device_catalog.devices(brand_row)
 
     table = _table(STATE_TABLE)
     out = []
@@ -158,12 +185,13 @@ def query_device_state(user_sub, event):
     return {"userId": user_sub, "devices": out, "count": len(out)}
 
 
-def query_sensor_history(user_sub, event):
+def query_sensor_history(user_sub, event, brand_row=None):
     device_id = event.get("device_id")
     metric = event.get("metric")
     hours = event.get("hours", 24)
 
-    device, err = device_catalog.resolve_device(device_id, event.get("device_type") or "sensor")
+    device, err = device_catalog.resolve_device(
+        device_id, event.get("device_type") or "sensor", brand_row)
     if err:
         return {"error": err}
 
@@ -247,14 +275,20 @@ def handler(event, context):
         if not user_sub:
             return {"error": "caller identity missing — cannot read devices for unknown user"}
 
+        try:
+            brand_row = _brand_row(user_sub)
+        except Exception as exc:  # noqa: BLE001 - any failure to decide the scope refuses
+            logger.error("brand catalog unavailable for %s: %s", user_sub, exc)
+            return {"error": device_catalog.BRAND_SCOPE_UNAVAILABLE}
+
         tool = _tool_name(context)
         logger.info("Tool name: %s", tool)
 
         # Route on the tool name, falling back to the shape of the request so a
         # direct invocation (tests, CLI) still works.
         if "history" in tool or event.get("metric") or event.get("hours"):
-            return query_sensor_history(user_sub, event)
-        return query_device_state(user_sub, event)
+            return query_sensor_history(user_sub, event, brand_row)
+        return query_device_state(user_sub, event, brand_row)
 
     except Exception as e:
         logger.error("Error: %s", e, exc_info=True)

@@ -49,6 +49,8 @@ export function SatisfactionCards({ data, theme, chartHeight }: Props) {
   const upPct = total ? (up / total) * 100 : 0;
   const trend = data.trend ?? [];
   const byAgent = data.byAgent ?? [];
+  // Only across brands: under a brand filter there is one bucket and it says nothing.
+  const byBrand = data.brand ? [] : (data.byBrand ?? []);
   const reasons = data.recentReasons ?? [];
   const simShare = data.simulatedShare ?? 0;
 
@@ -129,6 +131,19 @@ export function SatisfactionCards({ data, theme, chartHeight }: Props) {
             {byAgent.slice(0, 6).map((r) => (
               <Box key={r.agent} variant="small">
                 {`${r.agent}: 👍 ${r.up} / 👎 ${r.down}`}
+              </Box>
+            ))}
+          </SpaceBetween>
+        </div>
+      )}
+
+      {byBrand.length > 0 && (
+        <div>
+          <Box variant="awsui-key-label">{t('dashboard.satisfaction.byBrand')}</Box>
+          <SpaceBetween size="xxs">
+            {byBrand.map((r) => (
+              <Box key={r.brand} variant="small">
+                {`${r.brand}: 👍 ${r.up} / 👎 ${r.down}`}
               </Box>
             ))}
           </SpaceBetween>

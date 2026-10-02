@@ -31,7 +31,17 @@ GENERATED = [
     # Settings are keyed by sub; a stale copy still resolving sub -> email would
     # read a same-email user of another brand's coordinates.
     ("user_settings.py", ["admin-api", "scenario-runner"]),
+    # The catalog and its brand filter. A stale copy in a device Lambda would serve
+    # a brand devices it does not sell (or refuse ones it does), and nothing errors.
+    ("device_catalog.py", ["iot-control", "iot-discovery", "iot-query",
+                           "scenario-runner", "admin-api"]),
+    ("device-catalog.json", ["iot-control", "iot-discovery", "iot-query",
+                             "scenario-runner", "admin-api"]),
+    ("scenarios.py", ["scenario-runner", "admin-api"]),
 ]
+
+# The same, for the orchestrator, whose container is built from agent/ alone.
+AGENT_GENERATED = ["device_brief.py", "device_catalog.py", "device-catalog.json"]
 
 CASES = [(module, d) for module, dirs in GENERATED for d in dirs]
 
@@ -53,4 +63,19 @@ def test_copy_matches_shared(module, lambda_dir):
     assert copy == canonical, (
         f"cdk/lambda/{lambda_dir}/{module} is stale. CDK packages this copy, so a "
         f"deploy would ship code that differs from shared/{module}. "
+        "Run scripts/01-install-deps.sh.")
+
+
+@pytest.mark.parametrize("module", AGENT_GENERATED, ids=[f"agent/{m}" for m in AGENT_GENERATED])
+def test_agent_copy_matches_shared(module):
+    copy_path = os.path.join(REPO, "agent", module)
+    if not os.path.exists(copy_path):
+        pytest.skip(f"agent/{module} not generated yet — run scripts/01-install-deps.sh")
+    with open(os.path.join(REPO, "shared", module), encoding="utf-8") as fh:
+        canonical = fh.read()
+    with open(copy_path, encoding="utf-8") as fh:
+        copy = fh.read()
+    assert copy == canonical, (
+        f"agent/{module} is stale. The orchestrator's CodeZip is built from agent/, "
+        f"so a deploy would ship code that differs from shared/{module}. "
         "Run scripts/01-install-deps.sh.")

@@ -141,7 +141,11 @@ export function StatusStrip({ fast, spans, spansLoading, theme }: Props) {
       <Tile
         label={t('dashboard.kpi.ttft')}
         value={spansLoading && !spans ? '…' : ms(spans?.totals?.ttftP95Ms)}
-        hint={t('dashboard.kpi.ttftHint')}
+        // Under a brand filter the TTFT stays fleet-wide (a percentile cannot be
+        // rebuilt per brand from per-session rows), and the hint says so.
+        hint={spans?.ttftAllBrands
+          ? `${t('dashboard.kpi.ttftHint')} ${t('dashboard.brandFilter.ttftAllBrands')}`
+          : t('dashboard.kpi.ttftHint')}
         sub={
           <Box variant="small" color="text-body-secondary">
             {`P99 ${spansLoading && !spans ? '…' : ms(spans?.totals?.ttftP99Ms)}`}

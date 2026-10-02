@@ -1,24 +1,40 @@
-"""KB Query Lambda — AgentCore Gateway target for querying the enterprise knowledge base.
+"""KB Query Lambda: the AgentCore Gateway target behind `query_knowledge_base`.
 
-Called by the Strands agent via MCP tool `query_knowledge_base`.
-User identity is extracted from the Gateway's JWT context (not from tool parameters)
-to prevent scope spoofing. Users can only retrieve __shared__ docs plus docs under
-their own scope prefix.
+Who the caller is comes from ONE place: the `user_id` argument. The Gateway's Cedar
+binding `UserIdBinding_query_knowledge_base` (scripts/tool_binding.py) refuses any
+call whose `user_id` is not the verified caller's own `sub`, so by the time a call
+reaches this Lambda the argument IS the caller. This Lambda used to prefer an email
+read from the Gateway's Lambda context over that argument; nothing checks the
+context against the token, so a value that outranks the Cedar-bound argument is the
+one value here nobody verified.
+
+The brand is NOT an argument. It is the caller's binding `(<sub>, "__brand__")` in
+the skills table (shared/brands.py): the row the pre-token trigger writes into the
+`brand` claim, read here directly so no caller can name another brand.
+
+What a caller may retrieve is `kb_scopes.retrieval_filter`: platform documents, their
+brand's documents, and their own. Every failure to establish an identity narrows
+the result toward platform-only; none widens it.
 """
 
 import json
-import os
 import logging
-import base64
+import os
 
 import boto3
-from boto3.dynamodb.conditions import Key
+
+import kb_scopes
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 TABLE_NAME = os.environ.get("SKILLS_TABLE_NAME", "smarthome-skills")
 REGION = os.environ.get("AWS_KB_REGION", os.environ.get("AWS_REGION", "us-west-2"))
+
+# shared/brands.py BINDING_SORT_KEY: the binding row is (<sub>, "__brand__").
+# Not imported: this Lambda needs one GetItem, not the registry. tests/ hold the two
+# values equal.
+BINDING_SORT_KEY = "__brand__"
 
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 table = dynamodb.Table(TABLE_NAME)
@@ -34,79 +50,46 @@ def _get_kb_id():
     return item["knowledgeBaseId"]
 
 
-def _extract_user_identity(event, context):
-    """Extract user email from Gateway JWT context.
+def caller_sub(event):
+    """The Cedar-bound `user_id`, if it has the shape of a sub; else None.
 
-    AgentCore Gateway with CUSTOM_JWT auth validates the JWT and passes
-    identity metadata to the Lambda via context.client_context.custom.
-    We also try decoding the JWT directly if passed in the context.
-
-    Returns the user email or None if identity cannot be determined.
+    A value of any other shape (an email from an agent build that predates the sub
+    binding, a `<brand>_<sub>` Memory actor) cannot have passed an ACTIVE binding,
+    and is treated as no identity at all: platform documents only.
     """
-    # 1. Try context.client_context.custom (Gateway metadata)
-    if hasattr(context, "client_context") and context.client_context:
-        custom = getattr(context.client_context, "custom", None)
-        if isinstance(custom, str):
-            try:
-                custom = json.loads(custom)
-            except (json.JSONDecodeError, TypeError):
-                custom = None
-        if isinstance(custom, dict):
-            logger.info(f"Gateway custom context keys: {list(custom.keys())}")
-            # Try common identity fields
-            for field in ("email", "userEmail", "principalEmail",
-                          "bedrockAgentCorePrincipalEmail"):
-                if custom.get(field):
-                    return custom[field]
-            # Try sub/principalId, then look up email from claims
-            principal_id = custom.get("bedrockAgentCorePrincipalId") or custom.get("sub") or custom.get("principalId")
-            if principal_id:
-                logger.info(f"Found principal ID: {principal_id}")
-                # If we have a JWT token in the context, decode it for email
-                token = custom.get("token") or custom.get("jwt") or custom.get("idToken")
-                if token:
-                    email = _decode_jwt_email(token)
-                    if email:
-                        return email
-                return principal_id
-
-    # 2. Try event-level identity fields (some Gateway versions)
-    for field in ("callerIdentity", "identity", "userIdentity"):
-        identity = event.get(field)
-        if isinstance(identity, dict):
-            email = identity.get("email") or identity.get("userEmail")
-            if email:
-                return email
-
-    return None
+    value = event.get("user_id")
+    return value if kb_scopes.valid_owner(value) else None
 
 
-def _decode_jwt_email(token):
-    """Decode JWT payload to extract email claim (no signature verification — Gateway already validated)."""
-    try:
-        parts = token.replace("Bearer ", "").split(".")
-        if len(parts) < 2:
-            return None
-        # Add padding
-        payload = parts[1] + "=" * (4 - len(parts[1]) % 4)
-        claims = json.loads(base64.urlsafe_b64decode(payload))
-        return claims.get("email")
-    except Exception:
+def caller_brand(sub):
+    """The brand `sub` is bound to, or None (unbound, malformed, or unreadable).
+
+    A read failure is logged and treated as no brand: the caller still gets the
+    platform documents and their own, and loses only their brand's, which is the
+    least-privilege direction.
+    """
+    if not sub:
         return None
+    try:
+        item = table.get_item(
+            Key={"userId": sub, "skillName": BINDING_SORT_KEY}).get("Item") or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.error("brand binding read failed for %s...: %s", sub[:8], exc)
+        return None
+    brand = item.get("brand")
+    if brand and not kb_scopes.valid_brand(brand):
+        logger.warning("binding of %s... names a malformed brand %r; ignored", sub[:8], brand)
+        return None
+    return brand or None
 
 
 def handler(event, context):
-    """Handle MCP tool invocation from AgentCore Gateway.
+    """Handle one `query_knowledge_base` call from the AgentCore Gateway.
 
-    Expected input (from MCP tool schema):
-      - query (str, required): The search query
-      - user_id (str, optional): User email for scoped retrieval
-
-    Security model:
-      - Gateway CUSTOM_JWT auth validates the user's JWT before this Lambda is invoked
-      - Cedar policy controls which users can call this tool at all
-      - The agent receives actor_id from the verified AgentCore Runtime context
-      - user_id parameter is trusted because it flows from: JWT → Runtime → Agent → Tool call
+    Input (the tool's inputSchema):
+      - query (str, required): the search query
+      - user_id (str): the caller's sub, set by the agent from the verified token
+        and re-checked by the Gateway's Cedar binding
     """
     logger.info("KB Query event: %s", json.dumps(event, default=str))
 
@@ -118,28 +101,13 @@ def handler(event, context):
     if not kb_id:
         return {"error": "Knowledge base not initialized. Ask an administrator to set it up."}
 
-    # Try Gateway JWT context first, fall back to tool parameter
-    user_email = _extract_user_identity(event, context)
-    if not user_email:
-        user_email = event.get("user_id")
-    if user_email:
-        logger.info(f"User identity: {user_email}")
+    sub = caller_sub(event)
+    brand = caller_brand(sub)
+    if sub:
+        logger.info("caller sub=%s... brand=%s", sub[:8], brand or "-")
     else:
-        logger.warning("No user identity available — returning shared docs only")
-
-    # Build metadata filter: user sees __shared__ docs + their own docs
-    if user_email:
-        retrieval_filter = {
-            "orAll": [
-                {"equals": {"key": "scope", "value": "__shared__"}},
-                {"equals": {"key": "scope", "value": user_email}},
-            ]
-        }
-    else:
-        # No identity — safe default: shared docs only
-        retrieval_filter = {
-            "equals": {"key": "scope", "value": "__shared__"}
-        }
+        logger.warning("no usable user_id; returning platform documents only")
+    retrieval_filter = kb_scopes.retrieval_filter(sub, brand)
 
     try:
         resp = bedrock_runtime.retrieve(

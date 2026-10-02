@@ -1,14 +1,14 @@
 """Gateway tools for the knowledge-QA agent, built per request.
 
-One tool, but with a wrinkle that matters: the knowledge base scopes retrieval by
-the user's EMAIL, not by their Cognito `sub`. Device state partitions on `sub`;
-the KB's metadata filter matches `scope` against `__shared__` plus the caller's
-email. Passing the sub here is not a permissions hole — the filter simply matches
-nothing private, so the user silently loses their own documents and sees only the
-shared ones. That is the kind of failure nobody reports as a bug.
+One tool, scoped like every other per-user tool: by the caller's Cognito `sub`.
+The knowledge base used to scope by EMAIL, and this module passed `caller.email`.
+An email is not unique across brands (two brands can each have a user with the
+same one), so documents are now owned by sub (shared/kb_scopes.py) and the Gateway's
+Cedar binding requires `user_id == principal.id`, the sub. An email here would now
+be refused outright, so there is deliberately no email fallback.
 
-`common.server` verifies both values off the same idToken, so `caller.email` is as
-trustworthy as `caller.sub`; it just answers a different question.
+The brand is not passed: the kb-query Lambda reads the caller's brand from their
+server-side binding, so a request cannot name another brand.
 """
 
 from __future__ import annotations
@@ -36,13 +36,6 @@ def build_tools(caller) -> list:
             "the user's tool permissions", caller.sub[:8])
         return []
 
-    if not caller.email:
-        # Worth logging loudly: retrieval still works, but only over shared docs,
-        # and the user's own uploads become invisible with no error anywhere.
-        logger.warning(
-            "no email on the verified token for sub=%s... — knowledge base "
-            "retrieval will cover shared documents only", caller.sub[:8])
-
     from strands import tool as strands_tool
 
     @strands_tool
@@ -54,8 +47,6 @@ def build_tools(caller) -> list:
         keywords — this is a vector search, so a phrase that reads like the target
         document retrieves better than a single word. Search again with different
         wording before concluding something is absent."""
-        # `user_id` here is the EMAIL, not the sub — see the module docstring.
-        return session.call(QUERY_KB, {"query": query},
-                            user_id=caller.email or caller.sub)
+        return session.call(QUERY_KB, {"query": query}, user_id=caller.sub)
 
     return [query_knowledge_base]

@@ -23,11 +23,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-# The project resolves a caller to email -> cognito:username -> sub, everywhere:
-# the runtime, the chatbot's polling, and `_caller_id`. Feedback rows follow the
-# same rule so a self-access check agrees with how the row was written.
+# What the chatbot sends as `userId` (its email || username || sub). The ROW is
+# keyed by the verified token's sub (VERIFIED_SUB) whatever the body says: users of
+# different brands can share an email, and keyed by it they would share a row.
 USER_SUB = "u@example.com"
 OTHER_SUB = "someone-else@example.com"
+VERIFIED_SUB = "11112222-3333-4444-5555-666677778888"
 
 
 def _load_index():
@@ -41,10 +42,12 @@ def _load_dashboard():
     return importlib.reload(dashboard)
 
 
-def _event(body, sub=USER_SUB, groups="", action="feedback"):
-    claims = {"sub": "11112222-3333-4444-5555-666677778888", "email": sub}
+def _event(body, sub=USER_SUB, groups="", action="feedback", brand=None):
+    claims = {"sub": VERIFIED_SUB, "email": sub}
     if groups:
         claims["cognito:groups"] = groups
+    if brand is not None:
+        claims["brand"] = brand
     return {
         "resource": "/sessions",
         "httpMethod": "POST",
@@ -76,6 +79,10 @@ def idx(monkeypatch):
     mod = _load_index()
     table = _FakeTable()
     monkeypatch.setattr(mod, "_feedback_table", lambda: table)
+    # No binding unless a test sets one; never a live GetItem.
+    bindings = {}
+    monkeypatch.setattr(mod, "_bound_brand", lambda sub: bindings.get(sub, ""))
+    mod._test_bindings = bindings
     return mod, table
 
 
@@ -99,18 +106,105 @@ def test_feedback_route_is_reached_without_admin_group(idx):
     assert mod._dispatch(ev, None)["statusCode"] == 200
 
 
-def test_a_user_cannot_vote_as_someone_else(idx):
-    """Self-or-admin: otherwise one account could skew another's numbers."""
-    mod, _ = idx
+def test_a_user_naming_someone_else_still_votes_only_as_themselves(idx):
+    """The body is not trusted: the vote lands on the caller's own row, so one
+    account cannot skew another's numbers, and the chatbot is never refused for
+    whichever identifier it happened to send."""
+    mod, table = idx
     resp = mod._dispatch(_event({"userId": OTHER_SUB, "vote": "up", "turnId": "t1"}), None)
-    assert resp["statusCode"] == 403
+    assert resp["statusCode"] == 200
+    assert table.puts[0]["userId"] == VERIFIED_SUB
 
 
-def test_an_admin_may_submit_on_behalf_of_a_user(idx):
-    mod, _ = idx
+def test_the_row_is_keyed_by_the_verified_sub_never_the_email(idx):
+    mod, table = idx
+    mod._dispatch(_event({"userId": USER_SUB, "vote": "up", "turnId": "t1"}), None)
+    assert table.puts[0]["userId"] == VERIFIED_SUB
+
+
+def test_an_admin_may_submit_on_behalf_of_a_user_resolved_to_their_sub(idx, monkeypatch):
+    """The simulator's path. The named user resolves through the directory to one
+    sub, and the brand is THAT user's binding, not the admin's."""
+    import user_keys
+    mod, table = idx
+    monkeypatch.setattr(mod, "_resolve_user",
+                        lambda ident: user_keys.ResolvedUser(key="sub-other", email=ident))
+    mod._test_bindings["sub-other"] = "aws-b"
+    resp = mod._dispatch(
+        _event({"userId": OTHER_SUB, "vote": "up", "turnId": "t1"}, groups="admin",
+               brand="aws-a"), None)
+    assert resp["statusCode"] == 200
+    assert table.puts[0]["userId"] == "sub-other"
+    assert table.puts[0]["brand"] == "aws-b"
+
+
+def test_an_admin_naming_an_email_several_users_share_is_refused(idx, monkeypatch):
+    """Never a guess: picking one would file the vote under the wrong person."""
+    import user_keys
+    mod, table = idx
+
+    def ambiguous(ident):
+        raise user_keys.AmbiguousEmail(f"{ident} is used by 2 users")
+
+    monkeypatch.setattr(mod, "_resolve_user", ambiguous)
     resp = mod._dispatch(
         _event({"userId": OTHER_SUB, "vote": "up", "turnId": "t1"}, groups="admin"), None)
-    assert resp["statusCode"] == 200
+    assert resp["statusCode"] == 409
+    assert not table.puts
+
+
+def test_an_admin_cannot_file_a_vote_under_a_configuration_scope(idx, monkeypatch):
+    import user_keys
+    mod, table = idx
+    monkeypatch.setattr(mod, "_resolve_user",
+                        lambda ident: user_keys.ResolvedUser(key="__brand_aws-b__"))
+    resp = mod._dispatch(_event({"userId": "__brand_aws-b__", "vote": "up",
+                                 "turnId": "t1"}, groups="admin"), None)
+    assert resp["statusCode"] == 400
+    assert not table.puts
+
+
+def test_an_admin_voting_as_themselves_is_keyed_by_their_own_sub(idx, monkeypatch):
+    mod, table = idx
+    monkeypatch.setattr(mod, "_resolve_user", lambda ident: pytest.fail("no lookup"))
+    mod._dispatch(_event({"userId": USER_SUB, "vote": "up", "turnId": "t1"},
+                         groups="admin"), None)
+    assert table.puts[0]["userId"] == VERIFIED_SUB
+
+
+def test_a_vote_records_the_callers_brand_claim(idx):
+    mod, table = idx
+    mod._dispatch(_event({"vote": "up", "turnId": "t1"}, brand="aws-b"), None)
+    assert table.puts[0]["brand"] == "aws-b"
+
+
+def test_without_a_brand_claim_the_binding_decides(idx):
+    mod, table = idx
+    mod._test_bindings[VERIFIED_SUB] = "aws-a"
+    mod._dispatch(_event({"vote": "up", "turnId": "t1"}), None)
+    assert table.puts[0]["brand"] == "aws-a"
+
+
+def test_a_malformed_brand_claim_is_no_brand_and_the_binding_decides(idx):
+    mod, table = idx
+    mod._test_bindings[VERIFIED_SUB] = "aws-a"
+    mod._dispatch(_event({"vote": "up", "turnId": "t1"}, brand="AWS_B"), None)
+    assert table.puts[0]["brand"] == "aws-a"
+
+
+def test_an_unbound_caller_stores_no_empty_brand(idx):
+    """"" would short-circuit the dashboard's binding fallback."""
+    mod, table = idx
+    mod._dispatch(_event({"vote": "up", "turnId": "t1"}), None)
+    assert "brand" not in table.puts[0]
+
+
+def test_a_request_without_a_verified_sub_is_refused(idx):
+    mod, table = idx
+    ev = _event({"vote": "up", "turnId": "t1"})
+    ev["requestContext"]["authorizer"]["claims"].pop("sub")
+    assert mod._dispatch(ev, None)["statusCode"] == 401
+    assert not table.puts
 
 
 def test_unknown_sessions_action_is_rejected(idx):
@@ -139,10 +233,11 @@ def test_turn_id_is_required(idx):
     assert not table.puts
 
 
-def test_user_id_is_required(idx):
-    mod, _ = idx
+def test_user_id_is_not_required_because_the_token_decides(idx):
+    mod, table = idx
     resp = mod._dispatch(_event({"vote": "up", "turnId": "t1"}), None)
-    assert resp["statusCode"] == 400
+    assert resp["statusCode"] == 200
+    assert table.puts[0]["userId"] == VERIFIED_SUB
 
 
 def test_reason_is_truncated(idx):

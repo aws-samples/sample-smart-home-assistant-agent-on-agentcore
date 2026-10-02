@@ -12,8 +12,12 @@ import pytest
 
 
 @pytest.fixture
-def mod(lambda_module):
-    return lambda_module("iot_discovery_index")
+def mod(lambda_module, brand_table):
+    module = lambda_module("iot_discovery_index")
+    # An unbound caller, so these tests see the whole catalog as they always did.
+    # The per-brand rules are in test_brand_catalog.py.
+    brand_table(module)
+    return module
 
 
 def _ctx():

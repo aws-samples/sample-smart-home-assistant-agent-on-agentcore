@@ -9,6 +9,22 @@ Two-stage by design:
   GET /dashboard?range=7d                    → fast part (~2s)
   GET /dashboard?range=7d&part=spans&dim=user → slow part (Logs Insights, 10-20s)
 
+Both take `brand=<id>` to scope the page to one brand. Not every panel CAN be
+scoped, and the payload says which (`brandFilter`):
+
+  filtered      satisfaction (each vote records its brand), the release panel's
+                tenant-override count, token trend/attribution/totals (spans carry
+                `session.id`, the sessions table maps it to a brand), the budget
+  not filtered  health, evaluations, A/B: CloudWatch metrics whose only dimensions
+                are the runtime / service.name / eval config, with no brand
+                dimension to select on; release versions and endpoints, which are
+                platform objects; TTFT percentiles, because a percentile cannot be
+                recombined from per-session rows after the fact (they stay
+                all-brands and are labelled so)
+
+A session row that predates `brand` resolves through the user's binding
+`(<sub>, "__brand__")`; one keyed by an email (pre-sub rows) stays unattributed.
+
 The fast part is CloudWatch GetMetricData + AgentCore control-plane calls.
 The slow part is a Logs Insights query over `aws/spans` — TTFT is NOT
 available as a CloudWatch metric (the `bedrock-agentcore` OTel namespace
@@ -33,6 +49,8 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
+import brand_quotas
+import brands
 import config_layers
 
 logger = logging.getLogger(__name__)
@@ -99,7 +117,25 @@ SPANS_QUERY_BUDGET_SECONDS = 22
 # `tests/test_dashboard_ranges.py` asserts one start_query per query regardless of
 # window length, so this cannot be "optimised" back into a data-loss bug.
 RANGES = {"24h": 1, "7d": 7, "30d": 30, "60d": 60, "90d": 90}
-DIMS = ("user", "tenant", "agent")
+DIMS = ("user", "tenant", "agent", "brand")
+
+# The bucket for tokens or votes whose brand (or user) could not be resolved: an
+# email-keyed session row from before the sub migration, or a session the sessions
+# table never saw. Reported as its own bucket rather than dropped, so the per-brand
+# totals visibly do not add up to the fleet total instead of silently not doing so.
+UNATTRIBUTED = "(unattributed)"
+
+# Panels the `brand` filter cannot scope, and why. Returned in `brandFilter` so the
+# console can label them rather than imply they were filtered.
+NOT_BRAND_FILTERABLE = {
+    "health": "CloudWatch runtime metrics have no brand dimension",
+    "evaluations": "evaluation metrics are dimensioned by service.name only",
+    "abComparison": "A/B metrics are dimensioned by eval config and service.name only",
+    "release": "runtime versions, endpoints and A/B tests are platform-wide; only the "
+               "tenant-override count is per brand",
+}
+TTFT_NOT_FILTERABLE = ("TTFT percentiles cannot be recombined per brand from "
+                       "per-session rows; they are for all brands")
 
 # The satisfaction card's bucket for votes on turns that consulted nothing: the
 # orchestrator answered from its own model, with no A2A specialist and no tool.
@@ -483,6 +519,109 @@ def _cache_put(key, payload):
 
 
 # ---------------------------------------------------------------------------
+# Brand attribution
+# ---------------------------------------------------------------------------
+
+def _brand_registry():
+    """{brandId: registry row} (brands.py, ACTIVE only), or {} when unreadable.
+
+    {} degrades the page (no labels, no budgets) rather than failing it: every
+    panel here is independent, and the registry is decoration for most of them.
+    """
+    try:
+        return dict(brands.registry(_table()))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("brand registry unreadable: %s", e)
+        return {}
+
+
+def _ddb_resource():
+    return boto3.resource("dynamodb", region_name=AWS_REGION)
+
+
+def _brand_bindings(subs):
+    """{sub: bound brand} for many users at once (BatchGetItem, 100 keys a call).
+
+    Only for rows that do not carry their own `brand`: session and feedback rows
+    written before the field existed. Unbound subs are left out; a failure returns
+    what was read so far, because an unattributed bucket is an honest answer and a
+    500 is not.
+    """
+    out = {}
+    keys = [{"userId": s, "skillName": brands.BINDING_SORT_KEY}
+            for s in dict.fromkeys(subs) if s]
+    if not keys:
+        return out
+    try:
+        resource = _ddb_resource()
+        for start in range(0, len(keys), 100):
+            request = {SKILLS_TABLE_NAME: {"Keys": keys[start:start + 100],
+                                           "ProjectionExpression": "userId, brand"}}
+            for _attempt in range(5):
+                resp = resource.batch_get_item(RequestItems=request)
+                for item in (resp.get("Responses") or {}).get(SKILLS_TABLE_NAME, []):
+                    bound = str(item.get("brand") or "")
+                    if config_layers.valid_brand_id(bound):
+                        out[item["userId"]] = bound
+                request = resp.get("UnprocessedKeys") or {}
+                if not request:
+                    break
+    except Exception as e:  # noqa: BLE001
+        logger.warning("brand bindings unreadable: %s", e)
+    return out
+
+
+def _resolvable_sub(key):
+    """Whether a row key can have a binding: a real user key that is not an email."""
+    return bool(key) and "@" not in key and config_layers.is_user_key(key)
+
+
+def _fill_brands(rows, key_field="userId"):
+    """Give each row (a dict with `brand` possibly "") its user's bound brand."""
+    missing = {r.get(key_field, "") for r in rows
+               if not r.get("brand") and _resolvable_sub(r.get(key_field, ""))}
+    if not missing:
+        return
+    bound = _brand_bindings(missing)
+    for r in rows:
+        if not r.get("brand"):
+            r["brand"] = bound.get(r.get(key_field, ""), "")
+
+
+def _brand_entry_modes(brand_ids):
+    """{brand: entryEnvironment mode} for brands that have a brand-level row.
+
+    The row is `("__brand_<id>__", "__tenant_env__")` (tenant_env.py). A brand with
+    no row is left out: it follows the platform default.
+    """
+    out = {}
+    t = _table()
+    for brand in brand_ids:
+        scope = config_layers.brand_scope(brand)
+        if not scope:
+            continue
+        try:
+            item = t.get_item(Key={"userId": scope, "skillName": "__tenant_env__"}).get("Item")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("brand tenant_env read failed for %s: %s", brand, e)
+            continue
+        if item:
+            out[brand] = item.get("mode", "default")
+    return out
+
+
+def _memo(fn):
+    """Call `fn` at most once; the spans part and the budget share one scan."""
+    box = {}
+
+    def get():
+        if "value" not in box:
+            box["value"] = fn()
+        return box["value"]
+    return get
+
+
+# ---------------------------------------------------------------------------
 # Block 1 — health (CloudWatch metrics)
 # ---------------------------------------------------------------------------
 
@@ -842,7 +981,31 @@ def _count_tenant_overrides():
         return 0
 
 
-def _fetch_release():
+def _tenant_override_counts(brand=""):
+    """(per-user canaries, brand-level canaries), optionally for one brand.
+
+    A brand-level entry environment (`("__brand_<id>__", "__tenant_env__")`) other
+    than "default" puts every user of that brand on the canary, so it is a tenant
+    override too; it is counted separately because it is one row for many users.
+    With `brand`, only that brand's users (by binding) and that brand's row count.
+    """
+    try:
+        user_rows = _user_tenant_rows()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("tenant_env count failed: %s", e)
+        user_rows = {}
+    if brand:
+        bound = _brand_bindings(k for k in user_rows if _resolvable_sub(k))
+        users = sum(1 for k in user_rows if bound.get(k) == brand)
+        brand_ids = [brand]
+    else:
+        users = len(user_rows)
+        brand_ids = sorted(_brand_registry())
+    modes = _brand_entry_modes(brand_ids)
+    return users, {b: m for b, m in modes.items() if m and m != "default"}
+
+
+def _fetch_release(brand=""):
     if not RUNTIME_ARN:
         return {"available": False, "reason": "AGENT_RUNTIME_ARN not configured"}
     runtime_id = _runtime_id_from_arn(RUNTIME_ARN)
@@ -892,7 +1055,7 @@ def _fetch_release():
     except Exception as e:  # noqa: BLE001
         logger.warning("list_ab_tests failed: %s", e)
 
-    tenant_overrides = _count_tenant_overrides()
+    tenant_overrides, brand_overrides = _tenant_override_counts(brand)
 
     # Rollback / version-switch history. CloudTrail retains 90 days, so this
     # is a recent-history view, not a full audit log.
@@ -932,7 +1095,11 @@ def _fetch_release():
         "abTests": ab_tests,
         "abRunning": ab_running,
         "tenantOverrides": tenant_overrides,
-        "rolloutStage": _rollout_stage(ab_running, tenant_overrides),
+        # {brand: mode} for brands whose whole user base is on a non-default
+        # entry environment. With `brand`, at most that one brand.
+        "brandOverrides": brand_overrides,
+        "brand": brand or None,
+        "rolloutStage": _rollout_stage(ab_running, tenant_overrides + len(brand_overrides)),
         "rollbackHistory": history,
         "historyRetentionDays": 90,
     }
@@ -942,8 +1109,11 @@ def _fetch_release():
 # Block 2 — TTFT + token split (Logs Insights over aws/spans)
 # ---------------------------------------------------------------------------
 
-def _run_logs_insights(query, days, deadline=None):
+def _run_logs_insights(query, days, deadline=None, start_time=None):
     """Start a Logs Insights query and poll to completion.
+
+    The window is the last `days`, or from `start_time` (epoch seconds) to now when
+    given: the budget's month-to-date does not line up with any range.
 
     Mirrors the polling shape of index.py's `_fetch_token_totals_7d`: bounded
     wait, stop_query on timeout, empty result on any failure so the caller can
@@ -961,7 +1131,7 @@ def _run_logs_insights(query, days, deadline=None):
         logger.warning("Logs Insights budget exhausted before start_query")
         return None
     end_time = int(time.time())
-    start_time = end_time - days * 86400
+    start_time = int(start_time) if start_time is not None else end_time - days * 86400
     groups = _spans_log_groups()
     if not groups:
         logger.info("no span log group exists; spans block unavailable")
@@ -1017,24 +1187,61 @@ def _num(row, key, default=0.0):
         return default
 
 
-def _fetch_spans(days, dim):
+# Common head of every spans query: Strands model-call spans of this project's
+# runtimes. The TTFT presence filter is what selects model-call spans (the ones
+# that carry gen_ai.usage), so every token figure on the page, the budget's
+# included, counts the same spans.
+def _span_query_head():
+    return ('filter scope.name = "strands.telemetry.tracer"\n'
+            '| filter ispresent(attributes.gen_ai.server.time_to_first_token)\n'
+            + _spans_service_filter())
+
+
+_TOKEN_SUMS = (' sum(attributes.gen_ai.usage.input_tokens) as inTok,'
+               ' sum(attributes.gen_ai.usage.output_tokens) as outTok')
+
+
+def _session_brand(owners, session_id):
+    return (owners.get(session_id) or {}).get("brand") or ""
+
+
+def _fold_by_session(rows):
+    """Per-(day, session, model, svc) rows -> per-(session, model, svc) rows."""
+    folded = {}
+    for r in rows:
+        key = (r.get("sessionId", ""), r.get("model", ""), r.get("svc", ""))
+        slot = folded.setdefault(key, {"sessionId": key[0], "model": key[1], "svc": key[2],
+                                       "n": 0.0, "inTok": 0.0, "outTok": 0.0})
+        slot["n"] += _num(r, "n")
+        slot["inTok"] += _num(r, "inTok")
+        slot["outTok"] += _num(r, "outTok")
+    return list(folded.values())
+
+
+def _fetch_spans(days, dim, brand="", deadline=None, owners=None):
     """Daily TTFT percentiles + input/output token split, plus attribution.
 
     Two queries because Logs Insights can't group by both a time bin and a
     session id in one `stats` and still give clean per-day rows. Both share one
     deadline so the pair can never blow the API Gateway 29s ceiling.
+
+    With `brand`, the second query is grouped by day AND session instead, so the
+    token trend, totals and attribution can keep only that brand's sessions (via
+    `owners`: session.id -> the sessions-table row's brand). The TTFT percentiles
+    still come from the first query, for all brands, and `ttftAllBrands` says so:
+    a p95 cannot be rebuilt from per-session rows.
     """
-    deadline = time.time() + SPANS_QUERY_BUDGET_SECONDS
-    svc_filter = _spans_service_filter()
+    if deadline is None:
+        deadline = time.time() + SPANS_QUERY_BUDGET_SECONDS
+    if owners is None:
+        owners = _memo(_session_owners)
+    head = _span_query_head()
     daily = _run_logs_insights(
-        'filter scope.name = "strands.telemetry.tracer"\n'
-        '| filter ispresent(attributes.gen_ai.server.time_to_first_token)\n'
-        + svc_filter +
+        head +
         '| stats count(*) as n,'
         ' pct(attributes.gen_ai.server.time_to_first_token, 95) as ttftP95,'
         ' pct(attributes.gen_ai.server.time_to_first_token, 99) as ttftP99,'
-        ' sum(attributes.gen_ai.usage.input_tokens) as inTok,'
-        ' sum(attributes.gen_ai.usage.output_tokens) as outTok'
+        + _TOKEN_SUMS +
         ' by bin(1d) as day\n'
         '| sort day asc\n'
         '| limit 100',
@@ -1042,7 +1249,8 @@ def _fetch_spans(days, dim):
         deadline,
     )
     if daily is None:
-        return {"available": False, "reason": "spans query failed or unavailable"}
+        return {"available": False, "reason": "spans query failed or unavailable",
+                "brand": brand or None}
 
     trend = [{
         "day": r.get("day", ""),
@@ -1053,24 +1261,51 @@ def _fetch_spans(days, dim):
         "outputTokens": int(_num(r, "outTok")),
     } for r in daily]
 
-    overall = _run_logs_insights(
-        'filter scope.name = "strands.telemetry.tracer"\n'
-        '| filter ispresent(attributes.gen_ai.server.time_to_first_token)\n'
-        + svc_filter +
-        '| stats count(*) as n,'
-        ' pct(attributes.gen_ai.server.time_to_first_token, 95) as ttftP95,'
-        ' pct(attributes.gen_ai.server.time_to_first_token, 99) as ttftP99,'
-        ' sum(attributes.gen_ai.usage.input_tokens) as inTok,'
-        ' sum(attributes.gen_ai.usage.output_tokens) as outTok'
-        ' by attributes.session.id as sessionId,'
-        ' attributes.gen_ai.request.model as model,'
-        ' resource.attributes.service.name as svc\n'
-        '| limit 1000',
-        days,
-        deadline,
-    ) or []
+    if brand:
+        per_day = _run_logs_insights(
+            head +
+            '| stats count(*) as n,' + _TOKEN_SUMS +
+            ' by bin(1d) as day, attributes.session.id as sessionId,'
+            ' attributes.gen_ai.request.model as model,'
+            ' resource.attributes.service.name as svc\n'
+            '| limit 10000',
+            days,
+            deadline,
+        )
+        if per_day is None:
+            # Not zeros: the fleet trend above would then read as "this brand
+            # used nothing", which is the measured-zero / no-data confusion.
+            return {"available": False, "reason": "per-brand spans query failed or "
+                                                  "unavailable", "brand": brand}
+        sessions = owners()
+        mine = [r for r in per_day
+                if _session_brand(sessions, r.get("sessionId", "")) == brand]
+        by_day = {}
+        for r in mine:
+            slot = by_day.setdefault(str(r.get("day", "")), [0, 0, 0])
+            slot[0] += int(_num(r, "n"))
+            slot[1] += int(_num(r, "inTok"))
+            slot[2] += int(_num(r, "outTok"))
+        for point in trend:
+            n, tin, tout = by_day.get(str(point["day"]), (0, 0, 0))
+            point.update(n=n, inputTokens=tin, outputTokens=tout)
+        overall = _fold_by_session(mine)
+    else:
+        overall = _run_logs_insights(
+            head +
+            '| stats count(*) as n,'
+            ' pct(attributes.gen_ai.server.time_to_first_token, 95) as ttftP95,'
+            ' pct(attributes.gen_ai.server.time_to_first_token, 99) as ttftP99,'
+            + _TOKEN_SUMS +
+            ' by attributes.session.id as sessionId,'
+            ' attributes.gen_ai.request.model as model,'
+            ' resource.attributes.service.name as svc\n'
+            '| limit 1000',
+            days,
+            deadline,
+        ) or []
 
-    attribution = _attribute(overall, dim)
+    attribution = _attribute(overall, dim, owners=owners)
 
     tot_in = sum(t["inputTokens"] for t in trend)
     tot_out = sum(t["outputTokens"] for t in trend)
@@ -1082,6 +1317,9 @@ def _fetch_spans(days, dim):
         "trend": trend,
         "attribution": attribution,
         "dim": dim,
+        "brand": brand or None,
+        # The TTFT figures are fleet-wide even under a brand filter; see above.
+        "ttftAllBrands": bool(brand),
         # Where span history actually begins. The UI notes it rather than
         # rendering the pre-horizon days as zeros: "no telemetry yet" and
         # "measured zero" look identical on a chart and mean opposite things.
@@ -1098,7 +1336,82 @@ def _fetch_spans(days, dim):
     }
 
 
-def _fetch_satisfaction(days):
+def _month_start(now=None):
+    now = now or datetime.now(timezone.utc)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _fetch_budget(brand="", deadline=None, owners=None, registry=None):
+    """Per-brand month-to-date tokens against the registry's `tokenBudgetMonthly`.
+
+    Month-to-date in UTC, whatever the page's range: a monthly budget is read
+    against the calendar month, and a 7d window would understate it. One more Logs
+    Insights query (tokens per session since the 1st), attributed to brands the
+    same way as the token panels (session.id -> session row brand -> binding).
+
+    Every active brand is listed, with `budgetTokens: null` when it has no budget,
+    so the card can say "no budget set" rather than hiding the brand. A budget is a
+    REPORTING line: nothing enforces it (the enforced limit is the request quota).
+    When the query fails the brands are still listed with `usedTokens: null` and
+    `available: false`: "usage unknown" is not "nothing used".
+    """
+    if deadline is None:
+        deadline = time.time() + SPANS_QUERY_BUDGET_SECONDS
+    if owners is None:
+        owners = _memo(_session_owners)
+    if registry is None:
+        registry = _brand_registry()
+    start = _month_start()
+    rows = _run_logs_insights(
+        _span_query_head() +
+        '| stats' + _TOKEN_SUMS + ' by attributes.session.id as sessionId\n'
+        '| limit 10000',
+        0, deadline, start_time=int(start.timestamp()),
+    )
+    used, unattributed = {}, 0
+    if rows is not None:
+        sessions = owners()
+        for r in rows:
+            b = _session_brand(sessions, r.get("sessionId", ""))
+            tin, tout = int(_num(r, "inTok")), int(_num(r, "outTok"))
+            if not b:
+                unattributed += tin + tout
+                continue
+            slot = used.setdefault(b, [0, 0])
+            slot[0] += tin
+            slot[1] += tout
+    ids = sorted(set(registry) | set(used))
+    if brand:
+        ids = [brand]
+    out = []
+    for b in ids:
+        budget = brand_quotas.budget_of(registry.get(b))
+        tin, tout = used.get(b, (0, 0))
+        total = tin + tout if rows is not None else None
+        out.append({
+            "brand": b,
+            "displayName": (registry.get(b) or {}).get("displayName") or b,
+            "budgetTokens": budget,
+            "usedTokens": total,
+            "inputTokens": tin if rows is not None else None,
+            "outputTokens": tout if rows is not None else None,
+            "ratio": (total / budget) if (budget and total is not None) else None,
+        })
+    result = {
+        "available": rows is not None,
+        "month": start.strftime("%Y-%m"),
+        "from": start.isoformat().replace("+00:00", "Z"),
+        "brand": brand or None,
+        "brands": out,
+    }
+    if rows is None:
+        result["reason"] = "spans query failed or unavailable"
+    if not brand:
+        result["unattributedTokens"] = unattributed if rows is not None else None
+    return result
+
+
+def _fetch_satisfaction(days, brand=""):
     """Real thumbs up/down, aggregated from the feedback table.
 
     Replaced a hardcoded `MOCK_SATISFACTION` block in the console. The card was
@@ -1109,6 +1422,10 @@ def _fetch_satisfaction(days):
     `available: False` when nobody has voted, and the UI renders "no feedback
     yet". It must NOT fall back to a zero CSAT: an empty table and universal
     dissatisfaction look the same on a gauge and mean opposite things.
+
+    Each vote's brand is the row's own `brand` (recorded from the voter's verified
+    claim), else the voter's binding; an email-keyed row from before either stays
+    unattributed. `byBrand` always covers every brand; `brand` keeps only one.
     """
     start = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     items = []
@@ -1130,9 +1447,24 @@ def _fetch_satisfaction(days):
         logger.warning("feedback scan failed: %s", e)
         return {"available": False, "reason": "feedback table unreadable"}
 
-    rows = [i for i in items if str(i.get("ts", "")) >= start]
+    rows = [dict(i) for i in items if str(i.get("ts", "")) >= start]
+    for r in rows:
+        r["brand"] = str(r.get("brand") or "")
+    _fill_brands(rows)
+
+    per_brand = {}
+    for r in rows:
+        bucket = per_brand.setdefault(r["brand"] or UNATTRIBUTED, {"up": 0, "down": 0})
+        bucket["up" if r.get("vote") == "up" else "down"] += 1
+    by_brand = [{"brand": b, "up": v["up"], "down": v["down"]}
+                for b, v in sorted(per_brand.items(),
+                                   key=lambda kv: -(kv[1]["up"] + kv[1]["down"]))]
+
+    if brand:
+        rows = [r for r in rows if r["brand"] == brand]
     if not rows:
-        return {"available": False, "reason": "no feedback in window"}
+        return {"available": False, "reason": "no feedback in window",
+                "brand": brand or None, "byBrand": by_brand}
 
     up = sum(1 for r in rows if r.get("vote") == "up")
     down = sum(1 for r in rows if r.get("vote") == "down")
@@ -1170,6 +1502,7 @@ def _fetch_satisfaction(days):
 
     return {
         "available": True,
+        "brand": brand or None,
         "thumbsUp": up,
         "thumbsDown": down,
         # A 1-5 CSAT derived from a two-way vote, stated as such. Reporting the
@@ -1188,21 +1521,23 @@ def _fetch_satisfaction(days):
             {"agent": a, "up": v["up"], "down": v["down"]}
             for a, v in sorted(per_agent.items(), key=lambda kv: -(kv[1]["up"] + kv[1]["down"]))
         ],
+        "byBrand": by_brand,
         "recentReasons": [
             {"ts": str(r.get("ts", "")), "vote": r.get("vote", ""),
              "reason": str(r.get("reason", ""))[:400],
-             "source": r.get("source", "user")}
+             "source": r.get("source", "user"), "brand": r["brand"] or None}
             for r in recent
         ],
     }
 
 
 def _session_owners():
-    """Map runtime sessionId → {"userId", "email"} from the sessions table.
+    """Map runtime sessionId → {"userId", "email", "brand"} from the sessions table.
 
     `userId` is the row key — the user's sub for rows the agent writes now, an
     email for older ones — and is what joins to `__tenant_env_<key>__`. `email` is
-    for display only: users of different brands can share one.
+    for display only: users of different brands can share one. `brand` is the
+    row's own (written from the verified claim), else the user's binding, else "".
     """
     mapping = {}
     try:
@@ -1214,13 +1549,15 @@ def _session_owners():
                 sid = item.get("sessionId")
                 if sid:
                     mapping[sid] = {"userId": item.get("userId", ""),
-                                    "email": item.get("email", "")}
+                                    "email": item.get("email", ""),
+                                    "brand": str(item.get("brand") or "")}
             token = resp.get("LastEvaluatedKey")
             if not token:
                 break
             kwargs["ExclusiveStartKey"] = token
     except Exception as e:  # noqa: BLE001
         logger.warning("runtime-sessions scan failed: %s", e)
+    _fill_brands(list(mapping.values()))
     return mapping
 
 
@@ -1234,12 +1571,21 @@ def _tenant_modes():
         return {}
 
 
-def _attribute(rows, dim):
+def _bucket(buckets, key, label, **extra):
+    return buckets.setdefault(key, {"key": key, "label": label, "inputTokens": 0,
+                                    "outputTokens": 0, "sessions": 0, **extra})
+
+
+def _attribute(rows, dim, owners=None):
     """Roll per-session token sums up to the requested dimension.
 
-    dim=user   → the user's email for display, else their row key (via the
-                 runtime-sessions table)
-    dim=tenant → entryEnvironment mode from tenant_env, else "default"
+    dim=user   → bucketed by the user's row KEY (their sub), labelled with their
+                 email: two brands' users can share an email, and bucketing by it
+                 merged them. Legacy email-keyed sessions bucket under that email.
+    dim=tenant → the user's own entryEnvironment row, else their BRAND's row
+                 (`("__brand_<id>__", "__tenant_env__")`), else "default" — the
+                 same precedence the chatbot routes by (tenant_env.py)
+    dim=brand  → the session's brand, labelled with the brand's display name
     dim=agent  → the runtime that emitted the span (its service.name), with the
                  model id kept alongside for context
 
@@ -1256,9 +1602,7 @@ def _attribute(rows, dim):
         for r in rows:
             # Fall back to the model id for spans predating the svc field.
             key = r.get("svc") or r.get("model") or "unknown"
-            b = buckets.setdefault(key, {"key": key, "inputTokens": 0,
-                                         "outputTokens": 0, "sessions": 0,
-                                         "models": []})
+            b = _bucket(buckets, key, key, models=[])
             b["inputTokens"] += int(_num(r, "inTok"))
             b["outputTokens"] += int(_num(r, "outTok"))
             b["sessions"] += 1
@@ -1268,20 +1612,34 @@ def _attribute(rows, dim):
         return sorted(buckets.values(),
                       key=lambda b: -(b["inputTokens"] + b["outputTokens"]))[:20]
 
-    sess_map = _session_owners()
+    sess_map = (owners or _session_owners)()
     tenant_map = _tenant_modes() if dim == "tenant" else {}
+    registry = _brand_registry() if dim == "brand" else {}
+    brand_modes = {}
+    if dim == "tenant":
+        brand_modes = _brand_entry_modes(sorted({o.get("brand") for o in sess_map.values()
+                                                 if o.get("brand")}))
     buckets = {}
     for r in rows:
         owner = sess_map.get(r.get("sessionId", "")) or {}
         user_key = owner.get("userId", "")
+        brand = owner.get("brand", "")
         if dim == "tenant":
             # Joined on the row KEY (sub), never the email, for the same reason
-            # the rows are keyed that way.
-            key = tenant_map.get(user_key, "default") if user_key else "default"
+            # the rows are keyed that way. A user's own row (even one saying
+            # "default") wins over their brand's.
+            if user_key and user_key in tenant_map:
+                key = tenant_map[user_key]
+            else:
+                key = brand_modes.get(brand, "default")
+            b = _bucket(buckets, key, key)
+        elif dim == "brand":
+            key = brand or UNATTRIBUTED
+            label = (registry.get(brand) or {}).get("displayName") or key
+            b = _bucket(buckets, key, label)
         else:
-            key = owner.get("email") or user_key or "(unattributed)"
-        b = buckets.setdefault(key, {"key": key, "inputTokens": 0,
-                                     "outputTokens": 0, "sessions": 0})
+            key = user_key or UNATTRIBUTED
+            b = _bucket(buckets, key, owner.get("email") or key, brand=brand or None)
         b["inputTokens"] += int(_num(r, "inTok"))
         b["outputTokens"] += int(_num(r, "outTok"))
         b["sessions"] += 1
@@ -1289,12 +1647,26 @@ def _attribute(rows, dim):
                   key=lambda b: -(b["inputTokens"] + b["outputTokens"]))[:20]
 
 
+def _brand_filter_note(brand, part):
+    """What the `brand` filter did and did not scope, for the console's labels."""
+    if not brand:
+        return None
+    if part == "spans":
+        return {"brand": brand,
+                "filtered": ["spans.trend.tokens", "spans.totals.tokens",
+                             "spans.attribution", "budget"],
+                "notFiltered": {"spans.ttft": TTFT_NOT_FILTERABLE}}
+    return {"brand": brand,
+            "filtered": ["satisfaction", "release.tenantOverrides"],
+            "notFiltered": dict(NOT_BRAND_FILTERABLE)}
+
+
 # ---------------------------------------------------------------------------
 # Handler
 # ---------------------------------------------------------------------------
 
 def get_dashboard(event):
-    """GET /dashboard?range=24h|7d|30d|60d|90d[&part=spans][&dim=user|tenant|agent]"""
+    """GET /dashboard?range=24h|7d|30d|60d|90d[&part=spans][&dim=user|tenant|agent|brand][&brand=<id>]"""
     qs = event.get("queryStringParameters") or {}
     rng = qs.get("range", "7d")
     if rng not in RANGES:
@@ -1305,11 +1677,15 @@ def get_dashboard(event):
     dim = qs.get("dim", "user")
     if dim not in DIMS:
         return _resp(400, {"error": f"dim must be one of {list(DIMS)}"})
+    brand = (qs.get("brand") or "").strip()
+    if brand and not config_layers.valid_brand_id(brand):
+        return _resp(400, {"error": f"brand {brand!r} is not a brand id"})
 
     days = RANGES[rng]
     # dim only affects the spans part; keep it out of the fast cache key so
     # switching dimensions doesn't needlessly miss the fast cache.
-    cache_key = f"{rng}#{part}" + (f"#{dim}" if part == "spans" else "")
+    cache_key = (f"{rng}#{part}" + (f"#{dim}" if part == "spans" else "")
+                 + (f"#b={brand}" if brand else ""))
     if qs.get("refresh") != "1":
         cached = _cache_get(cache_key)
         if cached:
@@ -1318,12 +1694,20 @@ def get_dashboard(event):
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     if part == "spans":
+        # One budget for every Logs Insights query in the request (the 29s API
+        # Gateway ceiling), and one sessions-table scan shared by the token panels
+        # and the budget.
+        deadline = time.time() + SPANS_QUERY_BUDGET_SECONDS
+        owners = _memo(_session_owners)
         payload = {
             "range": rng,
             "part": "spans",
             "generatedAt": now_iso,
             "cached": False,
-            "spans": _fetch_spans(days, dim),
+            "brand": brand or None,
+            "brandFilter": _brand_filter_note(brand, "spans"),
+            "spans": _fetch_spans(days, dim, brand=brand, deadline=deadline, owners=owners),
+            "budget": _fetch_budget(brand=brand, deadline=deadline, owners=owners),
         }
     else:
         payload = {
@@ -1331,11 +1715,13 @@ def get_dashboard(event):
             "part": "fast",
             "generatedAt": now_iso,
             "cached": False,
+            "brand": brand or None,
+            "brandFilter": _brand_filter_note(brand, "fast"),
             "health": _fetch_health(days),
             "evaluations": _fetch_evaluations(days),
             "abComparison": _fetch_ab_comparison(days),
-            "satisfaction": _fetch_satisfaction(days),
-            "release": _fetch_release(),
+            "satisfaction": _fetch_satisfaction(days, brand=brand),
+            "release": _fetch_release(brand=brand),
         }
 
     _cache_put(cache_key, payload)

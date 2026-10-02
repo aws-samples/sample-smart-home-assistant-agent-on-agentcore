@@ -225,7 +225,7 @@ def test_every_scoped_suffix_matches_the_text_path():
     text_scoped = set(("query_knowledge_base", "control_device",
                        "discover_devices", "query_device_state",
                        "query_sensor_history"))
-    # The knowledge base is scoped too (by email): since the Gateway binds
+    # The knowledge base is scoped too (by sub): since the Gateway binds
     # `user_id` in Cedar, an unwrapped KB call carries no user_id and is refused.
     assert set(vs._VOICE_SCOPED_SUFFIXES) == text_scoped
     # navigate_to_page must be in neither: its result is user-independent.

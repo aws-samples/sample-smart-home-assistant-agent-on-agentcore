@@ -8,6 +8,7 @@ import Select from '@cloudscape-design/components/select';
 import Button from '@cloudscape-design/components/button';
 import Alert from '@cloudscape-design/components/alert';
 import SegmentedControl from '@cloudscape-design/components/segmented-control';
+import Badge from '@cloudscape-design/components/badge';
 import {
   DashboardDim,
   DashboardFastResponse,
@@ -25,16 +26,18 @@ import { BudgetMeter } from './BudgetMeter';
 import { EvalPanel } from './EvalPanel';
 import { ReleaseTable } from './ReleaseTable';
 import { SatisfactionCards } from './SatisfactionCards';
-import { MOCK_PROVENANCE } from './mockData';
 import { stamp } from './format';
 import { useI18n } from '../../i18n';
+import { useBrands } from '../Brands/useBrands';
 
 interface Props {
   theme: ChartTheme;
 }
 
 const RANGES: DashboardRange[] = ['24h', '7d', '30d', '60d', '90d'];
-const DIMS: DashboardDim[] = ['user', 'tenant', 'agent'];
+const DIMS: DashboardDim[] = ['user', 'tenant', 'agent', 'brand'];
+/** The brand filter's "every brand" choice. Not a brand id (ids never start with `_`). */
+const ALL_BRANDS = '';
 
 /**
  * Every plot on the wall shares one height so the grid rows line up. Without
@@ -51,7 +54,8 @@ const PLOT_HEIGHT = 180;
  * ~5000px of scrolling and no way to correlate two signals, so this is
  * restructured into the standard NOC shape:
  *
- *   row 0   filter bar (scopes everything below it)
+ *   row 0   filter bar: range, and brand (which scopes the panels that CAN be
+ *           scoped; the rest carry an "all brands" badge, see dashboard.py)
  *   row 1   status strip — 6 live signals, the "is anything wrong?" band
  *   row 2   token trend (8 cols) | budget (4 cols)
  *   row 3   evaluation quality (6 cols) | release state (6 cols)
@@ -75,6 +79,8 @@ export function DashboardSection({ theme }: Props) {
   const { t } = useI18n();
   const [range, setRange] = useState<DashboardRange>('7d');
   const [dim, setDim] = useState<DashboardDim>('user');
+  const [brand, setBrand] = useState<string>(ALL_BRANDS);
+  const { brands } = useBrands();
 
   const [fast, setFast] = useState<DashboardFastResponse | undefined>();
   const [spans, setSpans] = useState<DashboardSpansResponse | undefined>();
@@ -82,16 +88,16 @@ export function DashboardSection({ theme }: Props) {
   const [spansLoading, setSpansLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const load = useCallback(async (r: DashboardRange, d: DashboardDim, refresh: boolean) => {
+  const load = useCallback(async (r: DashboardRange, d: DashboardDim, b: string, refresh: boolean) => {
     setError('');
     setFastLoading(true);
     setSpansLoading(true);
-    const fastPromise = getDashboardFast(r, refresh)
+    const fastPromise = getDashboardFast(r, refresh, b)
       .then(setFast)
       .catch((e) => setError(e.message))
       .finally(() => setFastLoading(false));
     // A spans failure must never blank the fast panels.
-    const spansPromise = getDashboardSpans(r, d, refresh)
+    const spansPromise = getDashboardSpans(r, d, refresh, b)
       .then(setSpans)
       .catch(() => setSpans(undefined))
       .finally(() => setSpansLoading(false));
@@ -99,10 +105,17 @@ export function DashboardSection({ theme }: Props) {
   }, []);
 
   useEffect(() => {
-    void load(range, dim, false);
-  }, [range, dim, load]);
+    void load(range, dim, brand, false);
+  }, [range, dim, brand, load]);
 
   const loading = fastLoading || spansLoading;
+  // Under a brand filter, the panels the backend could not scope wear this badge
+  // instead of silently showing every brand's numbers under one brand's name.
+  const allBrandsNote = brand ? t('dashboard.brandFilter.allBrands') : undefined;
+  const brandOptions = [
+    { value: ALL_BRANDS, label: t('dashboard.brandFilter.all') },
+    ...brands.map((b) => ({ value: b.id, label: b.displayName || b.id, description: b.id })),
+  ];
 
   return (
     <Container
@@ -117,7 +130,7 @@ export function DashboardSection({ theme }: Props) {
                   {t('dashboard.cachedAt').replace('{time}', stamp(fast.cachedAt))}
                 </Box>
               )}
-              <Button iconName="refresh" loading={loading} onClick={() => void load(range, dim, true)}>
+              <Button iconName="refresh" loading={loading} onClick={() => void load(range, dim, brand, true)}>
                 {t('dashboard.refresh')}
               </Button>
             </SpaceBetween>
@@ -133,12 +146,30 @@ export function DashboardSection({ theme }: Props) {
             that panel's header — a global-looking control that changes one card
             reads as a bug. Range is a segmented control because three
             mutually-exclusive presets are a switch, not a dropdown to open. */}
-        <SegmentedControl
-          selectedId={range}
-          onChange={({ detail }) => setRange(detail.selectedId as DashboardRange)}
-          label={t('dashboard.filter.range')}
-          options={RANGES.map((r) => ({ id: r, text: t(`dashboard.range.${r}`) }))}
-        />
+        <SpaceBetween direction="horizontal" size="m" alignItems="center">
+          <SegmentedControl
+            selectedId={range}
+            onChange={({ detail }) => setRange(detail.selectedId as DashboardRange)}
+            label={t('dashboard.filter.range')}
+            options={RANGES.map((r) => ({ id: r, text: t(`dashboard.range.${r}`) }))}
+          />
+          <div style={{ minWidth: 200 }}>
+            <Select
+              selectedOption={brandOptions.find((o) => o.value === brand) ?? brandOptions[0]}
+              onChange={({ detail }) => setBrand((detail.selectedOption.value as string) ?? ALL_BRANDS)}
+              options={brandOptions}
+              ariaLabel={t('dashboard.filter.brand')}
+            />
+          </div>
+        </SpaceBetween>
+
+        {brand && (
+          <Alert type="info">
+            {t('dashboard.brandFilter.scoped', {
+              brand: brands.find((b) => b.id === brand)?.displayName || brand,
+            })}
+          </Alert>
+        )}
 
         {error && (
           <Alert type="error" dismissible onDismiss={() => setError('')}>
@@ -157,7 +188,16 @@ export function DashboardSection({ theme }: Props) {
             {/* The strip's numbers are fleet-wide; the breakdown under it says
                 which runtime each one came from. Same card, because it is the
                 same question one level down. */}
-            <Container>
+            <Container
+              header={allBrandsNote ? (
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Badge color="grey">{allBrandsNote}</Badge>
+                  <Box variant="small" color="text-body-secondary">
+                    {t('dashboard.brandFilter.healthNote')}
+                  </Box>
+                </SpaceBetween>
+              ) : undefined}
+            >
               <StatusStrip
                 fast={fast}
                 spans={spans?.spans}
@@ -182,12 +222,8 @@ export function DashboardSection({ theme }: Props) {
                   chartHeight={PLOT_HEIGHT}
                 />
               </Panel>
-              <Panel
-                title={t('dashboard.budget.title')}
-                info={t('dashboard.budget.desc')}
-                demoProvenanceKey={MOCK_PROVENANCE.budget}
-              >
-                <BudgetMeter />
+              <Panel title={t('dashboard.budget.title')} info={t('dashboard.budget.desc')}>
+                <BudgetMeter budget={spans?.budget} loading={spansLoading} />
               </Panel>
             </Grid>
 
@@ -199,7 +235,8 @@ export function DashboardSection({ theme }: Props) {
                 { colspan: { default: 12, s: 6 } },
               ]}
             >
-              <Panel title={t('dashboard.eval.title')} info={t('dashboard.eval.desc')}>
+              <Panel title={t('dashboard.eval.title')} info={t('dashboard.eval.desc')}
+                     scopeNote={allBrandsNote}>
                 <EvalPanel
                   evaluations={fast?.evaluations}
                   abComparison={fast?.abComparison}
@@ -208,7 +245,8 @@ export function DashboardSection({ theme }: Props) {
                   chartHeight={PLOT_HEIGHT}
                 />
               </Panel>
-              <Panel title={t('dashboard.release.title')} info={t('dashboard.release.desc')}>
+              <Panel title={t('dashboard.release.title')} info={t('dashboard.release.desc')}
+                     scopeNote={allBrandsNote && t('dashboard.brandFilter.releaseNote')}>
                 <ReleaseTable release={fast?.release} loading={fastLoading} />
               </Panel>
             </Grid>

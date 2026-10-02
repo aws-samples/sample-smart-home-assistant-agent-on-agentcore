@@ -7,6 +7,7 @@ import Spinner from '@cloudscape-design/components/spinner';
 import StatusIndicator from '@cloudscape-design/components/status-indicator';
 import { MqttClient } from './mqtt/MqttClient';
 import { DEVICES, isReadOnly } from './devices/catalog';
+import { devicesForBrand } from './devices/brandDevices';
 import { LightDevice } from './components/LightDevice';
 import { GenericDevice } from './components/GenericDevice';
 import { SensorDevice } from './components/SensorDevice';
@@ -125,11 +126,14 @@ const App: React.FC = () => {
   const brand = currentBrand();
   const logoColor = brand.color ?? '#0972d3';
 
+  // Only this brand's devices: the ones the device Lambdas serve to its users.
+  const devices = devicesForBrand(DEVICES, brand);
+
   // The screen-sync master. Looked up rather than hardcoded: the catalog marks it
   // with a `sync_mode` capability, so a second syncable light would be found here
-  // without an edit — and if the device is ever removed, the panel disappears
-  // instead of crashing on an undefined lookup.
-  const tvBacklight = DEVICES.find((d) => d.capabilities.sync_mode);
+  // without an edit — and if the device is ever removed, or the brand does not
+  // sell it, the panel disappears instead of crashing on an undefined lookup.
+  const tvBacklight = devices.find((d) => d.capabilities.sync_mode);
 
   const topNav = (
     <TopNavigation
@@ -209,7 +213,7 @@ const App: React.FC = () => {
                 blades and rising steam are most of what makes the simulator
                 read as a device rather than a form. */}
             <div className="dashboard-grid">
-              {DEVICES.map((device) => {
+              {devices.map((device) => {
                 const key = device.deviceId;
                 if (isReadOnly(device)) {
                   return <SensorDevice key={key} device={device} userSub={userSub} />;

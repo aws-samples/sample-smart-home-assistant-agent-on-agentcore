@@ -176,12 +176,18 @@ def _cap_summary(capabilities: dict) -> str:
     return ", ".join(parts)
 
 
-def relevant_devices(request: str) -> list[dict]:
+def relevant_devices(request: str, brand_row: dict | None = None) -> list[dict]:
     """Catalog devices this request plausibly concerns.
 
     Both filters narrow when present and are ignored when absent, so "dim the
     bedroom" gives the bedroom's devices and "dim the lights" gives every light.
     A request naming neither returns [] rather than everything — see MAX_DEVICES.
+
+    Only the caller's brand's devices are candidates when `brand_row` (the brand's
+    registry row) is given; None is the whole catalog. A brief naming a device the
+    brand does not sell would send the specialist to command something iot-control
+    then refuses as unknown, which is the stale-authority failure this module's
+    docstring warns about, only reached by a different route.
     """
     rooms = rooms_in(request)
     cats = categories_in(request)
@@ -193,7 +199,7 @@ def relevant_devices(request: str) -> list[dict]:
         wanted_types.update(CATEGORY_TYPES.get(cat, ()))
 
     out = []
-    for device in device_catalog.devices():
+    for device in device_catalog.devices(brand_row):
         if rooms and device.get("room") not in rooms:
             continue
         if wanted_types and device.get("deviceType") not in wanted_types:
@@ -202,17 +208,18 @@ def relevant_devices(request: str) -> list[dict]:
     return out
 
 
-def device_brief(request: str, max_devices: int = MAX_DEVICES) -> str:
+def device_brief(request: str, max_devices: int = MAX_DEVICES,
+                 brand_row: dict | None = None) -> str:
     """One line per relevant device, or "" when a brief would not help.
 
     "" for three distinct reasons, all of which mean "let the specialist
     discover for itself":
       - the request names no room and no device category;
-      - nothing in the catalog matched;
+      - nothing in the catalog (the brand's part of it, with `brand_row`) matched;
       - too many devices matched, so the brief would be as big as the full
         payload it exists to replace.
     """
-    matched = relevant_devices(request)
+    matched = relevant_devices(request, brand_row=brand_row)
     if not matched or len(matched) > max_devices:
         return ""
 
@@ -231,15 +238,17 @@ def device_brief(request: str, max_devices: int = MAX_DEVICES) -> str:
     return "\n".join(lines)
 
 
-def delegation_context(request: str, max_devices: int = MAX_DEVICES) -> str:
+def delegation_context(request: str, max_devices: int = MAX_DEVICES,
+                       brand_row: dict | None = None) -> str:
     """The brief plus the framing a specialist needs, or "".
 
     The framing is what keeps this a hint. Without "may be incomplete", a
     specialist treats the list as the room's full contents and never calls
     `discover_devices` even when the guess was wrong; without "no live state" it
-    reports brightness it was never told.
+    reports brightness it was never told. `brand_row` scopes it to the caller's
+    brand (see relevant_devices).
     """
-    brief = device_brief(request, max_devices=max_devices)
+    brief = device_brief(request, max_devices=max_devices, brand_row=brand_row)
     if not brief:
         return ""
     return (

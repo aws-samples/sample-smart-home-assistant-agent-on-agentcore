@@ -33,11 +33,13 @@ import { BrandModel } from './BrandModel';
 import { BrandSubAgents } from './BrandSubAgents';
 import { BrandSkillPolicy } from './BrandSkillPolicy';
 import { BrandEntryEnv } from './BrandEntryEnv';
+import { BrandQuota } from './BrandQuota';
+import { BrandDevices } from './BrandDevices';
 import ToolGrantsEditor from './ToolGrantsEditor';
 
 const BrandsPage: React.FC = () => {
   const { t } = useI18n();
-  const { brands, error, loading, reload } = useBrands();
+  const { brands, deviceCatalog, error, loading, reload } = useBrands();
   const [selectedId, setSelectedId] = useState('');
   const [tab, setTab] = useState('persona');
   const [tools, setTools] = useState<GatewayTool[]>([]);
@@ -176,6 +178,19 @@ const BrandsPage: React.FC = () => {
               id: 'entry',
               label: t('brands.tab.entryEnv'),
               content: <BrandEntryEnv key={brand.id} brand={brand} />,
+            },
+            {
+              id: 'devices',
+              label: t('brands.tab.devices'),
+              content: (
+                <BrandDevices key={brand.id} brand={brand} catalog={deviceCatalog}
+                              onSaved={() => void reload()} />
+              ),
+            },
+            {
+              id: 'quota',
+              label: t('brands.tab.quota'),
+              content: <BrandQuota key={brand.id} brand={brand} onSaved={() => void reload()} />,
             },
           ]}
         />

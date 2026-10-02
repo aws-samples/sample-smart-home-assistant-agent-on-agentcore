@@ -53,6 +53,29 @@ def _table():
     return _resource.Table(os.environ.get(TABLE_ENV, DEFAULT_TABLE))
 
 
+def _brand_row(brand: str):
+    """The registry row scoping this caller's devices, or None for the whole catalog.
+
+    One GetItem on `("__brand__", <brand>)` (this runtime's grant on the skills
+    table is GetItem only), judged by the same rule as the IoT Lambdas: no brand is
+    the whole catalog; a brand with no ACTIVE row raises BrandScopeError.
+    """
+    import device_catalog
+
+    if not brand:
+        return None
+    name = os.environ.get(SKILLS_TABLE_ENV, "")
+    if not name:
+        raise device_catalog.BrandScopeError("no skills table configured")
+    if _resource is None:
+        _table()
+    item = _resource.Table(name).get_item(
+        Key={"userId": "__brand__", "skillName": brand}).get("Item") or {}
+    # brands.registry's rule: a row with no status is active.
+    active = bool(item) and (item.get("status") or "active") == "active"
+    return device_catalog.brand_row_for(brand, {brand: item} if active else {})
+
+
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -134,6 +157,18 @@ def build_tools(caller) -> list:
     # brand can share (the admin API resolves whatever the console sends to it).
     settings_key = caller.sub
 
+    # The caller's brand bounds which devices a scene may name, exactly as
+    # iot-control bounds what it will run (shared/device_catalog.brand_row_for):
+    # no brand is the whole catalog, a brand without a readable active row is
+    # refused. Refused here means no scene tools at all, rather than saving scenes
+    # that name another brand's appliances and fail only when they fire.
+    try:
+        brand_row = _brand_row(caller.brand)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("cannot scope scenes to brand %r (%s) — refusing to build "
+                     "scene tools", caller.brand, type(exc).__name__)
+        return []
+
     def _has_location() -> bool:
         name = os.environ.get(SKILLS_TABLE_ENV, "")
         if not name:
@@ -179,7 +214,7 @@ def build_tools(caller) -> list:
                 "sceneType": sceneType, "conditionValue": conditionValue,
                 "calculationType": calculationType,
                 "executionType": executionType, "subject": subject,
-            })
+            }, brand_row=brand_row)
         except sc.ScenarioError as exc:
             return _err(str(exc))
         return _ok({"trigger": trigger,
@@ -257,7 +292,8 @@ def build_tools(caller) -> list:
                 trigger={"sceneType": sceneType, "conditionValue": conditionValue,
                          "calculationType": calculationType,
                          "executionType": executionType, "subject": subject},
-                actions=deviceActions, description=description, now=_now())
+                actions=deviceActions, description=description, now=_now(),
+                brand_row=brand_row)
         except sc.ScenarioError as exc:
             return _err(str(exc))
 
@@ -395,7 +431,7 @@ def build_tools(caller) -> list:
                     "calculationType": calculationType,
                     "executionType": executionType or
                     (existing.get("trigger") or {}).get("executionType", ""),
-                    "subject": subject})
+                    "subject": subject}, brand_row=brand_row)
             except sc.ScenarioError as exc:
                 return _err(str(exc))
             item["trigger"] = trigger
@@ -405,7 +441,8 @@ def build_tools(caller) -> list:
         warnings: list[str] = []
         if deviceActions:
             try:
-                item["deviceActions"], warnings = sc.validate_actions(deviceActions)
+                item["deviceActions"], warnings = sc.validate_actions(
+                    deviceActions, brand_row=brand_row)
             except sc.ScenarioError as exc:
                 return _err(str(exc))
 

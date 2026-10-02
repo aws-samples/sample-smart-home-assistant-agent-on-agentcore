@@ -118,7 +118,8 @@ def _turn(agent_mod, monkeypatch):
     monkeypatch.setattr(agent_mod, "get_memory_session_manager",
                         lambda sid, actor: memory.update(actor=actor))
     monkeypatch.setattr(agent_mod, "_record_session",
-                        lambda key, sid, email="": recorded.update(key=key, email=email))
+                        lambda key, sid, email="", brand="": recorded.update(
+                            key=key, email=email, brand=brand))
     out = agent_mod.handle_invocation({"prompt": "hi"}, _ctx())
     assert out["status"] == "success", out
     return built, memory, recorded
@@ -150,7 +151,8 @@ def test_the_agent_reads_per_user_rows_by_sub_even_when_email_is_present(
     # The Memory actor is brand-scoped by sub, never the shared email; the
     # sessions row is the sub.
     assert memory["actor"] == "aws-a_sub-a"
-    assert recorded == {"key": "sub-a", "email": SHARED_EMAIL}
+    # The brand is the verified claim, so the dashboard can total tokens per brand.
+    assert recorded == {"key": "sub-a", "email": SHARED_EMAIL, "brand": "aws-a"}
 
 
 def test_two_users_with_the_same_email_get_different_rows(agent_mod, monkeypatch):

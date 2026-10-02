@@ -125,6 +125,10 @@ import { BrandBadge } from './Brands/BrandBadge';
 import BrandsPage from './Brands/BrandsPage';
 import ToolGrantsEditor from './Brands/ToolGrantsEditor';
 import { buildScopeOptions, scopeLabel } from './scopeOptions';
+import {
+  KB_ALL, KB_LEGACY, KB_PLATFORM, buildKBScopeOptions, isUploadScope, kbScopeCounts,
+  kbScopeLabel, kbTokenLabel,
+} from './kbScopes';
 import { DEFAULT_BRAND, PLATFORM_SCOPE, brandScope, layerOf, Layer } from '../api/configLayers';
 import { summariseGroups } from '../api/a2aGroups';
 import {
@@ -1349,8 +1353,10 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
   error, success, setError, setSuccess, clearMessages, cognitoUsers,
 }) => {
   const resizable = useResizableTables();
-  const [scopes, setScopes] = useState<(string | KBScopeInfo)[]>([]);
-  const [selectedScope, setSelectedScope] = useState('__shared__');
+  // Scopes that hold documents, as the API describes them (kbScopes.ts). The picker
+  // adds the empty ones an admin can upload to: Platform, every brand, every user.
+  const [scopes, setScopes] = useState<KBScopeInfo[]>([]);
+  const [selectedScope, setSelectedScope] = useState<string>(KB_ALL);
   const [documents, setDocuments] = useState<KBDocument[]>([]);
   const [loading, setLoading] = useState(false);
   const [docsLoading, setDocsLoading] = useState(false);
@@ -1359,40 +1365,33 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
   const [kbStatus, setKbStatus] = useState<string>('');
   const [syncJobs, setSyncJobs] = useState<KBSyncJob[]>([]);
   const { t } = useI18n();
+  const { brands } = useBrands();
 
-  const displayScope = useCallback((scope: string): string => {
-    if (scope === '__shared__') return t('kb.sharedScope');
-    const match = cognitoUsers.find(
-      (u) => u.email === scope || u.username === scope || u.sub === scope
-    );
-    return match?.email || match?.username || scope;
-  }, [cognitoUsers, t]);
+  const kbLabels = useMemo(() => ({
+    all: t('kb.allScopes'),
+    platform: t('kb.platformScope'),
+    brand: (name: string) => t('scope.brand', { name }),
+    legacy: t('kb.legacyScope'),
+  }), [t]);
+  // A user is offered and labelled by sub: an email can belong to users of two
+  // brands, and the API refuses an email it cannot resolve to one user.
+  const displayScope = useCallback(
+    (token: string): string => kbTokenLabel(token, kbLabels, brands, cognitoUsers),
+    [kbLabels, brands, cognitoUsers],
+  );
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
     try {
       const status = await getKBStatus();
       setKbStatus(status.status);
-      // Build scope list: __shared__ + S3 scopes + Cognito users
-      const scopeMap = new Map<string, number>();
-      scopeMap.set('__shared__', 0);
-      for (const s of status.scopes) {
-        scopeMap.set(s.scope, s.documentCount);
-      }
-      // Add Cognito user emails as available scopes
-      for (const u of cognitoUsers) {
-        const email = u.email || u.username;
-        if (email && !scopeMap.has(email)) {
-          scopeMap.set(email, 0);
-        }
-      }
-      setScopes(Array.from(scopeMap.entries()).map(([scope, documentCount]) => ({ scope, documentCount })));
+      setScopes(status.scopes || []);
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  }, [setError, cognitoUsers]);
+  }, [setError]);
 
   const loadDocuments = useCallback(async (scope: string) => {
     setDocsLoading(true);
@@ -1426,6 +1425,10 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
   }, [selectedScope, loadDocuments]);
 
   const handleUpload = async (file: File) => {
+    if (!isUploadScope(selectedScope)) {
+      setError(t('kb.pickUploadScope'));
+      return;
+    }
     setUploading(true);
     clearMessages();
     try {
@@ -1471,27 +1474,21 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
     }
   };
 
-  const handleAddScope = () => {
-    const email = prompt(t('kb.promptScope'));
-    if (email && email.trim()) {
-      const trimmed = email.trim();
-      const existing = (scopes as KBScopeInfo[]).map(s => typeof s === 'string' ? s : s.scope);
-      if (!existing.includes(trimmed)) {
-        setScopes(prev => [...prev, { scope: trimmed, documentCount: 0 } as KBScopeInfo]);
-      }
-      setSelectedScope(trimmed);
-    }
-  };
-
-  const scopeItems = (scopes as KBScopeInfo[]).map(s => typeof s === 'string' ? { scope: s, documentCount: 0 } : s);
-  // Ensure __shared__ is always first
-  if (!scopeItems.find(s => s.scope === '__shared__')) {
-    scopeItems.unshift({ scope: '__shared__', documentCount: 0 });
-  }
-
-  const scopeSelectOptions = scopeItems.map((s) => ({ value: s.scope, label: displayScope(s.scope) }));
+  // Platform, then every brand, then every user (by sub), then whatever the bucket
+  // holds that neither list knows, then the not-yet-migrated documents.
+  const scopeSelectOptions = buildKBScopeOptions({
+    labels: kbLabels, brands, users: cognitoUsers, present: scopes,
+  });
   const selectedScopeOption =
     scopeSelectOptions.find((o) => o.value === selectedScope) ?? scopeSelectOptions[0];
+  const scopeCounts = kbScopeCounts(scopes);
+  const totalDocuments = scopes.reduce((n, s) => n + (s.documentCount || 0), 0);
+  // The summary row: All, Platform, then only the scopes that hold documents, so a
+  // pool with hundreds of users does not render a button per empty user.
+  const summaryItems = scopeSelectOptions.filter(
+    (o) => o.value === KB_ALL || o.value === KB_PLATFORM || scopeCounts[o.value],
+  );
+  const canUpload = isUploadScope(selectedScope);
 
   const kbStatusIndicator =
     kbStatus === 'ACTIVE' ? <StatusIndicator type="success">{t('kb.statusActive')}</StatusIndicator>
@@ -1517,16 +1514,19 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
             {t('kb.scopeSummary')}
           </CloudscapeBox>
           <SpaceBetween direction="horizontal" size="xs">
-            {scopeItems.map((s) => (
+            {summaryItems.map((o) => (
               <Button
-                key={s.scope}
-                variant={selectedScope === s.scope ? 'primary' : 'normal'}
-                onClick={() => setSelectedScope(s.scope)}
+                key={o.value}
+                variant={selectedScope === o.value ? 'primary' : 'normal'}
+                onClick={() => setSelectedScope(o.value)}
               >
-                {displayScope(s.scope)} ({s.documentCount})
+                {o.label}{o.labelTag ? ` (${o.labelTag})` : ''} ({o.value === KB_ALL ? totalDocuments : scopeCounts[o.value] || 0})
               </Button>
             ))}
           </SpaceBetween>
+          {scopeCounts[KB_LEGACY] ? (
+            <Alert type="warning">{t('kb.legacyHint')}</Alert>
+          ) : null}
         </SpaceBetween>
       </Container>
 
@@ -1552,6 +1552,8 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
                 <Button
                   variant="primary"
                   loading={uploading}
+                  disabled={!canUpload}
+                  disabledReason={t('kb.pickUploadScope')}
                   onClick={() => document.getElementById(fileInputId)?.click()}
                 >
                   {t('kb.uploadDoc')}
@@ -1567,14 +1569,14 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
           >
             <SpaceBetween direction="horizontal" size="xs" alignItems="center">
               <span>{t('kb.scope')}</span>
-              <div style={{ minWidth: 220 }}>
+              <div style={{ minWidth: 260 }}>
                 <Select
                   selectedOption={selectedScopeOption}
                   onChange={({ detail }) => setSelectedScope(detail.selectedOption.value as string)}
                   options={scopeSelectOptions}
+                  filteringType="auto"
                 />
               </div>
-              <Button onClick={handleAddScope}>{t('kb.addScope')}</Button>
             </SpaceBetween>
           </CloudscapeHeader>
         }
@@ -1584,6 +1586,11 @@ const KnowledgeBaseTab: React.FC<KnowledgeBaseTabProps> = ({
         trackBy="key"
         {...resizable<KBDocument>('kb-documents', [
           { id: 'name', width: W_XWIDE, header: t('kb.colName'), cell: (doc) => doc.name },
+          {
+            id: 'scope', width: W_EMAIL,
+            header: t('kb.colScope'),
+            cell: (doc) => kbScopeLabel(doc, kbLabels, brands, cognitoUsers),
+          },
           {
             id: 'size', width: W_NUM,
             header: t('kb.colSize'),

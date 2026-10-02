@@ -69,6 +69,15 @@ export function ReleaseTable({ release, loading }: Props) {
         <div>
           <Box variant="awsui-key-label">{t('dashboard.release.tenantOverrides')}</Box>
           <Box fontSize="heading-l" fontWeight="bold">{release?.tenantOverrides ?? 0}</Box>
+          {/* A brand-level entry environment moves a whole brand at once, so it is
+              listed by name rather than folded into the per-user count. */}
+          {Object.keys(release?.brandOverrides ?? {}).length > 0 && (
+            <Box variant="small" color="text-body-secondary">
+              {t('dashboard.release.brandOverrides', {
+                list: Object.entries(release!.brandOverrides!).map(([b, m]) => `${b} (${m})`).join(', '),
+              })}
+            </Box>
+          )}
         </div>
       </SpaceBetween>
 

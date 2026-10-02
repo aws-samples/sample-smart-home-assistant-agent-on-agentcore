@@ -723,7 +723,6 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
             # arguments pass through our wrapper, which replaces the
             # user-scoping fields before hitting the Lambda.
             user_sub_from_jwt = _extract_sub_from_auth(auth_header)
-            kb_user_id = actor_id if actor_id not in ("default", "__global__", "") else None
 
             from strands import tool as strands_tool
             import uuid as _uuid
@@ -809,19 +808,15 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
                     """Query the enterprise knowledge base to retrieve relevant documents.
                     Use this when users ask about company documents, product manuals,
                     troubleshooting guides, or internal knowledge."""
-                    # The KB scopes by EMAIL (actor_id), not by the Cognito sub the
-                    # device tools use, so this one cannot go through
-                    # _call_scoped — the two identifiers are not interchangeable.
-                    args = {"query": query}
-                    if kb_user_id:
-                        args["user_id"] = kb_user_id
-                    return _mcp_text(mcp_client.call_tool_sync(
-                        tool_use_id=str(_uuid.uuid4()),
-                        name=mcp_name_for["query_knowledge_base"],
-                        arguments=args,
-                    ))
+                    # The SUB, like the device tools: the Gateway's Cedar binding
+                    # refuses any other `user_id`. This used to pass `actor_id`,
+                    # which became the `{brand}_{sub}` Memory actor, so every KB
+                    # call was refused. The brand is not passed at all; the Lambda
+                    # reads it from the caller's binding (shared/kb_scopes.py).
+                    return _call_scoped("query_knowledge_base", {"query": query})
                 wrapped_tools.append(query_knowledge_base)
-                logger.info(f"KB tool wrapped with user_id={kb_user_id} (LLM cannot override)")
+                logger.info("KB tool wrapped with user_id=sub %s... (LLM cannot override)",
+                            (user_sub_from_jwt or "NONE")[:8])
 
             if "control_device" in present_suffixes:
                 @strands_tool
@@ -1017,6 +1012,9 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
                             # the closure for the same reason: a model that could
                             # choose it could point a specialist at another turn.
                             session_id=session_id,
+                            # The device brief each delegation carries lists the
+                            # caller's brand's catalog only.
+                            brand=brand,
                         )
                         logger.info(
                             f"A2A tools registered: {len(a2a_tools)} for actor={actor_id} "
@@ -1313,33 +1311,51 @@ def _persist_vision_turn(session_id, actor_id, user_prompt, description, images,
         logger.warning(f"Memory create_event failed (non-fatal): {e}")
 
 
-def _record_session(user_key: str, session_id: str, email: str = "") -> None:
-    """One row per login session for the admin Sessions tab and the dashboard.
+def _record_session(user_key: str, session_id: str, email: str = "",
+                    brand: str = "") -> None:
+    """Attribute this request: the session row, and the request span.
 
-    Keyed by the caller's sub like every other per-user row, so the dashboard's
+    One row per login session for the admin Sessions tab and the dashboard. Keyed
+    by the caller's sub like every other per-user row, so the dashboard's
     per-tenant join (`__tenant_env_<sub>__`) lines up. `email` rides along for
-    display only — two brands can each have a user with the same one.
+    display only — two brands can each have a user with the same one. `brand` is
+    the verified token's claim; it is what the dashboard's per-brand token totals
+    and budget join on (spans carry `session.id`, this row maps it to a brand). Left
+    off when the caller has none, so the dashboard falls back to the binding
+    instead of reading "" as a brand.
+
+    The same two facts go on the current OTel span (`usage_span`), so a trace can
+    be grouped by brand or user without that join. Before the table check: the span
+    is worth tagging even where no sessions table is configured.
     """
+    try:
+        import usage_span
+        usage_span.tag_current_span(sub=user_key, brand=brand)
+    except Exception as e:  # noqa: BLE001 - attribution must never cost the turn
+        logger.debug(f"span attribution skipped: {e}")
     if not RUNTIME_SESSIONS_TABLE_NAME:
         return
     try:
         from datetime import datetime, timezone
         now_iso = datetime.now(timezone.utc).isoformat()
+        values = {
+            ":k": "text",
+            ":s": session_id,
+            ":la": now_iso,
+            ":e": email,
+            ":ca": now_iso,
+        }
+        expression = ("SET #k = :k, sessionId = :s, lastActiveAt = :la, email = :e, "
+                      "createdAt = if_not_exists(createdAt, :ca)")
+        if brand:
+            expression += ", brand = :b"
+            values[":b"] = brand
         # `kind` is a DynamoDB reserved word — alias via ExpressionAttributeNames.
         _get_dynamodb().Table(RUNTIME_SESSIONS_TABLE_NAME).update_item(
             Key={"userId": user_key, "sessionKey": f"text#{session_id}"},
-            UpdateExpression=(
-                "SET #k = :k, sessionId = :s, lastActiveAt = :la, email = :e, "
-                "createdAt = if_not_exists(createdAt, :ca)"
-            ),
+            UpdateExpression=expression,
             ExpressionAttributeNames={"#k": "kind"},
-            ExpressionAttributeValues={
-                ":k": "text",
-                ":s": session_id,
-                ":la": now_iso,
-                ":e": email,
-                ":ca": now_iso,
-            },
+            ExpressionAttributeValues=values,
         )
     except Exception as e:
         logger.warning(f"Failed to record session: {e}")
@@ -1395,7 +1411,7 @@ def handle_invocation(payload, context):
         if not isinstance(images, list) or len(images) > 3:
             return {"error": "Invalid images payload (max 3)."}
         logger.info(f"Vision invocation: actor_id={actor_id}, session_id={session_id}, images={len(images)}")
-        _record_session(user_key, session_id, email=who.email)
+        _record_session(user_key, session_id, email=who.email, brand=who.brand)
 
         # Persist first: save raw bytes so later features (or retries) can
         # recover the originals even if Haiku fails. Failures are non-fatal.
@@ -1486,7 +1502,7 @@ def handle_invocation(payload, context):
         return {"response": response_text, "status": "success"}
 
     logger.info(f"Invocation: actor_id={actor_id}, session_id={session_id}")
-    _record_session(user_key, session_id, email=who.email)
+    _record_session(user_key, session_id, email=who.email, brand=who.brand)
 
     request_headers = getattr(context, "request_headers", None) or {}
 
