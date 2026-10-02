@@ -10,6 +10,7 @@ Generated, never written by hand
 Every rule in here is READ OUT of the module that enforces it:
 
   - group shapes and the name pattern      `a2a_groups`
+  - the brand claim name                   `brands`
   - claim name / value type / operator     `a2a_conformance` (the same constants
                                            `check` compares against)
   - the authorizer template                `a2a_conformance.authorizer_for`, on a
@@ -39,11 +40,18 @@ import a2a_conformance as conf
 import a2a_groups
 import a2a_session
 import agent_registry as registry_ns
+import brands
 
 # Bumped when a consumer would have to change. Additive fields do not bump it; a
 # renamed or removed field, or a changed rule, does. A third party's CI can pin it and
 # fail loudly rather than silently reading a field that stopped meaning what it meant.
-MANIFEST_VERSION = "1.0"
+#
+# 2.0 (2026-10-02): a caller granted EVERY skill of a card may carry
+# `a2a-<card>.*` instead of the per-skill groups (`groups.wildcardSkillGroup`). A
+# container that reads only per-skill groups refuses exactly those callers, so this
+# is a changed rule, not an added field. `shared/a2a_preflight.UNDERSTOOD_MAJOR`
+# moves with it.
+MANIFEST_VERSION = "2.0"
 
 # The placeholder a template's `{cardName}` / `{skillId}` stand in for. Chosen to be
 # obviously fake AND group-name safe, so it survives `authorizer_for` unharmed.
@@ -133,6 +141,7 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
         placeholder_card, discovery_url, app_client_id)
     door_group = a2a_groups.agent_group_name(_PLACEHOLDER_CARD)
     skill_group = a2a_groups.group_name(_PLACEHOLDER_CARD, _PLACEHOLDER_SKILL)
+    wildcard_group = a2a_groups.group_name(_PLACEHOLDER_CARD, a2a_groups.WILDCARD)
     card_schemes, card_sec = card_security(
         discovery_url=discovery_url, door_group=_templated(door_group))
 
@@ -166,7 +175,11 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
                 "This list has ONE entry and does not change as your card gains or "
                 "loses skills, so a card edit is not also a runtime redeploy. "
                 "Renaming the card DOES change it — a rename is a different agent to "
-                "every enforcement point and existing grants will not follow it."),
+                "every enforcement point and existing grants will not follow it. It "
+                "must be this door group, not your skill groups: a caller granted "
+                f"every skill carries `{_templated(wildcard_group)}` and no per-skill "
+                "group, so an authorizer listing skill groups refuses the callers "
+                "granted the most."),
             "template": {"customJWTAuthorizer": {
                 **{k: v for k, v in authorizer_template.items()
                    if k != "customClaims"},
@@ -193,7 +206,27 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
             "skillGroup": _templated(skill_group),
             "skillGroupPurpose": (
                 "What YOUR CONTAINER reads out of the same signed claim to decide "
-                "which skills the caller holds. Do NOT list these in the authorizer."),
+                "which skills the caller holds. Do NOT list these in the authorizer. "
+                "A caller granted every skill carries wildcardSkillGroup instead."),
+            "wildcard": a2a_groups.WILDCARD,
+            "wildcardSkillGroup": _templated(wildcard_group),
+            "wildcardSkillGroupPurpose": (
+                "Means EVERY skill your card publishes. A caller granted all of them "
+                "carries this one group instead of one skillGroup per skill, which "
+                "keeps the token small. Your container MUST expand it to your own "
+                "card's skill ids before checking a skill: read literally it matches "
+                "no skill, and you refuse your best-granted callers. The wildcard is "
+                "only ever the WHOLE skill part, and only for the card it names; "
+                "another card's wildcard grants nothing on yours. It reflects the "
+                "card when the token was issued, so a skill you add is covered by "
+                "already-issued wildcard tokens until they refresh."),
+            "grantLayers": ["platform", "brand", "user"],
+            "grantLayersNote": (
+                "Which groups a user holds is computed at token issue from three "
+                "layers: the platform, the user's brand, then the user. Per agent the "
+                "most specific layer with an entry wins, and an empty entry blocks the "
+                "agent for that brand or user. You only ever see the resulting groups; "
+                "two users of different brands can hold different grants on you."),
             "namePattern": a2a_groups._SAFE.pattern,
             "maxLength": a2a_groups.MAX_GROUP_NAME,
             "note": (
@@ -238,6 +271,13 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
                 "Bearer <the END USER's own Cognito idToken>. There is no m2m token "
                 "and no second header; the grant is the cognito:groups claim on that "
                 "token."),
+            "brandClaim": brands.CLAIM,
+            "brandClaimNote": (
+                "The END USER's brand id, on the same verified token. The platform "
+                "writes it from a server-side binding, never from the client, and "
+                "omits it for a user with no brand. Read it if your agent behaves "
+                "differently per brand. It is not a grant: cognito:groups already "
+                "reflects the brand's grant layer."),
             "requestHeaderAllowlist": ["Authorization"],
             "headerAllowlistNote": (
                 "AgentCore's Runtime edge DROPS any header not on your runtime's "

@@ -223,18 +223,19 @@ def check(card: dict, authorizer: dict | None, discovery_url: str,
             f"the authorizer does not name {missing}, and names no group of this "
             "card's either — every caller is refused at the door"))
     elif missing and legacy:
-        # NOT closed: this runtime works today. Every granted user holds these
-        # per-skill groups, CONTAINS_ANY passes on any one of them, and the container
-        # applies the same check afterwards. What it is, is still coupled — adding a
-        # skill to the card will refuse the users granted it until someone redeploys.
-        # Reported so the fix is discoverable, at the severity the facts support.
+        # CLOSED since the claim folds (manifest 2.0): a caller granted EVERY skill of
+        # this card holds `a2a-<card>` and `a2a-<card>.*`, and no per-skill group, so
+        # an authorizer that enumerates per-skill groups refuses exactly the callers
+        # granted the most. It was INFO while every grantee held per-skill groups.
+        # Partly granted callers still pass, which is why the detail says who.
         findings.append(_finding(
-            "claim-skill-groups-only", INFO,
+            "claim-skill-groups-only", CLOSED,
             f"the authorizer enumerates this card's per-skill groups ({len(legacy)}) "
-            f"instead of the stable {missing[0]!r}. Callers are authorized correctly, "
-            "but ADDING A SKILL will refuse its grantees until this runtime is "
-            "redeployed. Re-run scripts/a2a-authorizer-contract.py to drop the "
-            "coupling; no grant changes are needed"))
+            f"instead of the stable {missing[0]!r}. A caller granted EVERY skill of "
+            "this card carries the folded `.*` group instead of per-skill groups and "
+            "is refused at the door; adding a skill also refuses its grantees until "
+            "this runtime is redeployed. Re-run scripts/a2a-authorizer-contract.py to "
+            "name the door group; no grant changes are needed"))
     if foreign:
         findings.append(_finding(
             "claim-extra-groups", OPEN,

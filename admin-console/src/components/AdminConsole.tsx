@@ -21,8 +21,6 @@ import {
   listGatewayTools,
   getModelCatalog,
   CatalogModel,
-  getUserPermissions,
-  updateUserPermissions,
   getUserSkillPolicy,
   updateUserSkillPolicy,
   listMemoryActors,
@@ -96,7 +94,6 @@ import {
   KBSyncJob,
   AgentPromptsResponse,
   AgentType,
-  PromptRecord,
 } from '../api/adminApi';
 import Link from '@cloudscape-design/components/link';
 import Alert from '@cloudscape-design/components/alert';
@@ -122,6 +119,17 @@ import { getConfig } from '../config';
 import { getCurrentUserEmail } from '../auth/CognitoAuth';
 import { useI18n } from '../i18n';
 import SubAgentPolicyPage from './SubAgentPolicy/SubAgentPolicyPage';
+import { PromptEditorCard, promptSeed } from './PromptEditorCard';
+import { useBrands } from './Brands/useBrands';
+import { BrandBadge } from './Brands/BrandBadge';
+import BrandsPage from './Brands/BrandsPage';
+import ToolGrantsEditor from './Brands/ToolGrantsEditor';
+import { buildScopeOptions, scopeLabel } from './scopeOptions';
+import { DEFAULT_BRAND, PLATFORM_SCOPE, brandScope, layerOf, Layer } from '../api/configLayers';
+import { summariseGroups } from '../api/a2aGroups';
+import {
+  catalogOptions, findCatalogOption, endpointFor as catalogEndpointFor, ModelOptionEntry,
+} from './modelOptions';
 import { sanitizeActorId } from '../api/sanitizeActor';
 import ShellModal, { ShellTarget } from './ShellModal';
 import { EntryEnvironmentTable } from './Optimization/EntryEnvironmentTable';
@@ -151,6 +159,7 @@ export const ACTIVE_TABS = [
   'agentPrompts',
   'users',
   'subAgentPolicy',
+  'brands',
   'memories',
   'identity',
   'instanceType',
@@ -253,18 +262,8 @@ const emptyForm: SkillFormData = {
 // Cognito group cell — shared by the Identity and Tool Policy tables
 // ---------------------------------------------------------------------------
 
-/** Prefix identifying a group that is an A2A sub-agent skill grant. Mirrors
- *  `shared/a2a_groups.GROUP_PREFIX`; a mismatch here only affects presentation. */
-const A2A_GROUP_PREFIX = 'a2a-';
-
-/** Split `a2a-<agent>.<skill>` into its two halves, or null for other groups. */
-function parseA2aGroup(name: string): { agent: string; skill: string } | null {
-  if (!name.startsWith(A2A_GROUP_PREFIX)) return null;
-  const rest = name.slice(A2A_GROUP_PREFIX.length);
-  const dot = rest.lastIndexOf('.');
-  if (dot <= 0) return null;
-  return { agent: rest.slice(0, dot), skill: rest.slice(dot + 1) };
-}
+// Group parsing lives in api/a2aGroups.ts, which mirrors shared/a2a_groups.py and
+// is unit-tested; this cell only lays the result out.
 
 interface GroupsCellProps {
   groups: string[];
@@ -288,30 +287,19 @@ interface GroupsCellProps {
  *     rows of `a2a-<agent>.<skill>` is the same information as "8 agents, 21
  *     skills" plus detail nobody reads in a table cell. The full list is one hover
  *     away in a popover, grouped by agent — which is more legible than the flat
- *     list ever was, since the flat list was not sorted.
+ *     list ever was, since the flat list was not sorted. The door group
+ *     `a2a-<agent>` folds into the same badge, and `a2a-<agent>.*` reads as "all
+ *     skills" (it is not counted, because how many that is depends on the card).
  */
 const GroupsCell: React.FC<GroupsCellProps> = ({ groups, t }) => {
   if (!groups || groups.length === 0) return <>-</>;
 
-  const roleGroups: string[] = [];
-  const byAgent = new Map<string, string[]>();
-  for (const g of groups) {
-    const parsed = parseA2aGroup(g);
-    if (!parsed) {
-      roleGroups.push(g);
-      continue;
-    }
-    const list = byAgent.get(parsed.agent) || [];
-    list.push(parsed.skill);
-    byAgent.set(parsed.agent, list);
-  }
-
-  const agents = [...byAgent.entries()].sort(([a], [b]) => a.localeCompare(b));
-  const totalSkills = agents.reduce((n, [, skills]) => n + skills.length, 0);
+  const { roleGroups, agents } = summariseGroups(groups);
+  const totalSkills = agents.reduce((n, a) => n + a.skills.length, 0);
 
   return (
     <SpaceBetween direction="horizontal" size="xxs">
-      {roleGroups.sort().map((g) => (
+      {roleGroups.map((g) => (
         <Badge key={g} color={g === 'admin' ? 'red' : 'grey'}>{g}</Badge>
       ))}
       {agents.length > 0 && (
@@ -323,10 +311,14 @@ const GroupsCell: React.FC<GroupsCellProps> = ({ groups, t }) => {
           header={t('users.a2aGrantsHeader')}
           content={
             <SpaceBetween size="xs">
-              {agents.map(([agent, skills]) => (
-                <div key={agent}>
-                  <Badge color="blue">{agent}</Badge>{' '}
-                  <span style={{ fontSize: '12px' }}>{skills.sort().join(', ')}</span>
+              {agents.map((a) => (
+                <div key={a.agent}>
+                  <Badge color="blue">{a.agent}</Badge>{' '}
+                  <span style={{ fontSize: '12px' }}>
+                    {/* `a2a-<card>.*` grants every skill the card has, including
+                        ones added after the grant, so it is not listed as names. */}
+                    {[...(a.allSkills ? [t('users.a2aAllSkills')] : []), ...a.skills].join(', ')}
+                  </span>
                 </div>
               ))}
             </SpaceBetween>
@@ -373,6 +365,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
   const [catalogDefaultId, setCatalogDefaultId] = useState('');
   const [catalogError, setCatalogError] = useState('');
   const { t } = useI18n();
+  const { brands } = useBrands();
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -403,7 +396,8 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
       const visionModels: Record<string, string> = {};
       for (const u of cognitoUsers) {
         try {
-          const s = await getSettings(u.email || u.username || u.sub);
+          // By sub: an email can belong to users of two brands (409 from the API).
+          const s = await getSettings(u.sub);
           models[u.sub] = s.modelId || '';
           visionModels[u.sub] = s.visionModelId || '';
         } catch {
@@ -430,8 +424,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
    *  start. Empty when the catalog could not be loaded or does not know the id;
    *  the API treats that as "unset" and the agent falls back to its own lookup,
    *  which is why a missing catalog does not block saving. */
-  const endpointFor = (modelId: string) =>
-    catalog.find((m) => m.id === modelId)?.endpoint ?? '';
+  const endpointFor = (modelId: string) => catalogEndpointFor(catalog, modelId);
 
   const handleSaveGlobal = async () => {
     clearMessages();
@@ -451,11 +444,10 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
 
   const handleSaveUserModel = async (user: CognitoUserInfo) => {
     clearMessages();
-    const userId = user.email || user.username || user.sub;
     const newModel = userModels[user.sub] || '';
     const newVisionModel = userVisionModels[user.sub] || '';
     try {
-      await updateSettings(userId, {
+      await updateSettings(user.sub, {
         modelId: newModel,
         modelEndpoint: endpointFor(newModel),
         visionModelId: newVisionModel,
@@ -468,63 +460,20 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
     }
   };
 
-  /** Catalog entries as Cloudscape option groups, one group per provider.
-   *
-   *  The endpoint is on the label rather than hidden, because it is the field that
-   *  decides which code path a turn takes and it is the first thing to check when
-   *  a model misbehaves. The model id is in the description for the same reason:
-   *  the label is a best-effort display string for Mantle models, the id is what
-   *  the docs and the logs use. */
-  const optionsFor = (predicate: (m: CatalogModel) => boolean, emptyLabel: string) => {
-    const byProvider = new Map<string, CatalogModel[]>();
-    for (const m of catalog) {
-      if (!predicate(m)) continue;
-      const list = byProvider.get(m.provider) ?? [];
-      list.push(m);
-      byProvider.set(m.provider, list);
-    }
-    return [
-      { value: '', label: emptyLabel },
-      ...[...byProvider.entries()].map(([provider, models]) => ({
-        label: provider,
-        options: models.map((m) => ({
-          value: m.id,
-          label: m.deprecated ? `${m.label} (${t('models.deprecated')})` : m.label,
-          description: `${m.id} · ${m.endpoint}`,
-        })),
-      })),
-    ];
-  };
+  const optionsFor = (predicate: (m: CatalogModel) => boolean, emptyLabel: string) =>
+    catalogOptions(catalog, predicate, emptyLabel, t('models.deprecated'));
 
   const modelOptions = optionsFor(() => true, t('models.notSet'));
-  const userModelOptions = optionsFor(() => true, t('models.useGlobalDefault'));
+  // A user with no model of their own gets their brand's, then the platform's.
+  const userModelOptions = optionsFor(() => true, t('models.inheritBrandThenGlobal'));
   // Only models the catalog states accept image input. Mantle models never
   // qualify: that listing returns ids only, so their capability is unknown rather
   // than absent, and the vision path runs on Converse either way.
   const visionModelOptions = optionsFor((m) => m.vision, t('models.notSet'));
   const userVisionModelOptions = optionsFor((m) => m.vision, t('models.useGlobalDefault'));
 
-  /** The selected option for a stored id.
-   *
-   *  Falls back to a synthetic option rather than to the first entry, so a model
-   *  the catalog no longer offers is shown as itself with a warning instead of
-   *  silently reading as "Not set" — which would invite an admin to save and
-   *  thereby wipe a working configuration. */
-  const findOption = (
-    opts: ReturnType<typeof optionsFor>,
-    value: string,
-  ): { value: string; label: string; description?: string } => {
-    if (!value) return opts[0] as any;
-    for (const entry of opts) {
-      if ('options' in entry) {
-        const hit = (entry as any).options.find((o: any) => o.value === value);
-        if (hit) return hit;
-      } else if ((entry as any).value === value) {
-        return entry as any;
-      }
-    }
-    return { value, label: `${value} (${t('models.notInCatalog')})`, description: value };
-  };
+  const findOption = (opts: ModelOptionEntry[], value: string) =>
+    findCatalogOption(opts, value, t('models.notInCatalog'));
 
   return (
     <SpaceBetween size="l">
@@ -631,6 +580,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
         trackBy="sub"
         {...resizable<CognitoUserInfo>('models', [
           { id: 'email', width: W_EMAIL, header: t('models.colEmail'), cell: (u) => u.email || u.username },
+          { id: 'brand', width: W_BADGE, header: t('users.colBrand'), cell: (u) => <BrandBadge brand={u.brand} brands={brands} /> },
           {
             id: 'status', width: W_STATUS,
             header: t('models.colStatus'),
@@ -1031,188 +981,6 @@ interface AgentPromptTabProps {
   cognitoUsers: CognitoUserInfo[];
 }
 
-export interface PromptEditorCardProps {
-  agentType: AgentType;
-  title: string;
-  hint: string;
-  /**
-   * Editor height. Defaulted from the agent's prompt size rather than fixed:
-   * the voice prompt is a dozen lines and the orchestrator's is ten times that,
-   * so one height is either cramped or mostly blank.
-   */
-  rows?: number;
-  scope: string;
-  record: PromptRecord;
-  draft: string;
-  onChangeDraft: (value: string) => void;
-  onSave: () => void;
-  onDiscard: () => void;
-  onReset: () => void;
-  saving: boolean;
-}
-
-const PROMPT_TEXTAREA_STYLE: React.CSSProperties = {
-  width: '100%',
-  fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
-  fontSize: '13px',
-  lineHeight: '1.5',
-  padding: '12px',
-  background: '#151515',
-  color: '#eaeaea',
-  border: '1px solid #2a2a2a',
-  borderRadius: '4px',
-  resize: 'vertical',
-  boxSizing: 'border-box',
-};
-
-export const PromptEditorCard: React.FC<PromptEditorCardProps> = ({
-  agentType,
-  title,
-  hint,
-  rows,
-  scope,
-  record,
-  draft,
-  onChangeDraft,
-  onSave,
-  onDiscard,
-  onReset,
-  saving,
-}) => {
-  const { t } = useI18n();
-  const isGlobalScope = scope === '__global__';
-  // "Dirty" = draft differs from the effective *starting* state admins were
-  // shown. At global scope with no override that starting state is the
-  // built-in default (so typing default verbatim shouldn't count as dirty);
-  // otherwise it's the saved body.
-  const startingState = isGlobalScope && !record.isOverride
-    ? record.builtinDefault
-    : record.body;
-  const dirty = draft !== startingState;
-
-  // Effective prompt the agent will see: global_body + "\n\n" + user_body
-  // (any empty part omitted). At Global scope, `draft` is the editable global
-  // body. At User scope, `draft` is only the user addendum — the read-only
-  // global context is shown above it.
-  const effectiveGlobal = isGlobalScope ? draft.trim() : record.globalBody.trim();
-  const effectiveUser = isGlobalScope ? '' : draft.trim();
-  const effectiveParts = [effectiveGlobal, effectiveUser].filter(Boolean);
-  const effectivePrompt = effectiveParts.length
-    ? effectiveParts.join('\n\n')
-    : record.builtinDefault;
-
-  const badge = isGlobalScope
-    ? record.isOverride
-      ? <StatusIndicator type="success">{t('prompts.badgeGlobalCustom')}</StatusIndicator>
-      : <StatusIndicator type="stopped">{t('prompts.badgeGlobalDefault')}</StatusIndicator>
-    : record.isOverride
-      ? <StatusIndicator type="success">{t('prompts.badgeUserSet')}</StatusIndicator>
-      : <StatusIndicator type="stopped">{t('prompts.badgeUserEmpty')}</StatusIndicator>;
-
-  const editorRows = rows ?? (isGlobalScope
-    ? agentType === 'voice' ? 12 : 18
-    : agentType === 'voice' ? 8 : 10);
-
-  return (
-    <div style={{ flex: '1 1 0', minWidth: '320px' }}>
-      <Container
-        header={
-          <CloudscapeHeader
-            variant="h3"
-            description={hint}
-            actions={badge}
-          >
-            {title}
-          </CloudscapeHeader>
-        }
-      >
-        <SpaceBetween size="m">
-          {!isGlobalScope && (
-            <FormField
-              label={t('prompts.globalBaseLabel')}
-              description={t('prompts.globalBaseHint')}
-            >
-              <Textarea
-                value={record.globalBody || t('prompts.globalBaseEmpty')}
-                readOnly
-                spellcheck={false}
-                rows={6}
-              />
-            </FormField>
-          )}
-          <FormField
-            label={!isGlobalScope ? t('prompts.userAddendumLabel') : undefined}
-            description={!isGlobalScope ? t('prompts.userAddendumHint') : undefined}
-          >
-            <Textarea
-              value={draft}
-              onChange={({ detail }) => onChangeDraft(detail.value)}
-              spellcheck={false}
-              rows={editorRows}
-            />
-          </FormField>
-
-          <SpaceBetween direction="horizontal" size="xs">
-            <Button
-              variant="primary"
-              onClick={onSave}
-              disabled={!dirty || saving || !draft.trim()}
-              loading={saving}
-            >
-              {t('prompts.save')}
-            </Button>
-            <Button onClick={onDiscard} disabled={!dirty}>
-              {t('prompts.revert')}
-            </Button>
-            {record.isOverride && (
-              <Button onClick={onReset} disabled={saving}>
-                {isGlobalScope ? t('prompts.revertToDefault') : t('prompts.removeOverride')}
-              </Button>
-            )}
-          </SpaceBetween>
-
-          {record.updatedAt && record.isOverride && (
-            <CloudscapeBox color="text-body-secondary" fontSize="body-s">
-              {t('prompts.lastEdited')} {new Date(record.updatedAt).toLocaleString()}
-              {record.updatedBy ? ` · ${t('prompts.lastEditedBy')} ${record.updatedBy}` : ''}
-            </CloudscapeBox>
-          )}
-
-          {!isGlobalScope && (
-            <details>
-              <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-                {t('prompts.effectivePreview')}
-              </summary>
-              <pre
-                style={{
-                  ...PROMPT_TEXTAREA_STYLE,
-                  minHeight: '140px',
-                  maxHeight: '300px',
-                  overflow: 'auto',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                  marginTop: '6px',
-                }}
-              >
-                {effectivePrompt}
-              </pre>
-            </details>
-          )}
-
-          <Alert type="info" header={t('prompts.optimizationCardTitle')}>
-            {t('prompts.optimizationCardDesc')}{' '}
-            <Link onFollow={(e) => {
-              e.preventDefault();
-              window.location.hash = '#/optimization';
-            }} href="#/optimization">
-              {t('prompts.optimizationCardLink')}
-            </Link>
-          </Alert>
-        </SpaceBetween>
-      </Container>
-    </div>
-  );
-};
 
 const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
   error,
@@ -1223,36 +991,33 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
   cognitoUsers,
 }) => {
   const { t } = useI18n();
-  const [selectedScope, setSelectedScope] = useState<string>('__global__');
+  const { brands } = useBrands();
+  const [selectedScope, setSelectedScope] = useState<string>(PLATFORM_SCOPE);
   const [prompts, setPrompts] = useState<AgentPromptsResponse | null>(null);
   const [textDraft, setTextDraft] = useState('');
   const [voiceDraft, setVoiceDraft] = useState('');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState<AgentType | null>(null);
 
-  const scopeLabel = useCallback((scope: string): string => {
-    if (scope === '__global__') return t('prompts.globalScope');
-    const match = cognitoUsers.find(
-      (u) => u.email === scope || u.username === scope || u.sub === scope
-    );
-    return match?.email || match?.username || scope;
-  }, [cognitoUsers, t]);
+  const labels = useMemo(() => ({
+    platform: t('prompts.globalScope'),
+    brand: (name: string) => t('scope.brand', { name }),
+  }), [t]);
+  const scopeName = useCallback(
+    (scope: string): string => scopeLabel(scope, labels, brands, cognitoUsers),
+    [labels, brands, cognitoUsers],
+  );
 
   const load = useCallback(async (scope: string) => {
     setLoading(true);
     try {
       const data = await getAgentPrompts(scope);
       setPrompts(data);
-      // At Global scope, when no override exists yet, seed the editor with
-      // the built-in default so admins have a starting point rather than an
-      // empty textarea. At user scope, draft = the user's addendum ("" is
-      // the expected starting state for a fresh user).
-      const seed = (r: PromptRecord) =>
-        scope === '__global__'
-          ? (r.isOverride ? r.body : r.builtinDefault)
-          : r.body;
-      setTextDraft(seed(data.text));
-      setVoiceDraft(seed(data.voice));
+      // At the platform with no override yet, the editor starts from the shipped
+      // prompt so admins have a starting point rather than an empty textarea.
+      // Below it the draft is the scope's addendum ("" for a fresh brand or user).
+      setTextDraft(promptSeed(scope, data.text));
+      setVoiceDraft(promptSeed(scope, data.voice));
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -1275,7 +1040,7 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
       setSuccess(
         t('prompts.saveSuccess')
           .replace('{agent}', agentLabel(agentType))
-          .replace('{scope}', scopeLabel(selectedScope))
+          .replace('{scope}', scopeName(selectedScope))
       );
       await load(selectedScope);
     } catch (err: any) {
@@ -1287,20 +1052,18 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
 
   const handleRevertDraft = (agentType: AgentType) => {
     if (!prompts) return;
-    const r = agentType === 'text' ? prompts.text : prompts.voice;
-    const seed = selectedScope === '__global__'
-      ? (r.isOverride ? r.body : r.builtinDefault)
-      : r.body;
+    const seed = promptSeed(selectedScope, agentType === 'text' ? prompts.text : prompts.voice);
     if (agentType === 'text') setTextDraft(seed);
     else setVoiceDraft(seed);
   };
 
   const handleReset = async (agentType: AgentType) => {
-    // At Global scope this reverts to the built-in default;
-    // at user scope it removes the user's addendum (Global still applies).
-    const confirmMsg = selectedScope === '__global__'
+    // At the platform this reverts to the shipped prompt; below it, it removes the
+    // scope's addendum and the layers above still apply.
+    const layer = layerOf(selectedScope);
+    const confirmMsg = layer === 'platform'
       ? t('prompts.confirmRevertGlobal')
-      : t('prompts.confirmRemoveUser');
+      : layer === 'brand' ? t('prompts.confirmRemoveBrand') : t('prompts.confirmRemoveUser');
     if (!window.confirm(confirmMsg)) return;
     clearMessages();
     setSaving(agentType);
@@ -1309,7 +1072,7 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
       setSuccess(
         t('prompts.revertSuccess')
           .replace('{agent}', agentLabel(agentType))
-          .replace('{scope}', scopeLabel(selectedScope))
+          .replace('{scope}', scopeName(selectedScope))
       );
       await load(selectedScope);
     } catch (err: any) {
@@ -1319,17 +1082,9 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
     }
   };
 
-  const scopeOptions: string[] = [
-    '__global__',
-    ...cognitoUsers
-      .map((u) => u.email || u.username)
-      .filter((s): s is string => !!s),
-  ];
-
-  const scopeSelectOptions = scopeOptions.map((scope) => ({
-    value: scope,
-    label: scopeLabel(scope),
-  }));
+  // Users are offered by sub: an email can belong to users of two brands, and the
+  // API refuses one it cannot resolve to a single user.
+  const scopeSelectOptions = buildScopeOptions({ labels, brands, users: cognitoUsers });
   const selectedScopeOption =
     scopeSelectOptions.find((o) => o.value === selectedScope) ?? scopeSelectOptions[0];
 
@@ -1351,6 +1106,7 @@ const AgentPromptTab: React.FC<AgentPromptTabProps> = ({
               selectedOption={selectedScopeOption}
               onChange={({ detail }) => setSelectedScope(detail.selectedOption.value as string)}
               options={scopeSelectOptions}
+              filteringType="auto"
             />
           </div>
         </FormField>
@@ -1929,6 +1685,7 @@ const OptimizationTab: React.FC<OptimizationTabProps> = ({
 }) => {
   const resizable = useResizableTables();
   const { t } = useI18n();
+  const { brands } = useBrands();
   const [scope, setScope] = useState<string>('__global__');
   const [agentType, setAgentType] = useState<OptUiAgentType>('text');
   const [previewUnavailable, setPreviewUnavailable] = useState(false);
@@ -2013,10 +1770,15 @@ const OptimizationTab: React.FC<OptimizationTabProps> = ({
     );
   }
 
-  const scopeOptions = [
-    { value: '__global__', label: t('prompts.globalScope') },
-    ...cognitoUsers.filter((u) => !!u.email).map((u) => ({ value: u.email!, label: u.email! })),
-  ];
+  // Users by sub: an email can belong to users of two brands, and the API refuses
+  // one it cannot resolve to a single user. No brand scopes: recommendations and
+  // bundles are not layered by brand.
+  const scopeOptions = buildScopeOptions({
+    labels: { platform: t('prompts.globalScope'), brand: (name) => t('scope.brand', { name }) },
+    brands,
+    users: cognitoUsers,
+    includeBrands: false,
+  });
 
   const hasRunningTest = tests.some((t) => t.executionStatus === 'RUNNING' || t.executionStatus === 'NOT_STARTED' || t.executionStatus === 'PAUSED');
 
@@ -2081,6 +1843,7 @@ const OptimizationTab: React.FC<OptimizationTabProps> = ({
                 <Select
                   selectedOption={scopeOptions.find((o) => o.value === scope) ?? scopeOptions[0]}
                   options={scopeOptions}
+                  filteringType="auto"
                   onChange={({ detail }) => setScope(detail.selectedOption.value as string)}
                 />
               </div>
@@ -2592,6 +2355,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   // is denied. `globalSkillsForPolicy` is what the toggles list; the two disabled
   // arrays are draft vs saved so the Save button knows when there is work.
   const [globalSkillsForPolicy, setGlobalSkillsForPolicy] = useState<SkillItem[]>([]);
+  // Under a user, the inherited list is platform UNION their brand's skills (a
+  // brand's skill wins a name clash). Which layer each came from, and what the
+  // brand itself switched off: the user's policy cannot switch those back on,
+  // because the brand list and the user list are both subtracted.
+  const [inheritedFrom, setInheritedFrom] = useState<Record<string, Layer>>({});
+  const [brandDisabledSkills, setBrandDisabledSkills] = useState<string[]>([]);
   const [disabledSkills, setDisabledSkills] = useState<string[]>([]);
   const [savedDisabledSkills, setSavedDisabledSkills] = useState<string[]>([]);
   const [skillPolicySaving, setSkillPolicySaving] = useState(false);
@@ -2609,7 +2378,11 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   const [deletingUser, setDeletingUser] = useState('');
   const [deleteUserTarget, setDeleteUserTarget] = useState<{ username: string; email: string } | null>(null);
   const [createdUser, setCreatedUser] = useState<{ email: string; password: string } | null>(null);
+  // The brand a new user is bound to. AWS-A is the platform-password brand, which is
+  // the only kind of account this form can create.
+  const [newUserBrand, setNewUserBrand] = useState(DEFAULT_BRAND);
   const { t } = useI18n();
+  const { brands } = useBrands();
 
   useEffect(() => {
     getCurrentUserEmail().then(setCurrentEmail).catch(() => setCurrentEmail(''));
@@ -2628,7 +2401,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
     clearMessages();
     setAddingUser(true);
     try {
-      const created = await createCognitoUser(email);
+      const created = await createCognitoUser(email, newUserBrand || DEFAULT_BRAND);
       setShowAddUserModal(false);
       setNewUserEmail('');
       setCreatedUser({ email: created.email, password: created.password });
@@ -2805,16 +2578,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   const [savingPlace, setSavingPlace] = useState(false);
   const [gatewayTools, setGatewayTools] = useState<GatewayTool[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
-  const [selectedPermUser, setSelectedPermUser] = useState<CognitoUserInfo | null>(null);
-  const [userToolSelections, setUserToolSelections] = useState<Record<string, boolean>>({});
-  const [permSaving, setPermSaving] = useState(false);
+  // Tool Policy: the scope whose grants are open in the editor (`__global__` or a
+  // user's sub), or null for the user list. Brand grants are edited on the Brands
+  // page; the editor itself is shared (Brands/ToolGrantsEditor).
+  const [toolScope, setToolScope] = useState<string | null>(null);
   const [policyMode, setPolicyMode] = useState<'ENFORCE' | 'LOG_ONLY'>('ENFORCE');
   const [policyModeSaving, setPolicyModeSaving] = useState(false);
-  const [permOriginal, setPermOriginal] = useState<string[]>([]);
-  // Whether the selected user has a `__permissions__` row at all. Without one the
-  // gateway serves them NO tools (Cedar default-deny, measured 2026-09-18), and
-  // the panel says so instead of pre-ticking tools they cannot call.
-  const [permHasRow, setPermHasRow] = useState(true);
 
   // File manager (shown when editing a skill)
   const [skillFiles, setSkillFiles] = useState<SkillFile[]>([]);
@@ -2826,24 +2595,43 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
     assets: true,
   });
 
+  // The selected user's brand, as a value of its own so the skills reload only when
+  // it actually changes rather than whenever the user list is re-fetched.
+  const selectedUserBrand = useMemo(() => (layerOf(selectedUserId) === 'user'
+    ? cognitoUsers.find((u) => u.sub === selectedUserId || u.email === selectedUserId)?.brand || ''
+    : ''), [cognitoUsers, selectedUserId]);
+
   const loadSkills = useCallback(async () => {
     setIsLoading(true);
     setError('');
     try {
       const items = await listSkills(selectedUserId);
       setSkills(items);
-      if (selectedUserId === '__global__') {
+      if (selectedUserId === PLATFORM_SCOPE) {
         setGlobalSkillsForPolicy([]);
+        setInheritedFrom({});
+        setBrandDisabledSkills([]);
         setDisabledSkills([]);
         setSavedDisabledSkills([]);
       } else {
-        // Under a user, the page also has to show what they INHERIT, because
-        // that is the only place the inherited part can be switched off.
-        const [globals, policy] = await Promise.all([
-          listSkills('__global__'),
+        // Below the platform the page also has to show what the scope INHERITS,
+        // because that is the only place the inherited part can be switched off.
+        const brandKey = brandScope(selectedUserBrand);
+        const [globals, policy, brandSkills, brandPolicy] = await Promise.all([
+          listSkills(PLATFORM_SCOPE),
           getUserSkillPolicy(selectedUserId),
+          brandKey ? listSkills(brandKey) : Promise.resolve([] as SkillItem[]),
+          brandKey
+            ? getUserSkillPolicy(brandKey).catch(() => ({ userId: brandKey, disabledSkills: [] as string[] }))
+            : Promise.resolve({ userId: '', disabledSkills: [] as string[] }),
         ]);
-        setGlobalSkillsForPolicy(globals);
+        const merged = new Map<string, SkillItem>();
+        const from: Record<string, Layer> = {};
+        for (const g of globals) { merged.set(g.skillName, g); from[g.skillName] = 'platform'; }
+        for (const b of brandSkills) { merged.set(b.skillName, b); from[b.skillName] = 'brand'; }
+        setGlobalSkillsForPolicy([...merged.values()].sort((a, b) => a.skillName.localeCompare(b.skillName)));
+        setInheritedFrom(from);
+        setBrandDisabledSkills(brandPolicy.disabledSkills || []);
         setDisabledSkills(policy.disabledSkills || []);
         setSavedDisabledSkills(policy.disabledSkills || []);
       }
@@ -2852,7 +2640,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
     } finally {
       setIsLoading(false);
     }
-  }, [selectedUserId]);
+  }, [selectedUserId, selectedUserBrand]);
 
   const skillPolicyDirty = useMemo(
     () => JSON.stringify([...disabledSkills].sort()) !== JSON.stringify([...savedDisabledSkills].sort()),
@@ -2962,15 +2750,16 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
     }
   };
 
-  // Resolve a userId (sub, email, or username) to a display-friendly email
-  const displayUserId = useCallback((id: string): string => {
-    if (id === '__global__') return t('skills.globalAll');
-    // Try matching by sub, email, or username
-    const match = cognitoUsers.find(
-      (u) => u.sub === id || u.email === id || u.username === id
-    );
-    return match?.email || match?.username || id;
-  }, [cognitoUsers, t]);
+  const skillScopeLabels = useMemo(() => ({
+    platform: t('skills.globalAll'),
+    brand: (name: string) => t('scope.brand', { name }),
+  }), [t]);
+
+  // A scope key (platform, brand, or a user's sub/email) in words.
+  const displayUserId = useCallback(
+    (id: string): string => scopeLabel(id, skillScopeLabels, brands, cognitoUsers),
+    [skillScopeLabels, brands, cognitoUsers],
+  );
 
   // Users tab loaders
   const loadCognitoUsers = useCallback(async () => {
@@ -2979,14 +2768,14 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
       const [users, tools] = await Promise.all([listCognitoUsers(), listGatewayTools()]);
       setCognitoUsers(users);
       setGatewayTools(tools);
-      // Location settings, keyed by sub for the table and written back under the
-      // DDB row key (email) the agent actually reads. Fetched per user rather
+      // Location settings, keyed by sub for the table and read and written by sub
+      // too (the row key; an email may name users of two brands). Fetched per user rather
       // than in one call because /settings is per-user; the list is small and a
       // failure on one row must not blank the others.
       const places: Record<string, UserPlace> = {};
       await Promise.all(users.map(async (u) => {
         try {
-          const s = await getSettings(u.email || u.username || u.sub);
+          const s = await getSettings(u.sub);
           places[u.sub] = {
             timezone: s.timezone || '',
             latitude: s.latitude ?? null,
@@ -3028,9 +2817,8 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
     }
     clearMessages();
     setSavingPlace(true);
-    const userId = placeUser.email || placeUser.username || placeUser.sub;
     try {
-      await updateSettings(userId, {
+      await updateSettings(placeUser.sub, {
         timezone: placeDraft.timezone.trim(),
         latitude: lat === '' ? null : Number(lat),
         longitude: lon === '' ? null : Number(lon),
@@ -3051,66 +2839,6 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
       setSavingPlace(false);
     }
   };
-
-  // Cedar principal.id maps to JWT sub claim (Cognito sub UUID)
-  const getActorId = (user: CognitoUserInfo) => user.sub;
-
-  const handleManagePermissions = async (user: CognitoUserInfo) => {
-    clearMessages();
-    setSelectedPermUser(user);
-    try {
-      const perms = await getUserPermissions(getActorId(user));
-      const allowed = perms.allowedTools || [];
-      // Show what is STORED. This used to pre-tick every built-in tool for a user
-      // with no row ("default-allow per spec"), while the gateway — Cedar permits
-      // naming principal ids, default-deny otherwise — served that user nothing.
-      // A panel that shows access the platform refuses is worse than an empty one.
-      setPermHasRow(allowed.length > 0);
-      setPermOriginal(allowed);
-      const selections: Record<string, boolean> = {};
-      for (const tool of gatewayTools) {
-        selections[tool.name] = allowed.includes(tool.name);
-      }
-      setUserToolSelections(selections);
-    } catch (err: any) {
-      setError(err.message);
-    }
-  };
-
-  const handleSavePermissions = async () => {
-    if (!selectedPermUser) return;
-    setPermSaving(true);
-    clearMessages();
-    try {
-      const selectedTools = Object.entries(userToolSelections)
-        .filter(([, checked]) => checked)
-        .map(([name]) => name);
-      await updateUserPermissions(getActorId(selectedPermUser), selectedTools);
-      setPermOriginal(selectedTools);
-      setPermHasRow(selectedTools.length > 0);
-
-      setSuccess(t('users.permsUpdated').replace('{user}', selectedPermUser.email || selectedPermUser.username || ''));
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setPermSaving(false);
-    }
-  };
-
-  const handleCancelPermissions = () => {
-    setSelectedPermUser(null);
-    setUserToolSelections({});
-    setPermOriginal([]);
-  };
-
-  const permIsDirty = (() => {
-    const current = Object.entries(userToolSelections)
-      .filter(([, v]) => v)
-      .map(([k]) => k)
-      .sort();
-    const orig = [...permOriginal].sort();
-    return JSON.stringify(current) !== JSON.stringify(orig);
-  })();
 
   const handleSaveSettings = async () => {
     clearMessages();
@@ -3647,7 +3375,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                     {t('overview.refresh')}
                   </Button>
                   <Button variant="primary"
-                          onClick={() => { setNewUserEmail(''); setShowAddUserModal(true); }}>
+                          onClick={() => { setNewUserEmail(''); setNewUserBrand(DEFAULT_BRAND); setShowAddUserModal(true); }}>
                     {t('overview.addUser')}
                   </Button>
                 </SpaceBetween>
@@ -3662,6 +3390,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
           trackBy="sub"
           {...resizable<CognitoUserInfo>('identity-users', [
             { id: 'email', width: W_EMAIL, header: t('users.colEmail'), cell: (u) => u.email || u.username },
+            { id: 'brand', width: W_BADGE, header: t('users.colBrand'), cell: (u) => <BrandBadge brand={u.brand} brands={brands} /> },
             {
               id: 'status', width: W_STATUS,
               header: t('users.colStatus'),
@@ -3915,7 +3644,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
       })()}
 
       {activeTab === 'skills' && (() => {
-        const userScopeOptions = userIds.map((id) => ({ value: id, label: displayUserId(id) }));
+        // Platform, each brand, then the user keys that have rows. Brand scopes are
+        // here so a brand-only skill can be imported and edited like any other.
+        const userScopeOptions = buildScopeOptions({
+          labels: skillScopeLabels, brands, users: cognitoUsers, userKeys: userIds,
+        });
+        const skillsLayer = layerOf(selectedUserId);
         const selectedUserOption = userScopeOptions.find((o) => o.value === selectedUserId) ?? userScopeOptions[0];
         const registryTargetOption = userScopeOptions.find((o) => o.value === registryTargetUser) ?? userScopeOptions[0];
         return (
@@ -3930,6 +3664,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
             selectedOption={selectedUserOption}
             onChange={({ detail }) => setSelectedUserId(detail.selectedOption.value as string)}
             options={userScopeOptions}
+            filteringType="auto"
           />
         </div>
         <div style={{ flex: 1 }} />
@@ -3947,14 +3682,15 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
           and two of these skills are tools (browser-use -> browse_web,
           code-interpreter -> execute_python), which every user held with no lever
           until this existed. */}
-      {selectedUserId !== '__global__' && !showForm && (
+      {selectedUserId !== PLATFORM_SCOPE && !showForm && (
         <Container
           header={
             <CloudscapeHeader
               variant="h3"
-              description={t('skills.inheritedHint')}
-              counter={`(${globalSkillsForPolicy.length - disabledSkills.filter((n) =>
-                globalSkillsForPolicy.some((g) => g.skillName === n)).length}/${globalSkillsForPolicy.length})`}
+              description={skillsLayer === 'brand' ? t('skills.inheritedHintBrand') : t('skills.inheritedHint')}
+              counter={`(${globalSkillsForPolicy.filter((g) =>
+                !disabledSkills.includes(g.skillName) && !brandDisabledSkills.includes(g.skillName)).length
+              }/${globalSkillsForPolicy.length})`}
               actions={
                 <Button
                   variant="primary"
@@ -3966,7 +3702,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                 </Button>
               }
             >
-              {t('skills.inheritedTitle')}
+              {skillsLayer === 'brand' ? t('skills.inheritedTitleBrand') : t('skills.inheritedTitle')}
             </CloudscapeHeader>
           }
         >
@@ -3980,13 +3716,25 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               trackBy="skillName"
               {...resizable<SkillItem>('skills-inherited', [
                 { id: 'name', width: W_NAME, header: t('skills.colName'), cell: (g) => g.skillName },
+                {
+                  id: 'from', width: W_BADGE, header: t('skills.colFrom'),
+                  cell: (g) => (inheritedFrom[g.skillName] === 'brand'
+                    ? <Badge color="blue">{t('skills.fromBrand')}</Badge>
+                    : <Badge>{t('skills.fromPlatform')}</Badge>),
+                },
                 { id: 'description', width: TEXT_COL_MAX, header: t('skills.colDescription'),
                   cell: (g) => <WrapCell>{g.description}</WrapCell> },
                 { id: 'tools', width: W_WIDE, header: t('skills.colTools'),
                   cell: (g) => (g.allowedTools || []).join(', ') || '-' },
                 {
-                  id: 'enabled', width: 200, header: t('skills.colEnabledForUser'),
+                  id: 'enabled', width: 200,
+                  header: skillsLayer === 'brand' ? t('skills.colEnabledForBrand') : t('skills.colEnabledForUser'),
                   cell: (g) => {
+                    // Switched off by the user's brand: both lists are subtracted, so
+                    // nothing at the user layer can bring it back.
+                    if (brandDisabledSkills.includes(g.skillName)) {
+                      return <StatusIndicator type="stopped">{t('skills.disabledByBrand')}</StatusIndicator>;
+                    }
                     const on = !disabledSkills.includes(g.skillName);
                     return (
                       <Toggle
@@ -4742,6 +4490,10 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
         </SpaceBetween>
       )}
 
+      {/* Brands: the brand layer of every configurable object, per brand. Its own
+          folder for the same reason as SubAgent Policy below. */}
+      {activeTab === 'brands' && <BrandsPage />}
+
       {/* SubAgent Policy Tab — its own component; AdminConsole.tsx was already
           4700+ lines and an A2A grant is a different object from a gateway tool. */}
       {activeTab === 'subAgentPolicy' && (
@@ -4784,121 +4536,47 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
             </SpaceBetween>
           </Container>
 
-          {selectedPermUser && (
-            <Container
-              header={
-                <CloudscapeHeader
-                  variant="h2"
-                  description={
-                    <>
-                      {t('users.toolPermsHint')} {t('users.actorId')}{' '}
-                      <code>{getActorId(selectedPermUser)}</code>
-                    </>
-                  }
-                >
-                  {t('users.toolPermsFor')} {selectedPermUser.email || selectedPermUser.username}
-                </CloudscapeHeader>
-              }
-            >
-              <SpaceBetween size="m">
-                {!permHasRow && (
-                  <Alert type="warning">{t('users.noPermsRow')}</Alert>
-                )}
-                {gatewayTools.length === 0 ? (
-                  <CloudscapeBox textAlign="center" padding="m">
-                    <b>{t('users.noTools')}</b>
-                  </CloudscapeBox>
-                ) : (
-                  <>
-                    <SpaceBetween direction="horizontal" size="xs">
-                      <Button
-                        onClick={() => {
-                          const all: Record<string, boolean> = {};
-                          for (const tt of gatewayTools) all[tt.name] = true;
-                          setUserToolSelections(all);
-                        }}
-                      >
-                        {t('users.selectAll')}
-                      </Button>
-                      <Button
-                        onClick={() => {
-                          const none: Record<string, boolean> = {};
-                          for (const tt of gatewayTools) none[tt.name] = false;
-                          setUserToolSelections(none);
-                        }}
-                      >
-                        {t('users.deselectAll')}
-                      </Button>
-                    </SpaceBetween>
-                    <div className="perm-tool-list">
-                      {gatewayTools.map((tool) => (
-                        <label key={tool.name} className="perm-tool-item">
-                          <input
-                            type="checkbox"
-                            className="perm-tool-checkbox"
-                            checked={!!userToolSelections[tool.name]}
-                            onChange={(e) =>
-                              setUserToolSelections((prev) => ({
-                                ...prev,
-                                [tool.name]: e.target.checked,
-                              }))
-                            }
-                          />
-                          <span className="perm-tool-name">{tool.name}</span>
-                          {tool.source === 'builtin' ? (
-                            <Badge color="green">{t('users.toolSourceBuiltin')}</Badge>
-                          ) : (
-                            <Badge color="blue">{t('users.toolSourceGateway')}</Badge>
-                          )}
-                          <span className="perm-tool-desc">{tool.description}</span>
-                          <span className="perm-tool-target">{tool.targetName}</span>
-                          {/* Who breaks if this is revoked. The list was flat
-                              before, so nothing said that turning off
-                              control_device also stops the scheduled scenes and
-                              two specialists. */}
-                          {!!tool.consumers?.length && (
-                            <span className="perm-tool-consumers"
-                                  title={t('users.toolConsumersHint')}>
-                              {tool.consumers.join(', ')}
-                            </span>
-                          )}
-                        </label>
-                      ))}
-                    </div>
-                  </>
-                )}
+          {toolScope && (() => {
+            const target = cognitoUsers.find((u) => u.sub === toolScope);
+            const isPlatform = toolScope === PLATFORM_SCOPE;
+            return (
+              <ToolGrantsEditor
+                key={toolScope}
+                scope={toolScope}
+                tools={gatewayTools}
+                brands={brands}
+                title={isPlatform
+                  ? t('tools.platformTitle')
+                  : `${t('users.toolPermsFor')} ${target ? (target.email || target.username) : toolScope}`}
+                description={isPlatform
+                  ? t('tools.platformHint')
+                  : <>{t('tools.userHint')} {t('users.actorId')} <code>{toolScope}</code></>}
+                onClose={() => setToolScope(null)}
+                onSaved={(msg) => setSuccess(msg)}
+              />
+            );
+          })()}
 
-                {/* The A2A grant section used to live here. It moved to
-                    Build -> SubAgent Policy on 2026-08-12: it had no way to express
-                    a global default (this panel is keyed on one selected user), and
-                    an A2A grant is now a Cognito group checked by the sub-agent
-                    itself rather than a Cedar policy on this gateway. Deliberately
-                    NOT duplicated here — two write paths to one grant is how they
-                    end up disagreeing. */}
-                <SpaceBetween direction="horizontal" size="xs">
-                  <Button onClick={handleCancelPermissions}>{t('users.cancel')}</Button>
-                  <Button
-                    variant="primary"
-                    onClick={handleSavePermissions}
-                    disabled={!permIsDirty || permSaving}
-                    loading={permSaving}
-                  >
-                    {t('users.savePermissions')}
-                  </Button>
-                </SpaceBetween>
-              </SpaceBetween>
-            </Container>
-          )}
-
-          {!selectedPermUser && (
+          {/* The A2A grant section used to live in the per-user panel. It moved to
+              Build -> SubAgent Policy on 2026-08-12: an A2A grant is a Cognito group
+              checked by the sub-agent itself rather than a Cedar policy on this
+              gateway. Deliberately NOT duplicated here — two write paths to one grant
+              is how they end up disagreeing. */}
+          {!toolScope && (
             <Table
               header={
                 <CloudscapeHeader
                   variant="h2"
+                  description={t('tools.listHint')}
                   actions={
-                    <Button iconName="refresh" onClick={loadCognitoUsers}>
-                      {t('users.refresh')}
-                    </Button>
+                    <SpaceBetween direction="horizontal" size="xs">
+                      <Button iconName="refresh" onClick={loadCognitoUsers}>
+                        {t('users.refresh')}
+                      </Button>
+                      <Button onClick={() => { clearMessages(); setToolScope(PLATFORM_SCOPE); }}>
+                        {t('tools.platformButton')}
+                      </Button>
+                    </SpaceBetween>
                   }
                 >
                   {t('users.perUserPerms')}
@@ -4910,6 +4588,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               trackBy="sub"
               {...resizable<CognitoUserInfo>('users', [
                 { id: 'email', width: W_EMAIL, header: t('users.colEmail'), cell: (u) => u.email || u.username },
+                { id: 'brand', width: W_BADGE, header: t('users.colBrand'), cell: (u) => <BrandBadge brand={u.brand} brands={brands} /> },
                 {
                   id: 'userId', width: W_WIDE,
                   header: t('users.colUserId'),
@@ -4940,7 +4619,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
                   header: t('users.colActions'),
                   minWidth: 200,
                   cell: (u) => (
-                    <Button variant="primary" onClick={() => handleManagePermissions(u)}>
+                    <Button variant="primary" onClick={() => { clearMessages(); setToolScope(u.sub); }}>
                       {t('users.managePermissions')}
                     </Button>
                   ),
@@ -5917,14 +5596,34 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
           </CloudscapeBox>
         }
       >
-        <FormField label={t('overview.addUserEmailLabel')}>
-          <Input
-            value={newUserEmail}
-            placeholder={t('overview.addUserEmailPlaceholder')}
-            onChange={({ detail }) => setNewUserEmail(detail.value)}
-            onKeyDown={({ detail }) => { if (detail.key === 'Enter') handleCreateUser(); }}
-          />
-        </FormField>
+        <SpaceBetween size="m">
+          <FormField label={t('overview.addUserEmailLabel')}>
+            <Input
+              value={newUserEmail}
+              placeholder={t('overview.addUserEmailPlaceholder')}
+              onChange={({ detail }) => setNewUserEmail(detail.value)}
+              onKeyDown={({ detail }) => { if (detail.key === 'Enter') handleCreateUser(); }}
+            />
+          </FormField>
+          {/* The binding is written once and never moved (brands.bind), so the brand
+              is chosen here rather than fixed afterwards. Offered even when the brand
+              list failed to load, as the default alone: the API defaults to it too. */}
+          <FormField label={t('identity.brandLabel')} description={t('identity.brandHint')}>
+            <Select
+              selectedOption={(() => {
+                const b = brands.find((x) => x.id === newUserBrand);
+                return { value: newUserBrand, label: b?.displayName || newUserBrand };
+              })()}
+              onChange={({ detail }) => setNewUserBrand((detail.selectedOption.value as string) || DEFAULT_BRAND)}
+              options={(brands.length ? brands : [{ id: DEFAULT_BRAND, displayName: 'AWS-A', login: 'password' }])
+                .map((b) => ({
+                  value: b.id,
+                  label: b.displayName || b.id,
+                  description: b.login === 'oidc' ? t('identity.brandOidcNote') : undefined,
+                }))}
+            />
+          </FormField>
+        </SpaceBetween>
       </Modal>
 
       {/* Show generated password after successful user creation */}

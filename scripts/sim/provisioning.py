@@ -91,10 +91,12 @@ class Provisioner:
         return self._sub_for(email), created
 
     def grant_tools(self, sub: str, tools: list[str]) -> int:
-        """Grant gateway tools. Returns HTTP status.
+        """Grant gateway tools at the user layer. Returns HTTP status.
 
-        NOTE: this returns 200 even when the underlying Cedar update fails —
-        always follow with wait_for_policies_active().
+        409 when a Cedar policy did not end ACTIVE (the API polls before
+        answering). It used to return 200 regardless, which is why
+        wait_for_policies_active() exists; it still covers a policy that is
+        still settling when the API's polling budget runs out.
         """
         r = requests.put(f"{self.api}/users/{sub}/permissions",
                          headers=self._admin_headers(),
@@ -168,11 +170,11 @@ class Provisioner:
     def wait_for_policies_active(self, timeout: int = POLICY_WAIT_SECONDS) -> tuple[bool, dict]:
         """Block until every tool policy is ACTIVE.
 
-        This exists because grant_tools() lies: the API returns 200 while the
-        Cedar attach can still land in UPDATE_FAILED, after which the Gateway
-        serves that user ZERO tools and the agent silently degrades to a
-        refusal. Running scenarios before this settles produces misleading
-        "tool unavailable" data. Measured settle time ~75s.
+        This exists because a grant used to answer 200 while the Cedar attach
+        could still land in UPDATE_FAILED, after which the Gateway serves that
+        user ZERO tools and the agent silently degrades to a refusal. The API now
+        answers 409 for that, but only within its own polling budget, so running
+        scenarios still waits here first. Measured settle time ~75s.
         """
         deadline = time.time() + timeout
         states: dict[str, str] = {}

@@ -47,8 +47,9 @@ NOTE = "note"
 _SEVERITY_ORDER = (BLOCK, RISK, NOTE)
 
 # The manifest major version this checker understands. A minor bump is additive by the
-# manifest's own contract, so only the major is compared.
-UNDERSTOOD_MAJOR = 1
+# manifest's own contract, so only the major is compared. 2 added the wildcard skill
+# group, a rule for the CONTAINER; nothing this checker reads changed meaning.
+UNDERSTOOD_MAJOR = 2
 
 
 def _finding(code: str, severity: str, detail: str) -> dict:
@@ -435,12 +436,16 @@ def check_authorizer(card: dict, authorizer: dict, manifest: dict) -> list[dict]
     own_skill_groups = [g for g in configured
                        if skill_tmpl and g.startswith(_substitute(skill_tmpl, name, ""))]
     if own_skill_groups:
+        # BLOCK since manifest 2.0: a caller granted every skill carries the folded
+        # `.*` group and no per-skill group, so this shape refuses them.
         findings.append(_finding(
-            "claim-skill-groups-only", NOTE,
+            "claim-skill-groups-only", BLOCK,
             f"this enumerates {len(own_skill_groups)} per-skill group(s) instead of the "
-            f"stable {door!r}. Callers are authorized correctly, but ADDING A SKILL will "
-            "refuse its grantees until this runtime is redeployed. The manifest's "
-            "authorizer.template drops that coupling; no grant changes are needed"))
+            f"stable {door!r}. A caller granted EVERY skill carries the folded "
+            "`groups.wildcardSkillGroup` instead of per-skill groups and is refused at "
+            "the door, and adding a skill refuses its grantees until this runtime is "
+            "redeployed. The manifest's authorizer.template names the door group; no "
+            "grant changes are needed"))
         return findings
 
     findings.append(_finding(

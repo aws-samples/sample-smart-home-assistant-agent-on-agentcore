@@ -22,6 +22,7 @@ import a2a_groups  # noqa: E402
 import a2a_manifest  # noqa: E402
 import a2a_session  # noqa: E402
 import agent_registry as registry_ns  # noqa: E402
+import brands  # noqa: E402
 
 POOL = "us-west-2_HwYYt6qLz"
 CLIENT = "7031k7ctqes8mfe5jrf7kljttf"
@@ -95,6 +96,34 @@ def test_the_group_templates_match_the_group_module():
         a2a_groups.agent_group_name(name)
     assert (g["skillGroup"].replace("{cardName}", name)
             .replace("{skillId}", skill)) == a2a_groups.group_name(name, skill)
+
+
+def test_the_wildcard_template_matches_the_group_module():
+    """A third party's container expands exactly the group our trigger writes, or a
+    fully granted caller is refused there."""
+    g = _build()["groups"]
+    name = "third-party-agent"
+    assert g["wildcard"] == a2a_groups.WILDCARD
+    assert g["wildcardSkillGroup"].replace("{cardName}", name) == \
+        a2a_groups.group_name(name, a2a_groups.WILDCARD)
+    assert "MUST expand" in g["wildcardSkillGroupPurpose"]
+
+
+def test_the_wildcard_is_published_as_a_rule_change_not_an_added_field():
+    """A container that ignores it refuses its best-granted callers, which is what a
+    major bump exists to make a pinned CI notice."""
+    assert a2a_manifest.MANIFEST_VERSION.split(".")[0] == "2"
+
+
+def test_the_authorizer_note_says_skill_groups_at_the_door_refuse_full_grants():
+    assert "a2a-{cardName}.*" in _build()["authorizer"]["stabilityNote"]
+
+
+def test_the_brand_claim_and_the_grant_layers_are_published():
+    m = _build()
+    assert m["invocation"]["brandClaim"] == brands.CLAIM
+    assert "not a grant" in m["invocation"]["brandClaimNote"]
+    assert m["groups"]["grantLayers"] == ["platform", "brand", "user"]
 
 
 def test_the_published_name_pattern_actually_accepts_and_rejects():

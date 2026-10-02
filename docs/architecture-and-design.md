@@ -21,6 +21,7 @@
 - [9. Infrastructure Design](#9-infrastructure-design)
 - [9.4. Admin Console Design](#94-admin-console-design)
 - [9.4.1. User Provisioning (Identity Tab)](#941-user-provisioning-identity-tab)
+- [9.4.2. Configuration Layers: Platform, Brand, User](#942-configuration-layers-platform-brand-user)
 - [9.5. Per-User Tool Permission Management](#95-per-user-tool-permission-management)
 - [9.5.1. SubAgent Policy](#951-subagent-policy)
 - [9.6. Enterprise Knowledge Base](#96-enterprise-knowledge-base)
@@ -896,7 +897,7 @@ Some backend tools need the caller's identity (KB retrieval, device control, dev
    For `query_knowledge_base` the condition is `principal.hasTag("email") && context.input has user_id && context.input.user_id == principal.getTag("email")`. Verified live: own `sub` allowed; another user's `sub`, a missing `user_id` and another user's email denied with `Policy evaluation denied due to UserIdBinding_<tool>`. Engine overhead measured at about 45 ms per call.
 5. The Lambda refuses any request that arrives without a `user_id` argument, so requests that bypass the wrapper fail fast.
 
-Two facts the binding depends on, both found by deploying it. **`user_id` must be declared** in the tool's gateway `inputSchema`: Cedar cannot see an undeclared argument, so the policy is ACTIVE and denies every call, the caller's own included, while the Lambda still receives the argument. The schemas used to leave `user_id` out on purpose, so that no model would see a field to fill in; they now declare it (described as platform-set), and the model still never sees it, because the text path wraps these tools, the voice path strips it from the specs (`voice_session._strip_user_id_from_spec`) and the sub-agents' `tools.py` signatures are AST-checked to have none. **The `has` guard is mandatory**: without it `CreatePolicy` fails ("unable to guarantee safety of access to optional attribute"). The rollout was LOG_ONLY first, then ACTIVE; `setup-agentcore.py --only-tool-binding [--log-only]` re-applies it (schemas first, then the forbids). A full setup applies it too, but it needs the policy engine, which the first tool grant attaches; on a brand-new deployment with no user yet the setup prints a loud warning instead, and `--only-tool-binding` must be run after the first sign-up.
+Two facts the binding depends on, both found by deploying it. **`user_id` must be declared** in the tool's gateway `inputSchema`: Cedar cannot see an undeclared argument, so the policy is ACTIVE and denies every call, the caller's own included, while the Lambda still receives the argument. The schemas used to leave `user_id` out on purpose, so that no model would see a field to fill in; they now declare it (described as platform-set), and the model still never sees it, because the text path wraps these tools, the voice path strips it from the specs (`voice_session._strip_user_id_from_spec`) and the sub-agents' `tools.py` signatures are AST-checked to have none. **The `has` guard is mandatory**: without it `CreatePolicy` fails ("unable to guarantee safety of access to optional attribute"). The rollout was LOG_ONLY first, then ACTIVE; `setup-agentcore.py --only-tool-binding [--log-only]` re-applies it (schemas first, then the forbids). A full setup applies it too, but it needs the policy engine, which the first tool grant saved through the admin API attaches; on a brand-new deployment the setup prints a loud warning instead, and `--only-tool-binding` must be run after the first tool grant is saved (Tool Policy or Brands page). A sign-up no longer attaches it: user-init stopped writing tool grants (§9.4.1).
 
 Tool suffixes to wrap are matched against both the bare name and the `<TargetName>___<suffix>` Gateway-prefixed form.
 
@@ -1127,8 +1128,8 @@ The following diagram shows the complete lifecycle of a single user request as i
 - Step 13 (tool calls) may involve multiple sequential or parallel tool invocations depending on the LLM's reasoning
 - Step 15 (memory storage) is asynchronous — the response is returned before extraction strategies complete
 - The MCP client connection is scoped to a single invocation (`with mcp_client:` context manager)
-- Skills are loaded dynamically from DynamoDB per invocation (global + user-specific), with filesystem fallback
-- The system prompt is also loaded per invocation (global + per-user rows joined with `"\n\n"`), so admin edits take effect on the next request without a runtime redeploy — see [§8.10](#810-agent-system-prompts-text--voice)
+- Skills are loaded dynamically from DynamoDB per invocation (platform + the caller's brand + user, [§9.4.2](#942-configuration-layers-platform-brand-user)), with filesystem fallback
+- The system prompt is also loaded per invocation (the platform row, then the brand and user rows appended with `"\n\n"`), so admin edits take effect on the next request without a runtime redeploy — see [§8.10](#810-agent-system-prompts-text--voice)
 
 ### 8.7 Skill Management
 
@@ -1148,7 +1149,7 @@ API Gateway (Cognito Authorizer)
 admin-api Lambda
     |
     +--- CRUD operations ---> DynamoDB: smarthome-skills
-    |                           PK: userId (__global__ or specific user)
+    |                           PK: userId (__global__, __brand_<id>__ or a user's sub)
     |                           SK: skillName
     |                           Fields: description, instructions, allowedTools,
     |                                   license, compatibility, metadata
@@ -1159,12 +1160,14 @@ admin-api Lambda
     |                           {userId}/{skillName}/assets/...
     |
     v (per invocation)
-agent.py: load_skills_from_dynamodb(actor_id)
+agent.py: load_skills_from_dynamodb(user_key, brand)    # sub + the token's brand claim
     |
-    +-> Query userId = "__global__" (shared skills)
-    +-> Query userId = actor_id (user-specific overrides)
-    +-> Get  userId = actor_id, skillName = "__skill_policy__"
-    |       -> drop every name in disabledSkills   (agent/skill_policy.py)
+    +-> Query userId = "__global__"        (platform skills)
+    +-> Query userId = "__brand_<id>__"    (brand skills; skipped with no brand claim)
+    +-> Query userId = <sub>               (user skills)
+    |       same name: the more specific layer replaces; reserved `__x__` rows skipped
+    +-> Get  "__skill_policy__" at the brand and at the user
+    |       -> drop every name in either disabledSkills list   (agent/skill_policy.py)
     +-> Construct Skill objects (all spec fields) -> AgentSkills plugin
     v
 Strands Agent (with dynamic skills)
@@ -1181,6 +1184,14 @@ user inherits with an on/off toggle per skill, saved through
 for the same 20 KB resource-policy reason). The agent applies it after the merge,
 so switching a tool-bearing skill off removes the tool on the next turn.
 
+A brand has a `__skill_policy__` row of its own (Skills page under the brand scope, or
+**Brands → Platform skills**), which takes a platform skill away from every user of
+that brand. The agent subtracts the UNION of the brand's list and the user's, so a
+user's row can only take more away, never give back what the brand removed; the
+platform has no list (a 400): a platform skill nobody should have is deleted instead.
+The merge also skips reserved `__x__` rows, which share each partition with the skills
+and used to load as empty skills named `__settings__` and the like.
+
 In the same change `http_request` and `file_write` stopped being registered for
 everyone unconditionally. They are registered only when an effective skill declares
 them in `allowedTools` — which the shipped skills already do (`weather-lookup` →
@@ -1194,7 +1205,7 @@ All fields from the [Agent Skills specification](https://agentskills.io/specific
 
 | Attribute | Type | Description |
 |-----------|------|-------------|
-| `userId` (PK) | String | `__global__` for shared skills, or Cognito username for per-user |
+| `userId` (PK) | String | `__global__` (platform), `__brand_<id>__` (one brand) or the user's Cognito `sub` ([§9.4.2](#942-configuration-layers-platform-brand-user)) |
 | `skillName` (SK) | String | Skill identifier (e.g., `led-control`). 1-64 chars, lowercase alphanumeric + hyphens |
 | `description` | String | Skill description, max 1024 chars (shown in skill metadata) |
 | `instructions` | String | Full markdown instructions (SKILL.md body, loaded on skill activation) |
@@ -1221,7 +1232,7 @@ S3: smarthome-skill-files-{accountId}
 - Only three directories are allowed: `scripts`, `references`, `assets`
 - When a skill is deleted, all its S3 files are cascade-deleted
 
-**Skill Override Rule:** When a user-specific skill has the same name as a global skill, the user-specific version takes precedence. Global skills are loaded first, then user-specific skills overwrite by name.
+**Skill Override Rule:** Platform skills are loaded first, then the caller's brand's, then the user's; a same-named skill from a more specific layer replaces the less specific one.
 
 **Fallback:** If the `SKILLS_TABLE_NAME` environment variable is not set or the DynamoDB query fails, the agent falls back to loading skills from the local `./skills/` directory (the 5 built-in skills).
 
@@ -1242,10 +1253,12 @@ S3: smarthome-skill-files-{accountId}
 | `GET` | `/settings/{userId}` | Get user settings (`modelId` + `visionModelId`) |
 | `PUT` | `/settings/{userId}` | Update user settings (either field, independently patchable) |
 | `GET` | `/sessions` | List all user runtime sessions |
-| `GET` | `/users` | List all Cognito users with groups |
+| `GET` | `/users` | List all Cognito users with groups and their bound `brand` (`""` when unbound) |
+| `POST` | `/users` | `{action: "create", email, brand?}`: create a user and bind them to `brand` (default `aws-a`; unknown brand → 400) — §9.4.1 |
+| `GET` | `/brands` | Active brands in the registry, each with its scope key `__brand_<id>__` (503 when the registry is unreadable) — §9.4.2 |
 | `GET` | `/tools` | List all gateway tools (reads tool schemas from targets) |
-| `GET` | `/users/{userId}/permissions` | Get user's allowed tools |
-| `PUT` | `/users/{userId}/permissions` | Update allowed tools + sync Cedar policies |
+| `GET` | `/users/{scope}/permissions` | One layer's tool grants: `layer`, `allowedTools`, `deniedTools`, `inherited`, `effective`, `available` — §9.5 |
+| `PUT` | `/users/{scope}/permissions` | Save `allowedTools` / `deniedTools` at that layer and rebuild the affected Cedar policies; 409 with `failedPolicies` when one does not end ACTIVE |
 | `GET` | `/memories` | List all memory actors |
 | `GET` | `/memories/{actorId}` | Get long-term memory records (facts + preferences) for an actor |
 | `GET` | `/dashboard?range=24h\|7d\|30d` | Ops-dashboard fast half — health metrics, evaluation scores, release/version state (see [§9.15](#915-agent-operations-dashboard)) |
@@ -1253,7 +1266,9 @@ S3: smarthome-skill-files-{accountId}
 
 **Authorization:** All admin API endpoints require a valid Cognito JWT. The Lambda additionally checks that the caller belongs to the `admin` Cognito group (returns 403 if not).
 
-> `/dashboard` is wired with a plain `apigw.Integration` plus a **single**
+`{userId}` / `{scope}` above accepts `__global__`, a brand scope `__brand_<id>__`, or any identifier of a user (sub, username, email), wherever the route used to take `__global__`; how it is validated is in [§9.4.2](#942-configuration-layers-platform-brand-user).
+
+> `/dashboard` (and since 2026-10-02 `/brands`) is wired with a plain `apigw.Integration` plus a **single**
 > wildcard `lambda:InvokeFunction` permission rather than CDK's per-method
 > auto-permissions, because the admin Lambda's auto-generated resource policy is
 > already at the API Gateway 20 KB cap — the same reason `/optimization/*` and
@@ -1315,7 +1330,7 @@ Administrators can assign different LLM models to each user (or set a global def
 
 **Storage format:**
 ```
-PK: userId (e.g., "zihangh@amazon.com" or "__global__")
+PK: userId (a user's Cognito sub, "__brand_<id>__" or "__global__")
 SK: "__settings__"
 modelId: "us.anthropic.claude-sonnet-4-6"          # text agent model (a cross-region profile id)
 modelEndpoint: "runtime"                             # which Bedrock endpoint serves modelId
@@ -1324,7 +1339,7 @@ visionModelId: "us.anthropic.claude-haiku-4-5-..."   # vision (multimodal) model
 
 `PUT /settings/{userId}` accepts either field independently — absent fields retain their existing values so callers can patch one without clobbering the other. `modelEndpoint` is written by the console alongside `modelId`, resolved from the live catalog at the moment the admin picks the model (see below).
 
-**Resolution order (text):** user-specific `modelId` > `__global__` `modelId` > `MODEL_ID` env var (default: `us.anthropic.claude-sonnet-4-6`).
+**Resolution order (text):** user-specific `modelId` > the caller's brand's `modelId` (`__brand_<id>__`, from the token's `brand` claim) > `__global__` `modelId` > `MODEL_ID` env var (default: `us.anthropic.claude-sonnet-4-6`). `load_user_settings(user_key, brand)` walks the layers most specific first and stops at the first row that has a `modelId`. The brand's model is set on **Brands → Model**, which shows what "inherit platform" currently resolves to.
 
 **Resolution order (vision):** user-specific `visionModelId` > `__global__` `visionModelId` > `VISION_MODEL_ID` env var (default: `us.anthropic.claude-haiku-4-5-20251001-v1:0`). The agent reads this via `load_user_settings(actor_id)` and threads it into `vision.caption_images(..., model_id=...)`.
 
@@ -1431,40 +1446,42 @@ happened.
 
 Administrators can override the system prompts used by both the **text agent** (Strands on HTTP `/invocations`) and the **voice agent** (BidiAgent on WebSocket `/ws`) from the Admin Console's **Agent Prompt** tab, without redeploying the runtime image.
 
-**Two independent records, additive at runtime.** The global prompt and per-user prompt are stored as two separate DynamoDB rows and the agent concatenates them at invocation time:
+**Three layers, one replacement and two addenda.** A prompt has up to three rows, one per configuration layer ([§9.4.2](#942-configuration-layers-platform-brand-user)), and the agent composes them at invocation time:
 
 ```
-effective_system_prompt = global_body + "\n\n" + user_body
+effective_system_prompt = (platform_body or the shipped prompt)
+                          + "\n\n" + brand_body      # the brand's persona
+                          + "\n\n" + user_body       # the user's addendum
 ```
 
-Any empty part is omitted from the join. When both rows are empty, the agent falls back to the hardcoded `SYSTEM_PROMPT` / `VOICE_SYSTEM_PROMPT` constant shipped in the container image. This keeps shared guardrails in one editable place (Global) while letting per-user personalization be a short addendum rather than a full duplicate.
+Any empty part is omitted from the join. The platform row is the WHOLE prompt (the console edits it as such), so when it is set it stands in for the hardcoded `SYSTEM_PROMPT` / `VOICE_SYSTEM_PROMPT`. A brand or user row is only ever an **addendum**: on its own it is appended to the shipped prompt, never substituted for it. It used to be substituted: a user row with no platform row came back on its own, and the agent ran with the addendum as its entire system prompt. This keeps shared guardrails in one editable place (platform), a brand's persona in another, and per-user personalization a short addendum rather than a full duplicate.
 
 **Storage format** (reuses the existing `smarthome-skills` table):
 
 | userId | skillName | Fields |
 |--------|-----------|--------|
-| `__global__` or `{cognito-email}` | `__prompt_text__` | `promptBody`, `updatedAt`, `updatedBy` |
-| `__global__` or `{cognito-email}` | `__prompt_voice__` | `promptBody`, `updatedAt`, `updatedBy` |
+| `__global__`, `__brand_<id>__` or `{cognito-sub}` | `__prompt_text__` | `promptBody`, `updatedAt`, `updatedBy` |
+| `__global__`, `__brand_<id>__` or `{cognito-sub}` | `__prompt_voice__` | `promptBody`, `updatedAt`, `updatedBy` |
 
 `updatedBy` captures the admin's email from the Cognito JWT on each save, surfaced as the "Last edited by …" line in the UI.
 
-**Agent runtime resolution** (`agent/agent.py:load_system_prompt`):
+**Agent runtime resolution** (`agent/agent.py:load_system_prompt(user_key, type, brand=, factory=)`):
 
-1. Read `(userId=actor_id, __prompt_{type}__)` — returns `""` if row missing.
-2. Read `(userId=__global__, __prompt_{type}__)` — returns `""` if row missing.
-3. Concatenate non-empty parts with `"\n\n"`. If both empty, return `None` → caller uses hardcoded constant.
+1. Read `__prompt_{type}__` at each of `config_layers.scopes(brand, sub)`: `__global__`, then `__brand_<id>__` for the token's `brand` claim (skipped without one), then the caller's sub. A missing row reads as `""`.
+2. No row at any layer → `None`, and the caller keeps its hardcoded constant.
+3. Otherwise base = the platform body, or `factory` when it is empty; append the brand and user bodies with `"\n\n"`.
 
-The text agent calls this inside `invoke_agent()` on every request; the voice agent calls it inside `handle_voice_session()` after decoding the JWT `actor_id`. Both paths silently fall back to the hardcoded constant on DynamoDB errors (`logger.warning` + default) — a broken prompt-load must never break the invocation.
+The text agent calls this inside `invoke_agent()` on every request; the voice agent calls it inside `handle_voice_session()` with `factory=VOICE_SYSTEM_PROMPT`, because a brand persona appended to the *text* prompt would hand Nova Sonic a prompt it cannot follow. Both paths silently fall back to the hardcoded constant on DynamoDB errors (`logger.warning` + default) — a broken prompt-load must never break the invocation.
 
 **Why the voice prompt has to stay editable separately.** The voice prompt isn't a stripped-down copy of the text one — it uses the MCP-gateway-prefixed tool names (e.g., `SmartHomeDeviceDiscovery___discover_devices`) that Nova Sonic needs to emit in `toolUse` events, plus voice-specific tone rules ("one short spoken sentence, no Markdown"). Forcing admins to edit them together would make it easy to break voice by assuming the text prompt's shorthand tool names still work.
 
-**Admin UI.** At Global scope the tab shows two side-by-side editors (Text / Voice). At per-user scope each editor splits into three rows: a read-only Global base view, an editable per-user addendum, and a collapsible "Effective Prompt Preview" that concatenates them the same way the agent does. Badges indicate the state (`Built-in Default`, `Custom Global`, `No User Override`, `User Override`), and the reset button is labelled `Revert to Default` at global scope or `Remove Override` at per-user scope, so the semantic difference between "wipe everyone's custom prompt" and "drop this user's addendum" is never ambiguous.
+**Admin UI.** The scope picker lists the platform, each brand, then users (by sub, labelled with their brand). At Global scope the tab shows two side-by-side editors (Text / Voice). At brand or user scope each editor splits into three rows: a read-only view of what the addendum is appended to (for a brand, the platform prompt or the built-in default; for a user, that plus their brand's persona), an editable addendum, and a collapsible "Effective Prompt Preview" that concatenates them the same way the agent does. Badges indicate the state (`Built-in Default`, `Custom Global`, `No Brand Override`, `Brand Override`, `No User Override`, `User Override`), and the reset button is labelled `Revert to Default` at global scope or `Remove Override` at brand or user scope, so the semantic difference between "wipe everyone's custom prompt" and "drop this addendum" is never ambiguous. A brand's persona can also be edited on **Brands → Persona**.
 
 **Transport (no new API Gateway methods).** The admin API carries prompts on the **existing** `/skills` routes to stay under the admin Lambda's 20 KB resource-policy cap. The CDK passes `allowTestInvoke: false` to the admin `LambdaIntegration` which suppresses AWS's per-method `/test-invoke-stage/*` permission (halving the policy — 20 KB → ~10 KB — so new routes and `browse_web`-related dispatch fit comfortably). Even with that headroom, the prompt API piggybacks on `/skills` and the browser-session-poll API piggybacks on `/sessions` via `?action=` dispatch because adding methods is still expensive and a fresh cold deploy would otherwise be within a few hundred bytes of the cap. Requests are dispatched to prompt handlers when `skillName` starts with the reserved `__prompt_` prefix:
 
 | Method | Path | Behavior when skillName matches `__prompt_*__` |
 |--------|------|------------------------------------------------|
-| `GET` | `/skills?userId={scope}&promptBundle=1` | Returns `{text: PromptRecord, voice: PromptRecord, userId}` where each record = `{body, updatedAt, updatedBy, isOverride, globalBody, builtinDefault}`. `globalBody` is always populated (at user scope it's the read-only context; at global scope it equals `body`). |
+| `GET` | `/skills?userId={scope}&promptBundle=1` | Returns `{text: PromptRecord, voice: PromptRecord, userId}` where each record = `{body, updatedAt, updatedBy, isOverride, layer, brand, globalBody, brandBody, inheritedBody, builtinDefault}`. `layer` is `platform` / `brand` / `user`; `brand` is the brand scope's own id or a user's bound brand; `inheritedBody` is what `body` is appended to, composed exactly as the agent composes it (for the platform, the built-in default it replaces). |
 | `PUT` | `/skills/{userId}/__prompt_text__` | Upsert the text prompt override; rejects empty or >16 KB bodies. |
 | `PUT` | `/skills/{userId}/__prompt_voice__` | Same, for voice. |
 | `DELETE` | `/skills/{userId}/__prompt_{type}__` | Remove the override; agent falls back to the next resolution level on the next invocation. |
@@ -1776,13 +1793,24 @@ The setup deploys the optimization infrastructure but stops short of producing *
 ### 8.13 Per-Tenant Entry Environment
 
 Each tenant has an `entryEnvironment` selecting which AgentCore surface
-the chatbot connects to. Stored in DDB as
-`(__global__, __tenant_env_{sub}__) → {mode, updatedAt, updatedBy}` — keyed by the
-user's Cognito sub like every per-user row, because users of different brands can
-share an email. The admin routes accept a sub, username or email and resolve it
-(an email several users share is refused with 409); the chatbot reads its own mode
-from `GET /sessions?action=tenant-env`, keyed by the token's `sub`.
-Missing row resolves to `default`.
+the chatbot connects to. Stored in DDB at two layers:
+
+| Layer | Row | Fields |
+|---|---|---|
+| user | `(__global__, __tenant_env_{sub}__)` | `mode`, `updatedAt`, `updatedBy` |
+| brand | `(__brand_<id>__, __tenant_env__)` | same |
+
+A user row is keyed by the Cognito sub like every per-user row, because users of
+different brands can share an email. A brand row lives in the brand's own partition,
+not as a `__tenant_env_…__` row under `__global__`: that is the user-row shape, and the
+dashboard counts those rows as per-user canaries. The admin routes accept a sub,
+username, email or brand scope and resolve it (an email several users share is refused
+with 409, an unknown brand and `__global__` with 400: the platform has no row of its own,
+`default` is it). The chatbot reads its own mode from `GET /sessions?action=tenant-env`:
+the row of the token's `sub`, else the row of the token's `brand` claim, else
+`default`, with `layer` saying which (`user` / `brand` / `default`). A user row that
+says `default` is a choice and wins over the brand's, so one user can be held back
+from a brand-wide A/B.
 
 | Mode | Chatbot URL | Server-side prompt source | Per-user prompt | A/B dimension |
 |---|---|---|---|---|
@@ -1834,10 +1862,14 @@ tab) — admins pick from the existing user pool rather than free-typing
 emails, which prevents typos that would create dangling override rows for
 non-existent users. In Add mode the dropdown hides users that already
 have an override (use Edit instead); in Edit mode the field is locked to
-the row being edited. Switching to `ab-bundles` while a per-user
-`__prompt_text__` row exists produces a 409 `PerUserPromptWillBeMasked`;
-the UI shows a confirm dialog and re-submits with
-`acknowledgeMaskedOverride: true`.
+the row being edited. Switching to `ab-bundles` while that scope has its own
+`__prompt_text__` row (a user's addendum or a brand's persona) produces a 409
+`PerUserPromptWillBeMasked`; the UI shows a confirm dialog and re-submits with
+`acknowledgeMaskedOverride: true`. The table has a "Per brand" section above the
+"Per user" one, listing every active brand with the mode its users get when they have
+no row; "Inherit default" deletes the brand row rather than writing `default`. The
+same setting is on **Brands → Entry environment**, which also counts the brand's users
+whose own row makes it irrelevant to them.
 
 **Chatbot.** `ChatInterface.tsx` calls `getTenantMode(userEmail)` (60-sec
 TTL cache) before each send and selects the URL accordingly. Cache miss
@@ -1849,10 +1881,10 @@ or fetch failure falls back to `default`. Mode changes propagate within
 
 | Method + Path | Behavior |
 |---|---|
-| `GET /skills?tenantEnv=1` | List all overrides. |
-| `GET /skills?tenantEnv=1&userId={email}` | Single tenant's mode (default if no row). |
-| `PUT /skills/{email}/__tenant_env__` | Upsert; 409 if `ab-bundles` would mask an existing per-user prompt and `acknowledgeMaskedOverride` is not set. |
-| `DELETE /skills/{email}/__tenant_env__` | Remove override → tenant falls back to `default`. |
+| `GET /skills?tenantEnv=1` | List all per-user overrides, plus `brands`: every active brand with its mode (`default` included). |
+| `GET /skills?tenantEnv=1&userId={sub\|email\|__brand_<id>__}` | The mode saved at that one scope (default if no row). |
+| `PUT /skills/{scope}/__tenant_env__` | Upsert a user or brand row; 409 if `ab-bundles` would mask that scope's own text prompt and `acknowledgeMaskedOverride` is not set. |
+| `DELETE /skills/{scope}/__tenant_env__` | Remove the row → a user falls back to their brand's row, a brand to `default`. |
 
 **Voice path is unchanged.** The mode applies only to text `/invocations`.
 Voice keeps its WSS direct-to-runtime path.
@@ -1885,7 +1917,7 @@ IoT Endpoint (Custom Resource)
   +-> Device Simulator config.js
 
 DynamoDB Table (smarthome-skills)
-  +-> Skill storage (global + per-user, full Agent Skills spec fields)
+  +-> Skill storage (platform + brand + per-user layers, full Agent Skills spec fields)
   +-> Admin Lambda read/write access
 
 S3 Bucket (smarthome-skill-files)
@@ -2076,6 +2108,9 @@ deploy.sh (one-click wrapper)
     |           |       query_device_state, query_sensor_history)
     |           |     gateway-target SmartHomeNavigation (nav-deeplink Lambda:
     |           |       navigate_to_page)
+    |           |     newly registered tools back-filled onto the brand and user
+    |           |       __permissions__ rows that already grant tools, Cedar rebuilt
+    |           |       and read back through shared/tool_grants.py (§9.5)
     |           |     smarthome-websearch-gw (us-east-1) + target SmartHomeWebSearch
     |           +---> agentcore add evaluator + online-eval
     |           +---> agentcore deploy -y --verbose
@@ -2097,7 +2132,6 @@ deploy.sh (one-click wrapper)
     |           |     UserIdBinding_* forbids (needs the policy engine; warns if absent)
     |           +---> Patch admin Lambda env vars (AGENT_RUNTIME_ARN, GATEWAY_ID,
     |           |     SKILL_FILES_BUCKET, COGNITO_USER_POOL_ID)
-    |           +---> Patch user-init Lambda env vars (GATEWAY_ID, KB_DOCS_BUCKET)
     |           +---> Grant runtime role DynamoDB + Bedrock Retrieve access
     |           +---> Update config.js in S3 for device-sim / chatbot / admin console
     |           |     (admin config.js also injects chatbotUrl + deviceSimulatorUrl
@@ -2247,20 +2281,21 @@ admin-console/
 - **Self-service registration**: The login page has three modes — sign in, sign up, confirm. The pool sets `UsernameAttributes: ["email"]`, so the email *is* the username (no separate username field, unlike the chatbot's older form), and `email` being in `AutoVerifiedAttributes` means Cognito emails a 6-digit code; `resendConfirmationCode` covers a lost email. Both the sign-up and confirm forms carry an info Alert stating that registering does **not** grant console access — the account needs the `admin` group, and until then the chatbot is the usable surface. Without that notice, a new user's first experience is an unexplained "Access Denied".
 - **AWS-Console-style side navigation** with four collapsible sections (Discover / Build / Deploy / Assess) plus a Docs link. This replaces the previous top tab-bar layout and matches the AWS Console's IA.
 - **Light/Dark theme toggle** in the top-right, persisted to `localStorage` under `admin.theme`. Initial paint honors `prefers-color-scheme` on first visit.
-- **Sixteen pages** organised under those four sections:
+- **Pages** organised under those four sections:
 
 | Section | Page | Purpose |
 |---|---|---|
 | Discover | **Overview** | Product intro + architecture diagram (collapsed by default, so the metrics are on screen when the page opens) and the **agent operations dashboard** — a monitoring-wall view of six live metric groups (see [§9.15](#915-agent-operations-dashboard)). Demo launchers live in the side nav's **Demos** group rather than on this page, so they stay reachable from anywhere |
 | Discover | **Integration Registry** | Sub-tabs: Overview (Lambda targets / MCP servers / API Gateway / A2A agents status table), **A2A Agents** (approved `AGENT` records from AWS Agent Registry with publisher info; drawer shows the full agent card) and **Skills** (approved `SKILL` records, drawer shows SKILL.md plus which scopes imported it, with the import action inline). MCP / API Gateway sub-tabs are "Coming soon" placeholders. See §9.9. |
-| Build | **Models** | Global default model + per-user model override table for both text agent (`modelId`) and vision agent (`visionModelId`); resolution priority: per-user > global > env var. The picker is built from the live two-endpoint catalog, not a hardcoded list (see [§8.8](#88-per-user-model-selection)) |
-| Build | **Skills** | Skill CRUD with all [Agent Skills spec](https://agentskills.io/specification) fields, file manager, metadata editor, and **"Add approved skill from AWS Agent Registry"** import flow |
-| Build | **Prompt** | Edit the text-agent and voice-agent system prompts per user or globally; agent runtime concatenates global + per-user addendum (see [§8.10](#810-agent-system-prompts-text--voice)) |
-| Build | **Tool Policy** | Per-user tool permissions. Lists built-in Strands/AgentCore tools (default-allowed) and Gateway-scanned tools (opt-in) side-by-side with Cloudscape `Badge`s tagging the source. Cedar policy enforcement with ENFORCE/LOG_ONLY toggle. A2A grants used to live here; they moved to SubAgent Policy. |
-| Build | **SubAgent Policy** | Which A2A specialists each user may reach. Scope selector for `__global__` plus each Cognito user, a checkbox tree of approved sub-agents and their AgentCard skills, and an effective-permission preview showing what per-user grants replace. Granting here is sufficient — the orchestrator discovers and routes to the sub-agent with no prompt or code change (see [§9.5.1](#951-subagent-policy)) |
+| Build | **Models** | Global default model + per-user model override table for both text agent (`modelId`) and vision agent (`visionModelId`); text resolution priority: per-user > brand > global > env var. The picker is built from the live two-endpoint catalog, not a hardcoded list (see [§8.8](#88-per-user-model-selection)) |
+| Build | **Skills** | Skill CRUD with all [Agent Skills spec](https://agentskills.io/specification) fields, file manager, metadata editor, and **"Add approved skill from AWS Agent Registry"** import flow. The scope picker offers the platform, each brand and each user; under a brand or user scope the inherited platform (and brand) skills carry on/off toggles (`__skill_policy__`) |
+| Build | **Prompt** | Edit the text-agent and voice-agent system prompts for the platform, a brand or a user; the platform prompt replaces the built-in one, and the brand persona and the user addendum are appended (see [§8.10](#810-agent-system-prompts-text--voice)) |
+| Build | **Tool Policy** | Tool grants for the platform (**Platform defaults (all users)**) and per user, each tool **Inherit / Allow / Block** with the inherited layers and the effective result beside it. Lists built-in Strands/AgentCore tools and Gateway-scanned tools side-by-side with Cloudscape `Badge`s tagging the source. Cedar policy enforcement with ENFORCE/LOG_ONLY toggle. A2A grants used to live here; they moved to SubAgent Policy (see [§9.5](#95-per-user-tool-permission-management)) |
+| Build | **SubAgent Policy** | Which A2A specialists each user may reach. Scope selector for `__global__` plus each Cognito user, a checkbox tree of approved sub-agents and their AgentCard skills, and an effective-permission preview showing what each user inherits from the platform and their brand and what their own grants replace. Granting here is sufficient — the orchestrator discovers and routes to the sub-agent with no prompt or code change (see [§9.5.1](#951-subagent-policy)) |
+| Build | **Brands** | One brand's layer of every object on one page: persona (text and voice addenda), model, sub-agents and tools (each inherit / allow / block), platform skills disabled for the brand, and entry environment (see [§9.4.2](#942-configuration-layers-platform-brand-user)) |
 | Build | **Memories** | Long-term memory viewer — per-user facts and preferences from AgentCore Memory. Actor IDs are resolved back to the user's email via the sanitizer mirror. |
 | Build | **Knowledge Base** | Enterprise KB document management, sync, and per-user access control via Bedrock KB |
-| Build | **Identity** | Registered-users table (Cognito User Pool) **and all user management** — create user, promote/demote admin, delete. These actions used to live on Overview; they were consolidated here on 2026-07-29 so Overview is architecture + demos + metrics only. Self-demotion and self-deletion stay disabled. |
+| Build | **Identity** | Registered-users table (Cognito User Pool, with each user's bound **Brand**) **and all user management** — create user (with a brand), promote/demote admin, delete. These actions used to live on Overview; they were consolidated here on 2026-07-29 so Overview is architecture + demos + metrics only. Self-demotion and self-deletion stay disabled. |
 | Deploy | **Instance Type** | Compute class configuration (MicroVM today, EC2 planned) |
 | Deploy | **Sessions** | Runtime session monitoring listing every per-login AgentCore Runtime session from the `smarthome-runtime-sessions` table (one row per login, not overwritten) with User ID, Kind (Text/Voice), Session ID, Last Active, Total Tokens (7d), **Remote Shell** button, and Stop button. Kind column distinguishes text-runtime vs voice-runtime sessions — clicking Stop passes `?kind=text\|voice` so the correct runtime ARN is targeted, and the DynamoDB record is deleted on success so the stopped row clears immediately. Remote Shell opens a modal that streams shell commands into the runtime container via `InvokeAgentRuntimeCommand` (see §9.10), including a row of example-command chips for common ops. |
 | Assess | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles |
@@ -2287,10 +2322,10 @@ admin-console/
 ### 9.4.1 User Provisioning (Identity Tab)
 
 User CRUD lives in the **Identity** tab (left nav under "Build"). The
-table lists every Cognito user with email, status, group membership,
+table lists every Cognito user with email, brand, status, group membership,
 created-at, and the Cognito sub. The `+ Add User` button (header
-actions, alongside Refresh) opens a modal that accepts a single email
-field; on submit:
+actions, alongside Refresh) opens a modal that takes an email and a
+brand (`GET /brands`; default `aws-a`); on submit:
 
 1. Admin Lambda calls `cognito-idp:AdminCreateUser` with
    `MessageAction=SUPPRESS` (no invitation email — the system does not
@@ -2302,7 +2337,16 @@ field; on submit:
 3. Lambda calls `cognito-idp:AdminSetUserPassword` with
    `Permanent=True`, so the user can sign in directly with the
    generated password — no `FORCE_CHANGE_PASSWORD` challenge.
-4. The admin console shows a "User created" modal one time with the
+4. Lambda **binds the user to the brand** (`brands.bind`, the
+   `(<sub>, "__brand__")` row the pre-token trigger turns into the `brand`
+   claim). Nothing else would: PostConfirmation does not run for an
+   admin-created user, and pre-token binds only federated ones, so without
+   this the user signs in with no brand claim and gets no brand's persona,
+   grants or memory. The brand is checked against the registry *before* the
+   user exists (unknown → 400). A failed bind does not undo the user, whose
+   password has already been issued: it comes back as `brandError` with
+   `brand: ""`, and the response's `brand` is the binding in effect.
+5. The admin console shows a "User created" modal one time with the
    email, the permanent password (read-only with a Copy button), and a
    warning that the password will not be shown again. Admin shares it
    with the user out-of-band (Slack, email, ticket, etc.).
@@ -2312,18 +2356,26 @@ and on the Skills tab's user-scope row. Both have been removed —
 Identity is the single entry point for creating users so admins know
 where to look.
 
-**Admin-created users get no tool permissions automatically.** The
-`userInitLambda` that provisions gateway tool grants is wired to the
-**PostConfirmation** trigger, and per the
+**No user gets a per-user tool grant on creation, self-signup included.**
+Tools come from the layers above the user (§9.5): a new user gets what their brand's
+row allows (the migration in §9.5 gives each brand the main gateway's tools) from
+their first token on, because the binding exists before it is issued, whichever way
+they arrived. The
+`userInitLambda` on the **PostConfirmation** trigger now only binds a self-registered
+user to the brand of the app client they signed up through and creates their
+knowledge-base folder; it writes no `__permissions__` row and no Cedar policy, and
+the stack no longer gives it any policy-engine or gateway permission. It used to
+write every gateway tool into the new user's own row and rebuild one policy per tool
+with its own single-region copy of the builder, which knew nothing of brand permits
+or blocks: every sign-up would have rewritten each tool's policy from user rows
+alone. Per the
 [Cognito docs](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-post-confirmation.html)
 that trigger fires "only for user who sign up in your user pool, not for user
-accounts that you create with your administrator credentials" — it runs on
-`ConfirmSignUp` / `AdminConfirmSignUp` / `ConfirmForgotPassword`, none of which
-`AdminCreateUser` + `AdminSetUserPassword` invokes. So a user created from the
-Identity tab must be granted tools explicitly on the **Tool Policy** page
-(and the grant verified per §9.5). Combined with the missing-`InvokeGateway`
-bug documented in §9.5, this is why only 5 of 30 users in the reference
-deployment had working tool permissions.
+accounts that you create with your administrator credentials", which is why the
+admin route binds the brand itself (step 4). Before the brand layer, an admin-created
+user had no tools until granted on **Tool Policy**; combined with the
+missing-`InvokeGateway` bug documented in §9.5, that is why only 5 of 30 users in the
+reference deployment once had working tool permissions.
 
 **Why permanent passwords instead of the email-invite flow.** The system
 runs in environments where the user's email may be on an external
@@ -2339,14 +2391,72 @@ in addition to the standard `AdminCreateUser` / `AdminListGroupsForUser`
 / `ListUsers` / `AdminAddUserToGroup` / `AdminRemoveUserFromGroup` /
 `AdminDeleteUser` actions, all scoped to the user pool ARN.
 
+### 9.4.2 Configuration Layers: Platform, Brand, User
+
+Two brands share this platform (AWS-A on the platform's own accounts, AWS-B federated
+over OIDC), and every object an admin configures is stored in up to three layers of
+`smarthome-skills`. The layers are named once, in `shared/config_layers.py`
+(byte-identical copies in `agent/`, `cdk/lambda/admin-api/` and
+`cdk/lambda/pre-token/`, held by `shared/tests/test_config_layers_parity.py`):
+
+| Layer | `userId` | Reaches |
+|---|---|---|
+| platform | `__global__` | every signed-in user |
+| brand | `__brand_<id>__` | every user whose verified token carries `brand = <id>` |
+| user | the Cognito `sub` | that user (never the email, which two brands' users can share) |
+
+**The brand comes only from the verified token's `brand` claim.** The pre-token
+trigger writes it from the user's server-side binding (`(<sub>, "__brand__")`; the
+registry rows are `("__brand__", <id>)`, `brands.py`), which sign-up sets from the app
+client used, the trigger itself sets for a federated user from their IdP, and the
+Identity tab sets from the admin's choice (§9.4.1); an existing binding is never moved. No request
+parameter names a brand. A caller with no claim reads the platform and user layers
+only, which is the least privilege: no brand's persona, grants or skills.
+`config_layers.scopes(brand, sub)` returns the keys to read, least specific first,
+with a layer that does not apply left out, so every reader merges what comes back in
+order.
+
+How each object merges is its reader's business:
+
+| Object | Row (`skillName`) | Merge, least to most specific | Detail |
+|---|---|---|---|
+| Skills | the skill's name | union; a same-named skill from a more specific layer replaces; reserved `__x__` rows are not skills | §8.7 |
+| Skill policy | `__skill_policy__` | brand's disabled list ∪ user's, subtracted after the merge; the platform has none | §8.7 |
+| Text model | `__settings__` | user > brand > platform > `MODEL_ID` env | §8.8 |
+| Prompts (text, voice, every sub-agent) | `__prompt_<type>__` | the platform body replaces the shipped prompt; the brand persona, then the user addendum, are appended and never replace it | §8.10, §9.13 |
+| A2A grants | `__a2a_permissions__` | per sub-agent the most specific layer that has the key wins outright; `[]` blocks | §9.5.1 |
+| Tool grants | `__permissions__` | allowed by any layer, minus denied by the brand or the user (Cedar forbid wins) | §9.5 |
+| Entry environment | user `(__global__, __tenant_env_<sub>__)`, brand `(__brand_<id>__, __tenant_env__)` | user row > brand row > `default` | §8.13 |
+
+**Admin API.** Every route that takes `__global__` also takes a brand scope.
+`user_keys.resolve` passes `__brand_<id>__` only when the id has `config_layers`'
+shape (1-32 lower-case letters, digits and hyphens) **and** names an active brand in
+the registry; a malformed or unknown brand is a 400. Any other reserved `__x__` key
+(`__system__`, `__skill_scan__`, ...) is a 400 too: it used to fall through to the
+username lookup and be served as a deleted user's rows. A registry that cannot be read
+is a 503, not a pass. `GET /brands` lists the active brands with their scope keys for
+the pickers. Responses name the layer they answer for (`layer`) and carry the layers
+above it read-only (`globalBody` / `brandBody`, `globalGrants` / `brandGrants`,
+`inherited`), so a page can show what a scope inherits beside what it sets.
+
+**Admin Console.** **Build → Brands** edits one brand across objects, because "what
+does AWS-B get" is the question a brand owner asks: persona (text and voice addenda),
+model, sub-agents (inherit platform / allow with the brand's own skill list / block),
+tools (inherit / allow / block), platform skills disabled for the brand, and entry
+environment, each beside what the platform provides. The Skills, Prompt and Agents
+pages offer brand scopes in their pickers too; SubAgent Policy and Tool Policy offer
+the platform and users, and show the brand as what a user inherits; the entry-environment
+table has a per-brand section (§8.13), while Optimization recommendations and bundles
+are not layered by brand. User options are keyed by sub and labelled with the brand.
+
 ### 9.5 Per-User Tool Permission Management
 
-Administrators can control which tools each user is allowed to invoke via the Admin Console's **Tool Policy** tab (previously labelled "Tool Access"; same page, renamed in the side-nav). The click-path, the demo links and the post-save status check an operator runs are in the admin manual, [§4.2](admin_manual_管理员使用手册.md#42-c-端用户权限配置运维管理员操作路径) and [§4.5](admin_manual_管理员使用手册.md#45-全局授权与按用户收回skill--工具--子-agent); this section is the model behind them and the canonical account of the silent `UPDATE_FAILED` pitfall.
+Administrators control which gateway tools a caller may invoke at three layers (§9.4.2): the platform and each user on the Admin Console's **Tool Policy** tab (previously labelled "Tool Access"; same page, renamed in the side-nav), and each brand on **Brands → Tools**. The click-path, the demo links and the post-save status check an operator runs are in the admin manual, [§4.2](admin_manual_管理员使用手册.md#42-c-端用户权限配置运维管理员操作路径) and [§4.5](admin_manual_管理员使用手册.md#45-三层授权与收回平台--品牌--用户); this section is the model behind them and the canonical account of the silent `UPDATE_FAILED` pitfall.
 
 Two sources of tools are listed side-by-side, each tagged with a Cloudscape `Badge`:
 
 - **Built-in** — Strands SDK / AgentCore tools that ship with the runtime (`calculator`, `current_time`, `http_request`, `think`, `sleep`, `handoff_to_user`, `retrieve`, `file_read`, `agent_core_memory`, `agent_core_browser`, `agent_core_code_interpreter`). Default-allowed for every user when no explicit permission record exists.
-- **Gateway** — tools discovered from AgentCore Gateway targets (`control_device`, `discover_devices`, `query_knowledge_base`, etc.). Opt-in per user.
+- **Gateway** — tools discovered from AgentCore Gateway targets (`control_device`, `discover_devices`, `query_knowledge_base`, etc.). Opt-in, at the platform, a brand or a user (Cedar-enforced).
 
 `GET /tools` returns both sets in one response, each item tagged with `source: "builtin" | "gateway"`. The UI renders a Badge per tool so admins can distinguish runtime-local surface from gateway-routed surface.
 
@@ -2385,10 +2495,10 @@ yields the action `SmartHomeWebSearch___WebSearch` — confirmed against a live
 engine would be ACTIVE, well-formed and completely inert. `ensure_policy_engine`
 now takes a region and stores one engine per region (`__policy_engine__` keeps its
 original key for the home region so existing deployments are untouched;
-`__policy_engine_us-east-1__` is new). `build_cedar_statement` returns the tool's
-catalog entry alongside the statement so the caller writes to the right engine —
-two independent lookups could disagree, and the failure mode is a valid policy in
-the wrong region.
+`__policy_engine_us-east-1__` is new). `_tool_target` resolves the tool's catalog
+entry once and carries its action, gateway, region and engine together
+(`tool_grants.Target`) so the writer uses the right engine — two independent lookups
+could disagree, and the failure mode is a valid policy in the wrong region.
 
 *`principal.id` is the Cognito `sub`, not the email.* Measured, because both
 variants are ACTIVE and only one works:
@@ -2412,13 +2522,16 @@ With policies present, a user named in **no** permit gets `tools/list = []` —
 measured 2026-09-18 with a throwaway Cognito user that had no `__permissions__`
 row. So today, with every tool carrying a permit, "not configured" means "no
 tools"; the per-tool claim that default-deny begins only once *that* tool has a
-permit was never verified and is not relied on. Two consequences: `affected_tools`
-on a permission save is the symmetric difference (only tools whose membership
-actually changed get a rebuild — 14 of 40 users hold a row, and rebuilding the
+permit was never verified and is not relied on. Two consequences: a permission save
+rebuilds only the symmetric difference (`tool_grants.changes`: tools whose membership
+at that scope actually moved, plus any whose last write never settled — rebuilding the
 unchanged ones is a throttle-prone control-plane call per tool per save); and the
 Tool Policy panel shows the STORED grants, where it used to pre-tick every built-in
-tool for a user with no row and thereby show access the gateway refused. A user with
-no row now gets a warning saying so.
+tool for a user with no row and thereby show access the gateway refused. It now shows,
+per tool, this layer's state, what the layers above decide, and the effective result
+computed by the same rule as the API's `effective` (a disagreement between the two is
+shown as a warning rather than resolved silently); a user whose effective set is empty
+gets a warning saying the gateway will serve them nothing.
 
 **Provisioning and teardown.** `setup-agentcore.py:_ensure_websearch_gateway` is
 idempotent and runs before the runtime env patch, because both the runtime
@@ -2469,45 +2582,72 @@ explicitly.
 **Architecture:**
 
 ```
-Admin Console (Tool Policy tab)
+Admin Console (Tool Policy tab: platform + users; Brands -> Tools: one brand)
     |
-    | 1. List Cognito users (GET /users)
+    | 1. List Cognito users with their brand (GET /users), brands (GET /brands)
     | 2. List built-in + gateway tools (GET /tools)
-    | 3. Load user permissions (GET /users/{userId}/permissions)
-    | 4. Save permissions (PUT /users/{userId}/permissions)
+    | 3. Load one layer (GET /users/{scope}/permissions)
+    | 4. Save one layer (PUT /users/{scope}/permissions)
     v
 admin-api Lambda
     |
     +--- Cognito ListUsers + AdminListGroupsForUser
     +--- Curated Strands/AgentCore built-in tools list (defaults allowed)
     +--- AgentCore Control: ListGatewayTargets + GetGatewayTarget (tool schemas)
-    +--- DynamoDB: user-tool mappings (userId, __permissions__)
-    +--- AgentCore Policy Engine: Cedar per-user permit policies
+    +--- DynamoDB: (__global__ | __brand_<id>__ | <sub>, __permissions__)
+    +--- shared/tool_grants.py: every layer's rows -> one permit + at most one forbid per tool
     v
 AgentCore Gateway (CUSTOM_JWT auth, ENFORCE mode)
     |
-    +--- Per-tool permit policies (allow specific users per tool)
+    +--- ToolPolicy_<tool>  permit: platform OR the caller's brand tag OR the caller's sub
+    +--- ToolBlock_<tool>   forbid: the caller's brand tag OR sub denies it (wins over any permit)
     +--- Default deny (no permit = tool hidden from user)
 ```
 
-**Cedar Policy Model (Permit with principal.id):**
+**Cedar Policy Model (layered permit, plus a forbid):**
 
-Uses the **permit model with default-deny**: each tool gets a Cedar `permit` policy listing authorized user IDs via `principal.id` (from JWT `sub` claim). Tools without a permit policy are hidden from users by the gateway.
+Tool grants are `__permissions__` rows at the three layers of §9.4.2:
+
+| Row | Fields | Grants to |
+|---|---|---|
+| `(__global__, __permissions__)` | `allowedTools` | every signed-in user (no `deniedTools`: nothing sits beneath the platform, so denying there is just not allowing; a 400) |
+| `(__brand_<id>__, __permissions__)` | `allowedTools`, `deniedTools` | every user whose token carries that `brand` claim |
+| `(<sub>, __permissions__)` | `allowedTools`, `deniedTools` | that user |
+
+`shared/tool_grants.py` compiles every layer's rows into **at most two policies per tool**. Its rule is the effective set: allowed by any layer, minus denied by the brand or the user. Forbid wins in Cedar, so a brand's block beats every permit, the user's own included. Each clause appears only when some row needs it; a tool no layer allows gets no permit (default-deny), and a tool nobody denies gets no forbid.
 
 ```cedar
-permit(
+permit(                                            // ToolPolicy_control_device
   principal,
   action == AgentCore::Action::"SmartHomeDeviceControl___control_device",
   resource == AgentCore::Gateway::"arn:aws:bedrock-agentcore:...:gateway/{id}"
 ) when {
-  ((principal is AgentCore::OAuthUser) || (principal is AgentCore::IamEntity)) &&
-  ((principal.id) == "cognito-sub-uuid-1" || (principal.id) == "cognito-sub-uuid-2")
+  (principal is AgentCore::OAuthUser) ||                                     // the platform allows it
+  ((principal is AgentCore::OAuthUser) && principal.hasTag("brand") &&
+     (principal.getTag("brand") == "aws-a")) ||                              // a brand allows it
+  (((principal is AgentCore::OAuthUser) || (principal is AgentCore::IamEntity)) &&
+     ((principal.id) == "cognito-sub-uuid-1"))                               // a user allows it
+};
+
+forbid(                                            // ToolBlock_control_device
+  principal is AgentCore::OAuthUser,
+  action == AgentCore::Action::"SmartHomeDeviceControl___control_device",
+  resource == AgentCore::Gateway::"arn:aws:bedrock-agentcore:...:gateway/{id}"
+) when {
+  (principal.hasTag("brand") && (principal.getTag("brand") == "aws-b")) ||  // a brand denies it
+  ((principal.id) == "cognito-sub-uuid-2")                                   // a user denies it
 };
 ```
 
-**Key requirement for per-user control:** The gateway must use `CUSTOM_JWT` auth (Cognito). The runtime is `CUSTOM_JWT` too, so the user's idToken arrives in the container as the verified `Authorization` header and the agent forwards that same token as `Bearer` on the gateway MCP client, enabling Cedar to evaluate `principal.id` from the JWT `sub` claim. (Under the runtime's former AWS_IAM auth, `Authorization` could not be allowlisted and the token travelled in the custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`.)
+Measured on the live gateway on 2026-10-02, the two facts this rests on: **Cedar exposes the custom `brand` idToken claim as a tag** (`getTag("brand")` matched an AWS-B token, and a non-matching value did not; `getTag` is only safe behind `hasTag`), and **the gateway's `tools/list` hides a tool a forbid denies**, so the model never sees a blocked tool rather than seeing it and being refused.
 
-**The permit names the tool; a forbid binds the argument.** A permit says *which users may call `control_device`*, not *on whose devices*: the per-user Lambdas partition on a `user_id` argument, and a granted user calling the Gateway's MCP endpoint directly could pass someone else's `sub`. Each per-user tool therefore also has one `forbid` (`UserIdBinding_<tool>`, `scripts/tool_binding.py`), which wins over any permit and so composes with the per-user and global permits without touching them:
+The admin API's permission save, the deploy's new-tool back-fill (`scripts/setup-agentcore.py`) and the layer migration all compile through `tool_grants.rebuild`, so they cannot disagree about what a set of rows means: a back-fill that rebuilt from user rows alone would silently drop every brand's permit. A deploy back-fills a newly registered tool onto the brand and user rows that already grant something and do not deny it (`tool_grants.backfill`), never onto the platform row, whose grant would reach users deliberately kept ungranted.
+
+**Moving to layers without changing anyone's access** (`scripts/migrate-tool-grants-to-layers.py`; report by default, `--apply` to write; run order in the [deploy runbook §0](agentcore-deploy-runbook.md#0-环境准备-演示前-10-分钟做完)). Before this, grants were per-user only and self sign-up wrote every gateway tool into each new user's row. The migration gives each brand in the registry whose row grants nothing yet an `allowedTools` of the main gateway's tools (six today; `WebSearch` sits on the us-east-1 gateway and stays per-user), and for every user **bound** to such a brand adds explicit `deniedTools` for the brand tools that user does not hold today, creating a row that denies the whole set for a user with none. `allowedTools` is never touched and unbound users (no brand claim) are left alone. The planner computes every user's effective set before and after and `--apply` refuses to run if any would change. On the reference deployment the report found 30 users with no tool row and 8 with a narrowed set; those are the users the denials keep exactly where they were. With `--apply` the denials and `ToolBlock_*` forbids land before the brand rows and `ToolPolicy_*` permits, so a brand permit is never live without the blocks that keep narrowed users narrowed; every affected policy is read back against the rows at the end, and a re-run finishes a partial one.
+
+**Key requirement for per-user control:** The gateway must use `CUSTOM_JWT` auth (Cognito). The runtime is `CUSTOM_JWT` too, so the user's idToken arrives in the container as the verified `Authorization` header and the agent forwards that same token as `Bearer` on the gateway MCP client, enabling Cedar to evaluate `principal.id` from the JWT `sub` claim and the `brand` tag from its `brand` claim. (Under the runtime's former AWS_IAM auth, `Authorization` could not be allowlisted and the token travelled in the custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken`.)
+
+**The permit names the tool; a forbid binds the argument.** A permit says *which users may call `control_device`*, not *on whose devices*: the per-user Lambdas partition on a `user_id` argument, and a granted user calling the Gateway's MCP endpoint directly could pass someone else's `sub`. Each per-user tool therefore also has one `forbid` (`UserIdBinding_<tool>`, `scripts/tool_binding.py`), which wins over any permit and so composes with the layered permits above without touching them:
 
 ```cedar
 forbid(
@@ -2528,21 +2668,20 @@ forbid(
 | Action | `AgentCore::Action::"{TargetName}___{toolName}"` | `AgentCore::Action::"SmartHomeDeviceControl___control_device"` |
 | Resource | `AgentCore::Gateway::"{gatewayArn}"` | `AgentCore::Gateway::"arn:aws:bedrock-agentcore:us-west-2:...:gateway/..."` |
 | Principal | `AgentCore::OAuthUser` or `AgentCore::IamEntity` | `principal.id == "78d153c0-7011-704b-fb6c-4e1a80cf55ce"` (Cognito sub) |
-| Principal claims | string **tags**, not attributes | `principal.hasTag("email") && principal.getTag("email") == "alice@example.com"`; `token_use` works the same way |
+| Principal claims | string **tags**, not attributes | `principal.hasTag("email") && principal.getTag("email") == "alice@example.com"`; `token_use` and the custom `brand` claim work the same way |
 | Tool arguments | `context.input.<field>`, only for fields the tool's `inputSchema` declares | `context.input has user_id && context.input.user_id == principal.id` |
 
 **Cedar can read JWT claims — as tags.** `cognito:groups` is readable as `principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"a2a-x\"*"`. The tag value is the claim as compact JSON text, so quote the group name inside the pattern to tell `a2a-x` from `a2a-x.skill`. The attribute form (`principal.groups`) still fails, and that is all the 2026-08-15 probe tested; the conclusion drawn from it then, that Cedar cannot read `cognito:groups`, was wrong (§9.13.2).
 
-**Permission Save Flow:**
+**Permission Save Flow** (`PUT /users/{scope}/permissions`, body `{allowedTools?, deniedTools?}`):
 
-When the admin clicks "Save Permissions" for a user:
+1. Validate: `scope` resolves to the platform, a registry brand or one user (else 400/409); the platform takes no `deniedTools`; a tool both allowed and denied is a 400 (the forbid would win, so the grant would read as given and act as a block); a newly **added** name no gateway exposes is a 400 with `unknownTools`. A field left out keeps its stored value, so a client that only knows `allowedTools` cannot wipe a denial it never showed.
+2. Write the scope's row (`(<scope>, __permissions__)`; both lists empty deletes it).
+3. Pick the tools to rebuild: those whose membership at this scope moved, in either list (`tool_grants.changes`), plus any whose last write never settled (`tool_grants.unsettled`), because re-sending an unchanged body must retry a failed policy rather than answer 200 over it.
+4. For each, scan every layer's rows (consistent read) and write the tool's `ToolPolicy_` permit and/or `ToolBlock_` forbid in the engine of the tool's own gateway and region; create, update, delete, or leave alone a policy whose statement already matches. On first save the engine is created, the gateway role granted access, and the engine associated with the gateway (ENFORCE).
+5. Poll every written policy together until it settles (20 s budget inside API Gateway's 29 s). Anything but ACTIVE is **409** `{error, failedPolicies: [{tool, policy, status, reason}]}`, never 200; the row stays saved as the intent and the failure is recorded on the policy's `__system__` row, so re-sending the save retries it.
 
-1. Save user-tool mapping to DynamoDB (`cognitoSub → __permissions__ → allowedTools[]`)
-2. For each affected tool, scan DynamoDB for ALL users who have that tool
-3. Build Cedar `permit` statement with the authorized user IDs (`principal.id`)
-4. Create or update the tool's Cedar policy in the policy engine
-5. If no users have a tool, delete its permit policy (default-deny blocks it)
-6. On first save: create policy engine, grant gateway role IAM permissions (PolicyEngineAccess), associate with gateway (ENFORCE mode)
+`GET /users/{scope}/permissions` returns `{layer, allowedTools, deniedTools, inherited: {platform, brand: {id, allowedTools, deniedTools} | null}, effective, available, catalogError, updatedAt}`. `inherited.brand` is a user's **bound** brand, which is what their `brand` claim says and so what the brand clauses match; `effective` is what Cedar grants at this scope (for a brand, a member with no row of their own; for the platform, every signed-in user).
 
 **`bedrock-agentcore:InvokeGateway` is required — and its absence fails silently.**
 
@@ -2566,9 +2705,14 @@ request never reaches authorization — the tool simply isn't in the list.
 
 Both the admin Lambda and `userInitLambda` (the Cognito PostConfirmation
 trigger, so self-signup users were affected too) were missing this. Only 5 of
-30 users had working tool permissions as a result. Fixed 2026-08-02.
+30 users had working tool permissions as a result. Fixed 2026-08-02. (user-init
+no longer writes policies at all, §9.4.1, and its role no longer carries these
+grants.)
 
-**Therefore: never treat the 200 as confirmation.** Verify the policy status:
+**Therefore: never treat a write's 200 as confirmation.** The admin API now
+polls its own writes and answers 409 when one does not end ACTIVE (step 5
+above), but a policy can still be settling when its 20 s budget runs out.
+Verify the policy status:
 
 ```python
 c = boto3.client("bedrock-agentcore-control", region_name=REGION)
@@ -2587,17 +2731,20 @@ implements this poll — reuse it rather than re-inventing the check.
 
 **User Identity:**
 
-Cedar `principal.id` maps to the JWT `sub` claim (Cognito sub UUID). The Admin Console stores permissions keyed by `user.sub` to match.
+Cedar `principal.id` maps to the JWT `sub` claim (Cognito sub UUID). The Admin Console stores permissions keyed by `user.sub` to match; a row keyed by an email is not read as a user layer at all (`tool_grants.layer_of`), because the same statement written with an email is ACTIVE and matches nobody. The brand clauses match the `brand` tag, which the pre-token trigger writes from the user's binding.
 
 **DynamoDB Records:**
 
 | userId | skillName | Purpose |
 |--------|-----------|---------|
-| `{cognito-sub}` | `__permissions__` | User's allowed tools list |
+| `__global__` | `__permissions__` | Platform `allowedTools` |
+| `__brand_<id>__` | `__permissions__` | Brand `allowedTools` / `deniedTools` |
+| `{cognito-sub}` | `__permissions__` | User `allowedTools` / `deniedTools` (`layersMigratedAt` on rows the migration wrote) |
 | `__system__` | `__policy_engine__` | Policy engine ID and ARN |
-| `__system__` | `__tool_policy_{toolName}__` | Policy ID for each tool |
+| `__system__` | `__tool_policy_{toolName}__` | `ToolPolicy_` permit: policy ID, region, last `status` (+ `statusReasons`) |
+| `__system__` | `__tool_block_{toolName}__` | `ToolBlock_` forbid: same fields |
 
-**Scalability:** One Cedar policy per tool (not per user). Each tool policy lists authorized user IDs. Cedar statement limit is 153KB (~3,800 user IDs per tool). Suitable for most deployments.
+**Scalability:** At most two Cedar policies per tool (one permit, one forbid), not per user. A brand grant is one clause however many users the brand has, so after the migration a user clause is only the exception (a user's own allow or block). Cedar statement limit is 153KB (~3,800 user IDs per tool).
 
 ### 9.5.1 SubAgent Policy
 
@@ -2608,58 +2755,67 @@ selected Cognito user and a global default has no user to select. And an A2A gra
 is a different kind of object from an MCP tool grant: the unit is an AgentCard
 skill on a separately deployed agent, not a tool on this gateway.
 
-**Scope and merge.** The scope selector offers `__global__` plus each Cognito user,
-the same convention Skills and Prompts already use. Per-user grants **replace**
-global grants per sub-agent, they do not union with them:
+**Scope and merge.** Grants have the three layers of §9.4.2: `__global__`, each
+brand (`__brand_<id>__`, edited on **Brands → Sub-agents**), and each user. The scope
+selector here offers `__global__` plus each Cognito user; a user's brand shows up as
+what they inherit. Per sub-agent, the most specific layer that HAS a key wins outright
+(`subagent_policy.effective_grants(global, brand, user)`): a brand's entry replaces the
+platform's, a user's replaces both. They do not union:
 
 ```
 global:  knowledge-qa -> [answer, troubleshoot]      alice:  knowledge-qa -> [answer]
          light-effect -> [compose]
+aws-b:   light-effect -> []                          (alice is bound to aws-b)
 
-effective for alice:   knowledge-qa -> [answer]       <- replaced, so alice has fewer
-                       light-effect -> [compose]      <- inherited
+effective for alice:   knowledge-qa -> [answer]       <- her own entry replaces global
+                       light-effect -> []             <- her brand blocks it
 ```
 
 This is what `agent/agent.py` already did (`merged.update(_read(actor_id))`), and it
-is the semantics that lets an admin narrow one user below the global baseline.
-Changing it to a union would have silently widened effective access for every
+is the semantics that lets an admin narrow one user, or one brand, below the global
+baseline. Changing it to a union would have silently widened effective access for every
 existing user, which is why the page renders an **effective-permission preview**
-under per-user scope: a user with one skill ticked has been cut from four to one,
-not granted one, and a checkbox tree alone cannot show that.
+under per-user scope, built from all three layers: a user with one skill ticked has
+been cut from four to one, not granted one, and a checkbox tree alone cannot show that.
 
-**Three states per sub-agent under a user, and the key is the state.** An ABSENT
-key inherits global. A present key with skills is the user's own list, replacing
-global. A present key with an EMPTY list is a **block**: the user cannot reach that
-sub-agent even though global grants it. The block is the only way to take a globally
-granted specialist away from one user, and until 2026-09-18 it could not be saved:
+**Three states per sub-agent under a user or a brand, and the key is the state.** An
+ABSENT key inherits (for a user: their brand's entry, else global). A present key with
+skills is that scope's own list, replacing what it would inherit. A present key with an
+EMPTY list is a **block**: the user, or every user of the brand, cannot reach that
+sub-agent even though a less specific layer grants it. The block is the only way to take a globally
+granted specialist away from one user (or one brand), and until 2026-09-18 it could not be saved:
 both the page's save and the API's PUT stripped empty lists as noise, so "untick
 everything" round-tripped to "inherit global" and the user kept the specialist. The
 merge rule, the materialiser and the pre-token trigger had all honoured `[]` the
 whole time, each with a test; only the two layers an admin actually touches dropped
 it. Measured before the fix: a user whose row omitted `appliance-maintenance-agent`
 carried all four of its groups in the token and the A2A gateway admitted them with a
-200. The page now makes the state explicit — *inherits global* / *replaces global* /
-*blocked for this user*, with an **Override for this user** action that starts from
-the inherited list — and the API keeps `[]`. A block also signs the user out: the
-grant it removes lived in the claim, not in a membership, so the materialiser's
-"removed a membership" signal never fires for it, and the handler compares
-effective access before and after the write instead.
+200. The page now makes the state explicit — *inherited from global* / *inherits
+{brand}* / *replaces global* / *blocked for this user* / *blocked by {brand}*, with an
+**Override for this user** action that starts from the inherited list — and the API
+keeps `[]`. A block also signs the user out: the grant it removes lived in the claim,
+not in a membership, so the materialiser's "removed a membership" signal never fires
+for it, and the handler compares effective access (platform, brand and user) before
+and after the write instead. A save at a scope (platform or brand) signs nobody out:
+it touches no membership, and each user gets the change on their next token.
 
 **Where enforcement lives.** Authorization is an OAuth custom-claim check performed
 by each sub-agent Runtime's own JWT authorizer, before any of our code runs:
 
 | Concern | Owner |
 |---|---|
-| Whether a user can reach a given sub-agent | The sub-agent Runtime's `customJWTAuthorizer.customClaims`, matching `cognito:groups` with `CONTAINS_ANY` over that agent's group names |
+| Whether a user can reach a given sub-agent | The sub-agent Runtime's `customJWTAuthorizer.customClaims`, matching `cognito:groups` with `CONTAINS_ANY` over that agent's door group `a2a-<cardName>` (§9.13.3) |
 | Which skill within it | The sub-agent deriving the skill set from the same verified `cognito:groups` claim, replacing the client-asserted `X-A2A-Allowed-Skills` header |
 | Who the request is for | The `Authorization` token itself, which is now the end user's own token rather than a service token with no `sub` |
 | What the model is offered | The orchestrator reading `cognito:groups` off that same token to decide which `a2a_*` tools to register and which routing rows to generate |
 
-Group names encode `(agent, skill)` — `a2a-knowledge-qa-agent.answer_from_docs`.
-`CONTAINS_ANY` takes an exact list with no wildcards, so each Runtime's authorizer
-lists all of its own skill groups and means "this user holds at least one grant on
-me". Adding a skill is therefore an `UpdateAgentRuntime`, a configuration change
-rather than a data change.
+Group names encode `(agent, skill)` — `a2a-knowledge-qa-agent.answer_from_docs` —
+plus one door group per agent, `a2a-knowledge-qa-agent`, which is all the authorizer
+lists (`CONTAINS_ANY` takes an exact list with no wildcards). In the token, a
+sub-agent whose effective grant covers every skill of its card is folded to
+`a2a-<cardName>.*` (§9.13.3); memberships stay per skill. Authorizers that still
+enumerate per-skill groups refuse exactly those callers, which is why conformance
+now reports them as `closed`.
 
 **Two authorizer details that are easy to get wrong, both found by deploying it.**
 
@@ -2741,23 +2897,35 @@ header here would have disabled skill enforcement and end-user identity at once.
 issue, so a revoked grant would otherwise keep working until the token refreshed —
 an hour here. Revoking therefore also calls `AdminUserGlobalSignOut` on the affected
 users, which signs them out of the chatbot as a side effect of an admin permission
-change. Narrowing a grant asks for confirmation and names who will be signed out,
-because discovering that after clicking Save is not acceptable; a change to the
-global default can sign out everyone.
+change. Narrowing a user's grant asks for confirmation and names who will be signed
+out, because discovering that after clicking Save is not acceptable. A platform or
+brand change reaches users on their next token instead; only the explicit repair of
+those scopes walks their users and can sign them out.
 
-**DDB authors intent, groups are the materialised result.** The console keeps the
-`__global__` plus per-user model with the replace semantics above, and saving
-recomputes each affected user's group membership:
+**DDB authors intent, the token claim is the runtime truth.** The console keeps the
+`__global__` / brand / per-user model with the replace semantics above. A per-user
+save materialises that user's own intent into Cognito group memberships (the door
+group and one per skill, never `.*`); platform and brand intent are never materialised. The pre-token trigger computes the
+whole `a2a-` part of the claim at every token issue, from all three layers:
 
 ```
-DDB __a2a_permissions__     intent (global + per-user, replace semantics)
-       │  materialised on save
+DDB __a2a_permissions__     intent: __global__, __brand_<id>__ (the token's brand), <sub>
+       │  pre-token: effective_grants(global, brand, user) -> wanted groups
+       │             -> a2a_groups.compress (fully granted card -> a2a-<card>.*)
        ▼
-Cognito groups per user     the single runtime truth: signed, platform-enforced
-       ├→ sub-agent authorizer   admission to the agent
-       ├→ sub-agent server       which skill
-       └→ orchestrator           which a2a_* tools and routing rows
+cognito:groups claim        the single runtime truth: signed, platform-enforced
+       ├→ sub-agent authorizer   admission to the agent   (door group a2a-<card>)
+       ├→ sub-agent server       which skill              (expands .* to its own card)
+       └→ orchestrator           which a2a_* tools and routing rows (expands .* per card)
 ```
+
+A brand that cannot be **looked up** is not treated as "no brand": the brand layer
+can narrow what the platform grants, so building the claim without it could hand the
+user more than an admin allowed, and the trigger leaves the claim to the real
+memberships instead, as it does for an unreadable catalog. The reconcile reports, per
+user, the brand and the `claimInjected` groups their token carries with no membership
+behind them, and `claimInjectedByBrand` shows how brands differ; a brand-scope
+reconcile or repair walks only the users bound to that brand.
 
 A one-way materialisation drifts, which is why the page carries a **reconcile**
 action comparing intent against actual membership — the same lesson as
@@ -3208,12 +3376,15 @@ markdown (`discover_devices`, `control_device`) are rewritten to their
 MCP-prefixed forms on the way in via `_rewrite_tool_names`.
 
 **Dynamic voice prompt override.** The base voice prompt (`VOICE_SYSTEM_PROMPT`)
-is editable per-user and globally from the Admin Console's Agent Prompt tab —
-see [§8.10](#810-agent-system-prompts-text--voice). `handle_voice_session`
-calls `load_system_prompt(actor_id, "voice")` after resolving `actor_id` from
-the JWT; the returned string (global + user addendum, joined with `"\n\n"`)
-replaces the hardcoded constant as the base before the `all-devices-on` skill
-block is appended. If the override load fails, the hardcoded constant is used
+is editable for the platform, each brand and each user from the Admin Console's
+Agent Prompt tab — see [§8.10](#810-agent-system-prompts-text--voice).
+`handle_voice_session` calls `load_system_prompt(user_key, "voice", brand=who.brand,
+factory=VOICE_SYSTEM_PROMPT)` after verifying the JWT; the returned string (the
+platform body or `VOICE_SYSTEM_PROMPT`, then the brand persona and the user addendum,
+joined with `"\n\n"`) replaces the hardcoded constant as the base before the
+`all-devices-on` skill block is appended. The voice factory prompt is the base on
+purpose: a persona appended to the text prompt would hand Nova Sonic a text-mode
+prompt it cannot follow. If the override load fails, the hardcoded constant is used
 and a warning is logged — a broken DynamoDB read must not break the voice
 session.
 
@@ -3306,10 +3477,10 @@ tries `send_json`; on `TypeError` it falls back to `json.dumps(..., default=str)
 surfaces the problem in the red status banner.
 
 **Per-user skills.** Voice skills are loaded the same way as text-path
-skills: `load_skills_from_dynamodb(actor_id)` returns global + per-user
-overrides. `actor_id` is the verified token's email, else its `sub`, from
-`caller.verified_caller` — the same function the text path uses, so the two
-cannot disagree about who the user is.
+skills: `load_skills_from_dynamodb(user_key, brand=who.brand)` returns the platform,
+brand and user layers merged (§8.7). `user_key` (the `sub`) and `brand` come from the
+verified token through `caller.verified_caller` — the same function the text path
+uses, so the two cannot disagree about who the user is.
 
 **Agent framework: BedrockAgentCoreApp (not FastAPI).** The Starlette-based
 `BedrockAgentCoreApp` handles the runtime's protocol contract natively. The
@@ -4217,9 +4388,12 @@ reports by direction (the A2A Agents page's **Authorizer** column: *Too permissi
 `?force=true` overrides and is recorded in the record's `statusReason`), and
 `scripts/a2a-authorizer-contract.py` prints the config an agent SHOULD be deployed with
 from the same function, so what is checked and what is handed out cannot drift. `info`
-passing is deliberate: an unreadable cross-account runtime and a still-coupled but
-working authorizer are states an admin must be able to approve, and a gate that
-reddened working runtimes would be switched off.
+passing is deliberate: an unreadable cross-account runtime is a state an admin must be
+able to approve, and a gate that reddened working runtimes would be switched off. An
+authorizer that enumerates per-skill groups instead of the door group used to be
+`info` too (it worked, merely coupled); since the claim folds full grants into `.*`
+(§9.13.3) it refuses the best-granted callers, so `claim-skill-groups-only` is now
+`closed` and blocks approval.
 
 #### 9.13.2 Guardrails at the gateway, and what Cedar can read
 
@@ -4252,7 +4426,10 @@ read `cognito:groups`. Both conclusions were wrong; re-measured 2026-10-02:
   `principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"a2a-x\"*"`
   matches a group; the tag holds the claim as compact JSON text, so quote the name
   to tell `a2a-x` from `a2a-x.skill`. `email` and `token_use` tags work the same way,
-  which is what the tool-argument binding uses for the knowledge base (§9.5). The
+  which is what the tool-argument binding uses for the knowledge base (§9.5), and so
+  does the custom `brand` claim (measured 2026-10-02: `getTag("brand")` matched an
+  AWS-B token and a non-matching value did not), which the brand clauses of the tool
+  permits and forbids match (§9.5). The
   generated schema still gives `AgentCore::OAuthUser` no `groups` attribute, so the
   attribute form (`principal.groups`) fails — and that is the only thing the
   2026-08-15 probe tested. The A2A gateway's permit is still deliberately broad —
@@ -4489,10 +4666,19 @@ specialist is exactly what an operator wants to adjust without shipping a
 container. `common/governed_prompt.py` resolves it per request:
 
 ```
-global override  -> replaces the shipped prompt entirely
-per-user override -> appended to whatever the global step produced
-neither          -> the shipped system_prompt.md
+platform override -> replaces the shipped prompt entirely
+brand override    -> appended, for callers whose verified token carries that brand
+per-user override -> appended after the brand's
+none of them      -> the shipped system_prompt.md
 ```
+
+A brand or user row is only ever an addendum: on its own it is appended to the
+shipped prompt, never substituted for it, or the specialist would run with a persona
+note as its entire instructions. The brand is `caller.brand`, read from the verified
+token, so a caller cannot pick another brand's persona. `config_layers` is imported
+from the `shared/` that `deploy.py` copies next to the agent (or the repo checkout);
+a payload without it still answers on the platform and user layers and logs a warning
+(the deploy-demo bundle ships its own copy, `scripts/export-deploy-demo.py`).
 
 Keyed by **AgentCard name** (`__prompt_light-effect-agent__`), the one
 identifier the console, the Registry record and the running container each
@@ -4580,13 +4766,50 @@ gate still passing all five checks including **401 for an ungranted caller**.
 
 Two consequences worth holding on to:
 
-- Conformance reports a skill-group-only authorizer as `info`, not `closed`. Such a
-  runtime works; it is merely still coupled. Reporting it red would be false, and a red
-  row an operator cannot reproduce is how a check earns being ignored.
+- Conformance reported a skill-group-only authorizer as `info`, not `closed`, while
+  every grantee held per-skill groups: such a runtime worked and was merely coupled.
+  The wildcard below ended that: the rule `claim-skill-groups-only` is now `closed` in
+  conformance (blocks approval) and `block` in the offline preflight. All eight
+  built-in runtimes read back door-only on 2026-10-02.
 - A revocation sweep must decode the door key. `parse_group` answers None for it (no
   separator), so a sweep built on that would strip every skill group off a deprecated
   agent's holders, leave the one group that opens the door, and report success —
   `agent_of_group` exists for this.
+
+**A full grant travels as `a2a-<card>.*`, for token size.** Every group rides in the
+idToken, and the voice client carries that token in a WebSocket subprotocol and
+refuses one whose base64url form passes 4096 characters
+(`chatbot/src/api/wsBearer.ts`). A user granted every skill of the eight built-in
+agents carried 29 groups, 1,164 bytes of claim, within a few groups of that limit
+for a federated user. So the pre-token trigger folds each sub-agent whose effective
+grant covers every skill its Registry card publishes into the door group plus
+`a2a-<card>.*` (`shared/a2a_groups.compress`); the same grant is 457 bytes folded.
+The rules (`shared/a2a_groups.py`):
+
+- Only the **claim** is folded, and only by the pre-token trigger. Memberships stay per
+  skill: they are what an admin edits, and a membership named `*` would survive the
+  card gaining a skill nobody granted. A card absent from the catalog, or listing no
+  skills, is never folded.
+- Every reader expands `*` to the skills of **that** card only (`expand_skills`): the
+  container against its own `card.json` (`skills_from_claims`, and again in
+  `enforce_allowed_skills`), the orchestrator against the Registry card for that name
+  (`a2a_prompt.granted_skill_ids`, shared by the tool builder and the routing table so
+  the two still agree). Groups are keyed by agent, so a `*` on one agent never reaches
+  another; `*` is legal only as the whole skill part (`a2a-x.a*` and `a2a-*.s` decode
+  to nothing).
+- The cost, stated: a `*` is resolved when it is read, so a skill added to a card is
+  covered by already-issued tokens until they refresh (one idToken lifetime); the next
+  token is built against the new catalog and goes back to per-skill groups.
+- The trigger logs a warning, and does not trim, when `cognito:groups` passes 1,024
+  bytes (`GROUPS_CLAIM_WARN_BYTES`): each claim byte costs about 16/9 characters of
+  the voice budget, a token with no groups is about 1,870 characters once encoded for
+  voice, and dropping a group to fit would be a silent revocation.
+
+The platform manifest went to **2.0** for this (`groups.wildcardSkillGroup`; a
+container that reads only per-skill groups refuses exactly these callers, so it is a
+changed rule, not an added field), and `shared/a2a_preflight.py` understands major 2.
+The manifest also publishes `groups.grantLayers` and `invocation.brandClaim`; the
+third-party side of all this is in the [onboarding contract §3.1](a2a-agent-onboarding.md#31-两层授权读同一个-claim-的不同部分).
 
 #### 9.13.4 The interface is three things; everything else is derived
 
@@ -4974,14 +5197,16 @@ as a total outage.
 │    customClaims cognito:groups CONTAINS_ANY [a2a-<cardName>]  │
 │    (no grant → 401 before our code runs)                      │
 │  resolve_caller(): re-verify idToken, derive granted skills   │
-│    from the same claim, enforce_allowed_skills                │
-│  governed_prompt: global/user override or shipped prompt       │
+│    from the same claim (a2a-<card>.* = all of this card's),   │
+│    enforce_allowed_skills                                     │
+│  governed_prompt: platform override or shipped prompt,        │
+│    + brand persona + user addendum                            │
 │  tools_factory(caller) → GatewaySession(Bearer caller token)   │
 │  str(result) = "⟦A2A:light-effect⟧ …"   (marker on the RESULT) │
 └────────────────────┼─────────────────────────────────────────┘
                      │ MCP call_tool, as the USER
                      ▼
-        tools Gateway → Cedar (per-user) → iot-control → MQTT
+        tools Gateway → Cedar (platform / brand / user) → iot-control → MQTT
 ```
 
 ### 9.14 Code Interpreter — Live Agent Code Execution
@@ -5785,7 +6010,7 @@ other way, and the alert caught a live instance of exactly that on its first run
 
 The per-agent detail page edits the agent's prompt with the same
 `PromptEditorCard` the Prompt tab uses, so the two screens cannot drift on what
-"Revert to Default" or the additive per-user scope mean (§8.10). The page-by-page
+"Revert to Default" or the additive brand and per-user scopes mean (§8.10). The page-by-page
 usage, and what to do about a `No runtime` row, are in the admin manual
 [§9.5](admin_manual_管理员使用手册.md#95-agents-页--机队总览与逐个-agent-治理).
 

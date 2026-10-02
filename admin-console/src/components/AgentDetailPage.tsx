@@ -19,9 +19,11 @@ import {
   getAgentPrompt,
   saveAgentPrompt,
 } from '../api/adminApi';
-import { PromptEditorCard } from './AdminConsole';
+import { PromptEditorCard, promptSeed } from './PromptEditorCard';
 import { useI18n } from '../i18n';
 import { useResizableTables, WrapCell, TEXT_COL_MAX, W_NAME } from './tableColumns';
+import { useBrands } from './Brands/useBrands';
+import { buildScopeOptions, scopeLabel as describeScope } from './scopeOptions';
 
 /**
  * One agent, with its prompt editable.
@@ -54,6 +56,7 @@ function editorRowsFor(agent: FleetAgent): number {
 export function AgentDetailPage({ agent, onBack, cognitoUsers }: Props) {
   const resizable = useResizableTables();
   const { t, language } = useI18n();
+  const { brands } = useBrands();
 
   const [scope, setScope] = useState('__global__');
   const [record, setRecord] = useState<PromptRecord | null>(null);
@@ -88,10 +91,9 @@ export function AgentDetailPage({ agent, onBack, cognitoUsers }: Props) {
       setRecord(rec);
       // At global scope with no override the editor starts from the shipped
       // prompt, so an admin edits what the agent actually runs rather than
-      // typing into an empty box. At user scope the draft is only the addendum.
-      setDraft(
-        forScope === '__global__' && !rec.isOverride ? rec.builtinDefault : rec.body,
-      );
+      // typing into an empty box. At a brand or user scope the draft is only the
+      // addendum.
+      setDraft(promptSeed(forScope, rec));
     } catch (e: any) {
       setError(e?.message || String(e));
       setRecord(null);
@@ -106,14 +108,15 @@ export function AgentDetailPage({ agent, onBack, cognitoUsers }: Props) {
 
   const label = (language === 'zh' && agent.displayNameZh) || agent.displayName || agent.agentId;
 
-  const scopeLabel = (s: string) => (s === '__global__' ? t('prompts.globalScope') : s);
-  const scopeOptions = [
-    { value: '__global__', label: t('prompts.globalScope') },
-    ...cognitoUsers
-      .map((u) => u.email || u.username)
-      .filter((s): s is string => !!s)
-      .map((s) => ({ value: s, label: s })),
-  ];
+  // Platform, each brand (a sub-agent's prompt has a brand layer too), then users by
+  // sub: an email can belong to users of two brands, and the API refuses one it
+  // cannot resolve to a single user.
+  const labels = {
+    platform: t('prompts.globalScope'),
+    brand: (name: string) => t('scope.brand', { name }),
+  };
+  const scopeLabel = (s: string) => describeScope(s, labels, brands, cognitoUsers);
+  const scopeOptions = buildScopeOptions({ labels, brands, users: cognitoUsers });
 
   const handleSave = async () => {
     setSaving(true);
@@ -258,6 +261,7 @@ export function AgentDetailPage({ agent, onBack, cognitoUsers }: Props) {
                   }
                   onChange={({ detail }) => setScope(detail.selectedOption.value as string)}
                   options={scopeOptions}
+                  filteringType="auto"
                 />
               </div>
             </FormField>
@@ -279,13 +283,7 @@ export function AgentDetailPage({ agent, onBack, cognitoUsers }: Props) {
                 draft={draft}
                 onChangeDraft={setDraft}
                 onSave={handleSave}
-                onDiscard={() =>
-                  setDraft(
-                    scope === '__global__' && !record.isOverride
-                      ? record.builtinDefault
-                      : record.body,
-                  )
-                }
+                onDiscard={() => setDraft(promptSeed(scope, record))}
                 onReset={handleReset}
                 saving={saving}
               />

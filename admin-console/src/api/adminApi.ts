@@ -1,5 +1,6 @@
 import { getIdToken } from '../auth/CognitoAuth';
 import { getConfig } from '../config';
+import { brandScope, layerOf, Layer } from './configLayers';
 
 export interface SkillItem {
   userId: string;
@@ -125,6 +126,47 @@ export async function listUsers(): Promise<string[]> {
   }
   const data = await res.json();
   return data.userIds || [];
+}
+
+// ---------------------------------------------------------------------------
+// Brands
+// ---------------------------------------------------------------------------
+
+/** One ACTIVE brand from the registry (`("__brand__", <id>)` rows, shared/brands.py). */
+export interface BrandInfo {
+  id: string;
+  displayName: string;
+  /** `password` = platform accounts; `oidc` = a federated IdP (`idpName`). */
+  login: string;
+  color?: string;
+  idpName?: string;
+  appClientIds: string[];
+  /** `__brand_<id>__`: the userId every brand-layer row is stored under, and the
+   *  scope key the admin API takes wherever it takes `__global__`. */
+  scope: string;
+}
+
+export async function listBrands(): Promise<BrandInfo[]> {
+  const headers = await authHeaders();
+  const res = await fetch(`${getBaseUrl()}/brands`, { headers });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({} as any));
+    throw new Error(body.error || `Failed to list brands (${res.status})`);
+  }
+  const data = await res.json();
+  return (Array.isArray(data.brands) ? data.brands : [])
+    .filter((b: any) => b && typeof b.id === 'string' && brandScope(b.id))
+    .map((b: any) => ({
+      id: b.id,
+      displayName: b.displayName || b.id,
+      login: b.login || 'password',
+      color: b.color || undefined,
+      idpName: b.idpName || undefined,
+      appClientIds: Array.isArray(b.appClientIds) ? b.appClientIds : [],
+      // Derived when absent rather than trusted blindly: every write the console
+      // makes at a brand scope goes to this key.
+      scope: b.scope || brandScope(b.id),
+    }));
 }
 
 export interface UserSettings {
@@ -281,6 +323,13 @@ export interface PromptRecord {
   // Hardcoded default shipped with the agent image. The Global editor's
   // "Revert to Default" button resets the textarea to this.
   builtinDefault: string;
+  /** The brand layer's addendum: at a brand scope its own body, at a user scope the
+   *  body of the brand the user is bound to. Absent on a backend without brands. */
+  brandBody?: string;
+  /** The composed less specific layers this scope's text is appended to (platform,
+   *  then brand for a user). At the platform scope it is the shipped default, which
+   *  the platform body replaces. Read-only context for the editor. */
+  inheritedBody?: string;
 }
 
 export interface AgentPromptsResponse {
@@ -379,6 +428,9 @@ export interface CognitoUserInfo {
   status: string;
   createdAt: string;
   groups: string[];
+  /** The brand the user is bound to (server-side binding, the source of the token's
+   *  `brand` claim). "" when unbound, which reads only the platform layer. */
+  brand?: string;
 }
 
 export interface GatewayTool {
@@ -396,10 +448,48 @@ export interface GatewayTool {
   consumers?: string[];
 }
 
-export interface UserPermissions {
+/** One scope's tool grants and everything needed to preview the gateway's decision.
+ *
+ *  `allowedTools` permits at this layer; `deniedTools` forbids at this layer (brand and
+ *  user only — there is no platform deny). Cedar permits a tool when ANY layer allows
+ *  it and refuses it when any brand or user layer that applies denies it. */
+export interface ToolPermissions {
   userId: string;
+  layer: Layer;
   allowedTools: string[];
+  deniedTools: string[];
+  /** The less specific layers. For a user, `brand` is the brand they are bound to;
+   *  null when unbound, and always null at the platform and brand scopes. */
+  inherited: {
+    platform: string[];
+    brand: { id: string; allowedTools: string[]; deniedTools: string[] } | null;
+  };
+  /** Tools this scope ends up with as saved. For a brand: what a member of the brand
+   *  with no grants of their own gets. Undefined when the API does not report it. */
+  effective?: string[];
+  /** Every tool name a grant can name. */
+  available: string[];
   updatedAt?: string;
+}
+
+/** One tool policy that did not reach ACTIVE after a save. */
+export interface FailedToolPolicy {
+  tool: string;
+  status: string;
+  reason: string;
+}
+
+/** A tool-grant save whose Cedar policies did not all become ACTIVE.
+ *
+ *  Thrown, never returned: the grant row may be written while the gateway still
+ *  enforces the old policy, and a save reported as success in that state is the bug
+ *  this exists to prevent (the permissions API used to answer 200 while the attach
+ *  failed). The page keeps the list on screen until the admin dismisses it. */
+export class ToolPolicyFailedError extends Error {
+  constructor(message: string, readonly failedPolicies: FailedToolPolicy[]) {
+    super(message);
+    this.name = 'ToolPolicyFailedError';
+  }
 }
 
 export async function listSessions(): Promise<SessionInfo[]> {
@@ -530,12 +620,14 @@ export interface CreatedCognitoUser {
   password: string;
 }
 
-export async function createCognitoUser(email: string): Promise<CreatedCognitoUser> {
+/** Create a password user and bind them to `brand` (the API defaults to `aws-a`
+ *  and rejects a brand the registry does not know). */
+export async function createCognitoUser(email: string, brand?: string): Promise<CreatedCognitoUser> {
   const headers = { ...(await authHeaders()), 'Content-Type': 'application/json' };
   const res = await fetch(`${getBaseUrl()}/users`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ action: 'create', email }),
+    body: JSON.stringify({ action: 'create', email, ...(brand ? { brand } : {}) }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -594,17 +686,38 @@ export async function listGatewayTools(): Promise<GatewayTool[]> {
   return data.tools || [];
 }
 
-export async function getUserPermissions(userId: string): Promise<UserPermissions> {
+const strings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+
+/** Tool grants at a scope: `__global__`, `__brand_<id>__` or a user's sub. */
+export async function getUserPermissions(userId: string): Promise<ToolPermissions> {
   const headers = await authHeaders();
   const res = await fetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions`,
     { headers }
   );
   if (!res.ok) {
-    const body = await res.json();
+    const body = await res.json().catch(() => ({} as any));
     throw new Error(body.error || `Failed to get permissions (${res.status})`);
   }
-  return res.json();
+  const data = await res.json();
+  const brand = data.inherited?.brand;
+  return {
+    userId: data.userId ?? userId,
+    layer: (data.layer as Layer) || layerOf(userId),
+    allowedTools: strings(data.allowedTools),
+    deniedTools: strings(data.deniedTools),
+    inherited: {
+      platform: strings(data.inherited?.platform),
+      brand: brand && typeof brand === 'object'
+        ? { id: String(brand.id || ''), allowedTools: strings(brand.allowedTools),
+            deniedTools: strings(brand.deniedTools) }
+        : null,
+    },
+    effective: Array.isArray(data.effective) ? strings(data.effective) : undefined,
+    available: strings(data.available),
+    updatedAt: data.updatedAt,
+  };
 }
 
 /** Per-user skill policy: the GLOBAL skills this user does NOT get.
@@ -647,23 +760,49 @@ export async function updateUserSkillPolicy(
   return res.json();
 }
 
+/** Save one scope's tool grants. Resolves only when every affected Cedar policy is
+ *  ACTIVE; otherwise throws `ToolPolicyFailedError` naming the tools that are not. */
 export async function updateUserPermissions(
   userId: string,
-  allowedTools: string[]
-): Promise<void> {
+  allowedTools: string[],
+  deniedTools: string[] = [],
+): Promise<{ effective?: string[] }> {
   const headers = await authHeaders();
   const res = await fetch(
     `${getBaseUrl()}/users/${encodeURIComponent(userId)}/permissions`,
     {
       method: 'PUT',
       headers,
-      body: JSON.stringify({ allowedTools }),
+      body: JSON.stringify({ allowedTools, deniedTools }),
     }
   );
+  const body = await res.json().catch(() => ({} as any));
+  if (res.status === 409 && Array.isArray(body.failedPolicies)) {
+    throw new ToolPolicyFailedError(
+      body.error || 'Tool policies did not become ACTIVE',
+      body.failedPolicies.map((f: any) => ({
+        tool: String(f?.tool ?? ''), status: String(f?.status ?? ''), reason: String(f?.reason ?? ''),
+      })),
+    );
+  }
   if (!res.ok) {
-    const body = await res.json();
     throw new Error(body.error || `Failed to update permissions (${res.status})`);
   }
+  // An older backend answered 200 with `policyErrors` when the Cedar sync failed.
+  // That is the same failure as the 409 and must not read as a success.
+  if (Array.isArray(body.policyErrors) && body.policyErrors.length) {
+    throw new ToolPolicyFailedError(
+      body.message || 'Permissions saved with policy sync errors',
+      body.policyErrors.map((e: unknown) => {
+        const text = String(e);
+        const at = text.indexOf(':');
+        return at > 0
+          ? { tool: text.slice(0, at).trim(), status: 'ERROR', reason: text.slice(at + 1).trim() }
+          : { tool: '', status: 'ERROR', reason: text };
+      }),
+    );
+  }
+  return { effective: Array.isArray(body.effective) ? strings(body.effective) : undefined };
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,7 +1618,15 @@ export interface A2AAvailableAgent {
 
 export interface UserA2APermissions {
   userId: string;
+  /** Which layer this scope is. */
+  layer?: Layer;
   a2aGrants: { [recordId: string]: string[] };
+  /** At a brand scope: the platform's grants, which the brand's entries replace. */
+  globalGrants?: { [recordId: string]: string[] };
+  /** At a user scope: the brand they are bound to ("" when unbound) and that
+   *  brand's grants, which sit between the platform's and the user's own. */
+  brand?: string;
+  brandGrants?: { [recordId: string]: string[] };
   availableAgents: A2AAvailableAgent[];
   /** Grants whose Registry record no longer exists — already filtered out of
    *  `a2aGrants` by the API, because PUT validates every recordId and one dead
@@ -1518,7 +1665,11 @@ export async function getUserA2APermissions(
   const data = await res.json();
   return {
     userId: data.userId,
+    layer: (data.layer as Layer) || layerOf(userId),
     a2aGrants: data.a2aGrants || {},
+    globalGrants: data.globalGrants,
+    brand: typeof data.brand === 'string' ? data.brand : undefined,
+    brandGrants: data.brandGrants,
     availableAgents: data.availableAgents || [],
     staleGrants: data.staleGrants || [],
     catalogError: data.catalogError || '',
@@ -1893,7 +2044,20 @@ export interface TenantEnvOverride {
   updatedBy?: string;
 }
 
-export async function listTenantEnvs(): Promise<TenantEnvOverride[]> {
+/** A brand's entry environment: what its users get when they have no row of their
+ *  own. Stored at `(__brand_<id>__, __tenant_env__)`. */
+export interface BrandTenantEnv {
+  brand: string;
+  mode: EntryEnvironmentMode;
+  updatedAt?: string;
+  updatedBy?: string;
+  /** False when the brand has no row and `mode` is the `default` it falls back to. */
+  isOverride?: boolean;
+}
+
+/** Every entry-environment row: per user, and per brand. Resolution is user, then
+ *  brand, then `default`. */
+export async function listTenantEnvs(): Promise<{ users: TenantEnvOverride[]; brands: BrandTenantEnv[] }> {
   const headers = await authHeaders();
   const res = await fetch(`${getBaseUrl()}/skills?tenantEnv=1`, { headers });
   if (!res.ok) {
@@ -1901,13 +2065,18 @@ export async function listTenantEnvs(): Promise<TenantEnvOverride[]> {
     throw new Error(body.error || `Failed to list tenant environments (${res.status})`);
   }
   const data = await res.json();
-  return data.overrides || [];
+  // The API lists every active brand, including those with no row (`isOverride:
+  // false`, mode "default"). Only real rows are returned here, so "inherits the
+  // default" and "explicitly set to default" stay two different things on screen.
+  const brands: BrandTenantEnv[] = (Array.isArray(data.brands) ? data.brands : [])
+    .filter((b: any) => b && typeof b.brand === 'string' && b.isOverride !== false);
+  return { users: data.overrides || [], brands };
 }
 
-export async function getTenantEnv(email: string): Promise<{ mode: EntryEnvironmentMode; updatedAt?: string; updatedBy?: string }> {
+export async function getTenantEnv(userId: string): Promise<{ mode: EntryEnvironmentMode; updatedAt?: string; updatedBy?: string }> {
   const headers = await authHeaders();
   const res = await fetch(
-    `${getBaseUrl()}/skills?tenantEnv=1&userId=${encodeURIComponent(email)}`,
+    `${getBaseUrl()}/skills?tenantEnv=1&userId=${encodeURIComponent(userId)}`,
     { headers }
   );
   if (!res.ok) {
@@ -1924,14 +2093,15 @@ export class PerUserPromptWillBeMaskedError extends Error {
   }
 }
 
+/** Set the entry environment of a user (by sub) or a brand (`__brand_<id>__`). */
 export async function putTenantEnv(
-  email: string,
+  userId: string,
   mode: EntryEnvironmentMode,
   acknowledgeMaskedOverride = false,
 ): Promise<void> {
   const headers = await authHeaders();
   const res = await fetch(
-    `${getBaseUrl()}/skills/${encodeURIComponent(email)}/__tenant_env__`,
+    `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/__tenant_env__`,
     {
       method: 'PUT',
       headers,
@@ -1941,7 +2111,7 @@ export async function putTenantEnv(
   if (res.status === 409) {
     const body = await res.json();
     if (body.error === 'PerUserPromptWillBeMasked') {
-      throw new PerUserPromptWillBeMaskedError(email, body.message);
+      throw new PerUserPromptWillBeMaskedError(userId, body.message);
     }
   }
   if (!res.ok) {
@@ -1950,10 +2120,11 @@ export async function putTenantEnv(
   }
 }
 
-export async function deleteTenantEnv(email: string): Promise<void> {
+/** Clear a user's or a brand's entry environment, so it inherits again. */
+export async function deleteTenantEnv(userId: string): Promise<void> {
   const headers = await authHeaders();
   const res = await fetch(
-    `${getBaseUrl()}/skills/${encodeURIComponent(email)}/__tenant_env__`,
+    `${getBaseUrl()}/skills/${encodeURIComponent(userId)}/__tenant_env__`,
     { method: 'DELETE', headers }
   );
   if (!res.ok) {

@@ -137,17 +137,18 @@ def test_a_conformant_agent_is_approved(idx):
     approve.assert_called_once()
 
 
-def test_a_pre_migration_authorizer_still_approves(idx):
-    """It enumerates skill groups instead of the stable door group. That WORKS today —
-    CONTAINS_ANY passes on any one of them — it is merely still coupled. Blocking here
-    would refuse every runtime not yet redeployed for the migration."""
+def test_a_pre_migration_authorizer_is_refused(idx):
+    """It enumerates skill groups instead of the stable door group. Since the claim
+    folds (manifest 2.0) a caller granted every skill carries `a2a-<card>.*` and no
+    per-skill group, so this runtime would refuse its most-granted users: CLOSED,
+    and approval is refused. All eight built-in runtimes read back door-only."""
     result, body, approve = _review(idx, _authorizer(SKILL_GROUPS))
-    assert result["statusCode"] == 200
-    assert body["conformance"]["severity"] == "info"
-    assert body["conformance"]["blocking"] is False
+    assert result["statusCode"] == 409
+    assert body["conformance"]["severity"] == "closed"
+    assert body["conformance"]["blocking"] is True
     assert {f["code"] for f in body["conformance"]["findings"]} == \
         {"claim-skill-groups-only"}
-    approve.assert_called_once()
+    approve.assert_not_called()
 
 
 def test_an_unreadable_runtime_still_approves(idx):

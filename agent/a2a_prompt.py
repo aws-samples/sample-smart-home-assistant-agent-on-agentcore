@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import re
 
+import a2a_groups
+
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 # Roughly the width the hand-written table used, so the generated one reads the same
@@ -51,6 +53,19 @@ def tool_name(agent_name: str, skill_id: str) -> str:
     the model answers by falling back to its own knowledge, silently.
     """
     return f"a2a_{slug(agent_name)}_{slug(skill_id)}"
+
+
+def granted_skill_ids(granted, card: dict) -> frozenset[str]:
+    """The skill ids a grant on `card` covers, with `a2a-<agent>.*` expanded.
+
+    Single definition for the same reason as `tool_name`: the routing table and the
+    tool builder both filter a card's skills through it, so a wildcard cannot
+    register a tool the table never mentions, or the reverse. `card` is the
+    Registry card for the agent the grant was read for, which is what keeps a `*`
+    on one agent from becoming another agent's skills.
+    """
+    published = [s.get("id") for s in (card.get("skills") or []) if s.get("id")]
+    return a2a_groups.expand_skills(granted, published)
 
 
 def _first_sentence(text: str) -> str:
@@ -95,9 +110,10 @@ def build_routing_table(grants: dict[str, list[str]],
     """The routing table for the tools this turn will actually register.
 
     `grants` is {agentCardName: [skill_id, ...]} as the `cognito:groups` claim gives
-    it; `cards` is {agentCardName: AgentCard}. A granted agent with no card, or a
-    granted skill the card does not publish, produces no row — the same filtering
-    `build_a2a_tools` applies, so the prompt and the tool list stay in agreement.
+    it, where `*` means every skill the card has; `cards` is {agentCardName:
+    AgentCard}. A granted agent with no card, or a granted skill the card does not
+    publish, produces no row — the same filtering `build_a2a_tools` applies
+    (`granted_skill_ids`), so the prompt and the tool list stay in agreement.
 
     Returns "" when nothing is granted, which the caller uses to skip appending the
     delegation section at all: a user with no specialists should not be told about
@@ -109,7 +125,7 @@ def build_routing_table(grants: dict[str, list[str]],
         if not card:
             continue
         published = {s.get("id"): s for s in (card.get("skills") or []) if s.get("id")}
-        for skill_id in sorted(set(grants[agent_name])):
+        for skill_id in sorted(granted_skill_ids(grants[agent_name], card)):
             skill = published.get(skill_id)
             if not skill:
                 continue

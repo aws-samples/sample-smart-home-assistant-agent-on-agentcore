@@ -2,8 +2,9 @@
 
 Two stores, one direction:
 
-  DDB `__a2a_permissions__`   intent, authored per `__global__` and per user, with
-                              per-user grants REPLACING global per sub-agent
+  DDB `__a2a_permissions__`   intent, authored per `__global__`, per brand
+                              (`__brand_<id>__`) and per user, the more specific
+                              layer REPLACING the less specific per sub-agent
          │  materialise on save
          ▼
   Cognito groups per user     the runtime truth: a signed `cognito:groups` claim
@@ -78,8 +79,13 @@ def read_intent(table, user_id: str) -> dict[str, list[str]]:
 
 
 def effective_grants(global_grants: dict[str, list[str]],
-                     user_grants: dict[str, list[str]]) -> dict[str, list[str]]:
-    """Global merged with per-user, per-user REPLACING global per sub-agent.
+                     *more_specific: dict[str, list[str]]) -> dict[str, list[str]]:
+    """The layers merged, least specific first: platform, then brand, then user.
+
+    Called as `effective_grants(global, user)` or `effective_grants(global, brand,
+    user)` (shared/config_layers.py names the layers). Per sub-agent, the most
+    specific layer that HAS a key wins outright: a brand's entry replaces the
+    platform's, a user's replaces both.
 
     Mirrors the merge the agent applies to the same intent (`merged.update(...)`), which is the
     behaviour every existing deployment already has. Changing it to a union would
@@ -87,11 +93,12 @@ def effective_grants(global_grants: dict[str, list[str]],
     override, which is why it is pinned by a test rather than left as a detail.
 
     An empty skill list is a real entry meaning "no skills on this sub-agent", not
-    an absent one — that is how an admin narrows a user to nothing while global
-    still grants something.
+    an absent one — that is how an admin narrows a user (or a whole brand) to
+    nothing while a less specific layer still grants something.
     """
     merged = dict(global_grants)
-    merged.update(user_grants)
+    for layer in more_specific:
+        merged.update(layer or {})
     return merged
 
 

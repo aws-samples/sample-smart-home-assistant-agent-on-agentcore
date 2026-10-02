@@ -12,7 +12,7 @@ set -e
 #       * iot-discovery  — returns available device list
 #       * admin-api      — skills/models/tool-access/KB/memory/session API
 #       * kb-query       — Bedrock KB retrieval (per-user metadata filter)
-#       * user-init      — Cognito post-confirmation trigger (grants tools)
+#       * user-init      — Cognito post-confirmation trigger (binds the brand)
 #   - DynamoDB table (smarthome-skills) — skills, user settings, KB config,
 #     session tracking
 #   - S3 buckets:

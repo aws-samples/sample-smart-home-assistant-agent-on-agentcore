@@ -136,6 +136,26 @@ def test_a_verified_token_yields_sub_email_and_the_claimed_skills():
     assert caller.raw_token == "header.payload.signature"
 
 
+def test_a_wildcard_grant_is_every_skill_this_agent_publishes(monkeypatch):
+    """`a2a-<agent>.*` is how a full grant arrives. Read literally it overlaps no
+    skill, and the fully granted user would be the one refused."""
+    monkeypatch.setattr(server, "_SKILL_IDS",
+                        frozenset({"estimate_savings", "tariff_analysis"}))
+    ctx = _context(_bearer())
+    claims = _granted_claims(groups=[f"a2a-{AGENT}", f"a2a-{AGENT}.*"])
+    with _identity(_fake_identity(claims)):
+        caller = server.resolve_caller(ctx, require_user_identity=True)
+    assert caller.allowed_skills == {"estimate_savings", "tariff_analysis"}
+
+
+def test_another_agents_wildcard_is_refused_here():
+    ctx = _context(_bearer())
+    claims = _granted_claims(groups=["a2a-home-security-agent",
+                                     "a2a-home-security-agent.*"])
+    with _identity(_fake_identity(claims)), pytest.raises(PermissionError):
+        server.resolve_caller(ctx, require_user_identity=True)
+
+
 def test_a_rejected_token_is_a_refusal_not_a_fallthrough():
     """If verification fails the request must stop — not continue unscoped."""
     ctx = _context(_bearer("aaa.bbb.ccc"))
@@ -405,10 +425,12 @@ def test_the_request_agent_uses_the_governed_prompt():
 
     import asyncio
     built = {}
-    with _identity(_fake_identity(_granted_claims())), \
+    claims = {**_granted_claims(), "brand": "aws-b"}
+    with _identity(_fake_identity(claims)), \
          patch.object(server, "resolve_system_prompt",
-                      side_effect=lambda name, shipped, user_id=None:
-                          f"GOVERNED({name},{shipped},{user_id!r})") as resolver, \
+                      side_effect=lambda name, shipped, user_id=None, brand=None:
+                          f"GOVERNED({name},{shipped},{user_id!r},{brand!r})"
+                      ) as resolver, \
          patch.object(server, "_build_strands_agent",
                       side_effect=lambda **kw: built.update(kw) or "agent"):
         # A granted caller, because the skill gate is not what this test is about.
@@ -419,7 +441,10 @@ def test_the_request_agent_uses_the_governed_prompt():
     # from the runtime name or the directory slug.
     resolver.assert_called_once()
     assert resolver.call_args.args == ("light-effect-agent", "SHIPPED")
-    assert built["system_prompt"] == "GOVERNED(light-effect-agent,SHIPPED,'sub-alice')"
+    # The brand is the VERIFIED token's claim; without it the brand layer of every
+    # specialist's prompt would be written and never read.
+    assert built["system_prompt"] == \
+        "GOVERNED(light-effect-agent,SHIPPED,'sub-alice','aws-b')"
 
 
 def test_resolving_the_prompt_does_not_mutate_the_startup_kwargs():
@@ -441,7 +466,8 @@ def test_resolving_the_prompt_does_not_mutate_the_startup_kwargs():
     import asyncio
     with _identity(_fake_identity(_granted_claims())), \
          patch.object(server, "resolve_system_prompt",
-                      side_effect=lambda name, shipped, user_id=None: shipped + "+X"), \
+                      side_effect=lambda name, shipped, user_id=None, brand=None:
+                          shipped + "+X"), \
          patch.object(server, "_build_strands_agent", side_effect=lambda **kw: "a"):
         for _ in range(3):
             asyncio.run(ex.execute(_context(_bearer()),

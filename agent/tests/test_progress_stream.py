@@ -103,7 +103,8 @@ def test_with_the_flag_the_reply_is_a_generator(agent_mod, monkeypatch):
 def test_each_tool_is_reported_then_the_answer(agent_mod, monkeypatch):
 
     def _fake_invoke(prompt, session_id=None, actor_id=None, auth_header=None,
-                     headers=None, on_event=None, json_output=False, user_key=None):
+                     headers=None, on_event=None, json_output=False, user_key=None,
+                     brand=None):
         on_event("tool", "a2a_home_security_agent_risk_assessment")
         on_event("tool", "query_device_state")
         return "here is your answer"

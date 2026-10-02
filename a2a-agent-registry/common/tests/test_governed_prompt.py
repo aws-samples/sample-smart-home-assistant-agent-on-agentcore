@@ -205,3 +205,95 @@ def test_an_unset_table_name_is_not_cached_as_a_table(monkeypatch):
     monkeypatch.setattr(gp, "_table", None)
     assert gp._get_table() is None
     assert gp._table is None
+
+
+# ---------------------------------------------------------------------------
+# The brand layer: between platform and user, from the verified brand claim
+# ---------------------------------------------------------------------------
+
+BRAND_A = "__brand_aws-a__"
+BRAND_B = "__brand_aws-b__"
+
+
+def test_the_brand_layer_is_appended_after_platform_and_before_user(monkeypatch):
+    _with_table(monkeypatch, FakeTable({
+        ("__global__", _sk()): "GLOBAL",
+        (BRAND_B, _sk()): "BRAND",
+        ("u1", _sk()): "USER",
+    }))
+    out = gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1", brand="aws-b")
+    assert out == "GLOBAL\n\nBRAND\n\nUSER"
+
+
+def test_a_brand_override_alone_is_appended_to_the_shipped_prompt(monkeypatch):
+    """A brand persona is an addendum. Substituting it would leave the specialist
+    running with a persona note as its whole instructions."""
+    _with_table(monkeypatch, FakeTable({(BRAND_B, _sk()): "BRAND"}))
+    out = gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1", brand="aws-b")
+    assert out == f"{SHIPPED}\n\nBRAND"
+
+
+def test_no_brand_claim_reads_no_brand_layer(monkeypatch):
+    table = _with_table(monkeypatch, FakeTable({(BRAND_A, _sk()): "BRAND A"}))
+    assert gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1") == SHIPPED
+    assert gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1", brand="") == SHIPPED
+    assert [uid for uid, _ in table.gets] == ["__global__", "u1"] * 2
+
+
+def test_another_brands_persona_does_not_leak(monkeypatch):
+    table = _with_table(monkeypatch, FakeTable({(BRAND_A, _sk()): "BRAND A"}))
+    assert gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1",
+                                    brand="aws-b") == SHIPPED
+    assert (BRAND_A, _sk()) not in table.gets
+
+
+def test_a_malformed_brand_reads_no_brand_layer(monkeypatch):
+    """The key is built from the claim, so a claim that is not a brand id must not
+    become some other row's key."""
+    table = _with_table(monkeypatch, FakeTable())
+    gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1", brand="__global__")
+    gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1", brand="AWS B")
+    assert {uid for uid, _ in table.gets} == {"__global__", "u1"}
+
+
+def test_a_brand_read_failure_falls_back_to_the_shipped_prompt(monkeypatch):
+    class FailsOnBrand(FakeTable):
+        def get_item(self, Key):  # noqa: N803
+            if Key["userId"] == BRAND_B:
+                raise RuntimeError("throttled")
+            return super().get_item(Key)
+
+    _with_table(monkeypatch, FailsOnBrand({("__global__", _sk()): "GLOBAL"}))
+    assert gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1",
+                                    brand="aws-b") == SHIPPED
+
+
+def test_the_layer_keys_come_from_shared_config_layers():
+    """One definition of `__brand_<id>__` for the console, the orchestrator and
+    the specialists; a second one here would drift silently."""
+    import pathlib
+
+    repo = pathlib.Path(__file__).resolve().parents[3]
+    mod = gp._config_layers()
+    assert pathlib.Path(mod.__file__).read_bytes() == \
+        (repo / "shared" / "config_layers.py").read_bytes()
+
+
+def test_a_payload_without_config_layers_still_answers_with_platform_and_user(
+        monkeypatch, caplog):
+    """A standalone bundle carries `common/` and not `shared/`. It must still
+    answer, and say in the log which layer it could not read."""
+    def missing():
+        raise ImportError("No module named 'config_layers'")
+
+    monkeypatch.setattr(gp, "_config_layers", missing)
+    table = _with_table(monkeypatch, FakeTable({
+        ("__global__", _sk()): "GLOBAL",
+        (BRAND_B, _sk()): "BRAND",
+        ("u1", _sk()): "USER",
+    }))
+    with caplog.at_level("WARNING"):
+        out = gp.resolve_system_prompt(AGENT, SHIPPED, user_id="u1", brand="aws-b")
+    assert out == "GLOBAL\n\nUSER"
+    assert (BRAND_B, _sk()) not in table.gets
+    assert "no brand layer" in caplog.text

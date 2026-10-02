@@ -4,14 +4,24 @@ Every per-user row in `smarthome-skills` — skills, `__skill_policy__`,
 `__settings__`, `__prompt_<type>__`, `__a2a_permissions__`, `__permissions__`,
 `__tenant_env_<key>__`, per-user optimization rows — is keyed by the user's Cognito
 SUB. Not the email: several brands share one user pool, and a brand that federates
-its own IdP can produce a user with the SAME email as another brand's user. Keyed
-by email, those two people would share skills, settings, prompts and sub-agent
-grants. `sub` is immutable and unique in the pool; email is display only.
+its own IdP can produce a user with the SAME email as another brand's user. Keyed by
+email, those two people would share skills, settings, prompts and sub-agent grants.
+`sub` is immutable and unique in the pool; email is display only.
 
 The console still sends whatever it has — a sub, a Cognito username, or an email —
 so `resolve` turns each into the sub:
 
-  - `__global__` and `__brand_<id>__` (the brand-level config scope) pass through.
+  - `__global__` (the platform layer) passes through.
+  - `__brand_<id>__` (a brand layer, config_layers.py) passes through only when
+    `<id>` has config_layers' shape AND names a brand in the registry (brands.py).
+    A malformed or unknown brand is REFUSED (400). Before, any
+    `__brand_<letters_and_underscores>__` passed, which is a shape config_layers
+    does not read: an admin could save a brand's prompt under a key no agent ever
+    looks at, and be told it worked.
+  - any other reserved `__x__` key (`__system__`, `__skill_scan__`, ...) is REFUSED
+    (400). Those partitions hold the platform's own bookkeeping; falling through to
+    the username lookup below turned them into "a deleted user", so an admin page
+    could read and write them as a person's rows.
   - an email resolves through `ListUsers` `email = "..."`. Exactly one user: that
     user's sub. Several (possible across brands): REFUSED with `AmbiguousEmail`,
     never a guess — picking one would hand that user's rows to whoever asked.
@@ -21,8 +31,9 @@ so `resolve` turns each into the sub:
     one Cognito read the admin Lambda's role has). Either maps to that user's sub. One Cognito does not know is returned as-is: it is how an
     admin addresses the rows of a user who has since been deleted, whose sub the
     Skills page still lists from the table.
-  - a directory failure is `DirectoryUnavailable`, not a fallback. Falling back to
-    the literal value is how an email-keyed row would be written again.
+  - a directory (or brand registry) failure is `DirectoryUnavailable`, not a
+    fallback. Falling back to the literal value is how an email-keyed row would be
+    written again.
 
 Each error carries the HTTP status the admin API answers with.
 """
@@ -30,13 +41,15 @@ Each error carries the HTTP status the admin API answers with.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
+
+import brands
+import config_layers
 
 logger = logging.getLogger(__name__)
 
-GLOBAL_SCOPE = "__global__"
-_BRAND_SCOPE = re.compile(r"^__brand_[A-Za-z0-9][A-Za-z0-9_-]*__$")
+GLOBAL_SCOPE = config_layers.PLATFORM_SCOPE
+_BRAND_PREFIX = "__brand_"
 
 
 class UserKeyError(ValueError):
@@ -47,6 +60,18 @@ class UserKeyError(ValueError):
 
 class UnknownUser(UserKeyError):
     status = 404
+
+
+class UnknownBrand(UserKeyError):
+    """A brand scope that is malformed or names no brand in the registry."""
+
+    status = 400
+
+
+class NotAUser(UserKeyError):
+    """A reserved `__x__` key that is neither the platform nor a brand scope."""
+
+    status = 400
 
 
 class AmbiguousEmail(UserKeyError):
@@ -68,8 +93,64 @@ class ResolvedUser:
 
 
 def is_scope(value: str) -> bool:
-    """`__global__` or `__brand_<id>__` — a storage scope, not a person."""
-    return value == GLOBAL_SCOPE or bool(_BRAND_SCOPE.match(value or ""))
+    """`__global__` or a well-formed `__brand_<id>__` — a storage scope, not a person.
+
+    The brand shape is config_layers', so this module and every reader agree on what
+    a brand key is. Whether that brand EXISTS needs the registry, which is
+    `resolve`'s job.
+    """
+    return value == GLOBAL_SCOPE or config_layers.is_brand_scope(value or "")
+
+
+def layer(key: str) -> str:
+    """Which configuration layer a resolved row key is: platform, brand or user."""
+    if key == GLOBAL_SCOPE:
+        return "platform"
+    if config_layers.is_brand_scope(key or ""):
+        return "brand"
+    return "user"
+
+
+def _is_reserved(value: str) -> bool:
+    """`__x__`, or anything that starts like a brand scope."""
+    return value.startswith(_BRAND_PREFIX) or (
+        value.startswith("__") and value.endswith("__"))
+
+
+def known_brand(table, brand: str) -> bool:
+    """Whether `brand` is an active brand in the registry.
+
+    Re-reads the registry once on a miss: it is cached for a minute per container,
+    and a brand added a moment ago must not be refused as unknown until the cache
+    happens to expire. Raises `DirectoryUnavailable` when the registry cannot be
+    read, because "no such brand" and "could not look" are not the same answer.
+    """
+    if table is None:
+        raise DirectoryUnavailable("the brand registry cannot be read here, so a "
+                                   "brand cannot be checked")
+    try:
+        if brand in brands.registry(table):
+            return True
+        return brand in brands.registry(table, refresh=True)
+    except Exception as exc:  # noqa: BLE001
+        raise DirectoryUnavailable(
+            f"could not read the brand registry ({_error_code(exc)})") from exc
+
+
+def _reserved_scope(table, ident: str) -> ResolvedUser:
+    """A reserved-shape identifier -> a brand scope that exists, or a refusal."""
+    brand = config_layers.brand_of_scope(ident)
+    if not brand:
+        if ident.startswith(_BRAND_PREFIX):
+            raise UnknownBrand(
+                f"{ident!r} is not a brand scope: a brand id is 1-32 lower-case "
+                f"letters, digits and hyphens, e.g. __brand_aws-b__")
+        raise NotAUser(
+            f"{ident!r} is a reserved key, not a user; the configuration scopes are "
+            f"{GLOBAL_SCOPE} and __brand_<id>__")
+    if not known_brand(table, brand):
+        raise UnknownBrand(f"no active brand {brand!r} in the brand registry")
+    return ResolvedUser(key=ident)
 
 
 def _attr(user: dict, name: str) -> str:
@@ -99,13 +180,19 @@ def _list_users(cognito, pool_id: str, filter_expr: str) -> list[dict]:
         kwargs["PaginationToken"] = token
 
 
-def resolve(cognito, pool_id: str, identifier: str) -> ResolvedUser:
-    """The row key (and Cognito username) for a sub, username or email."""
+def resolve(cognito, pool_id: str, identifier: str, *, table=None) -> ResolvedUser:
+    """The row key (and Cognito username) for a sub, username, email or scope.
+
+    `table` is the skills table, where the brand registry lives; without it a brand
+    scope is refused as uncheckable rather than waved through.
+    """
     ident = (identifier or "").strip()
     if not ident:
         raise UserKeyError("a user identifier is required")
-    if is_scope(ident):
+    if ident == GLOBAL_SCOPE:
         return ResolvedUser(key=ident)
+    if _is_reserved(ident):
+        return _reserved_scope(table, ident)
     if '"' in ident or "\\" in ident:
         # Cannot be quoted into a ListUsers filter, and no real sub, username or
         # email this pool issues contains either.

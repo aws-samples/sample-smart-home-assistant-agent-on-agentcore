@@ -3,7 +3,8 @@
 这份文档是给**不了解主 Agent 任何配置**的人看的。照着做,你的 Agent 会被自动发现并可以
 被授权使用;不照着做,失败是**静默的**,而且有两个方向。
 
-日期：2026-08-15(第二版:接口面收窄到三样)
+日期：2026-08-15(第二版:接口面收窄到三样);2026-10-02 修订:manifest 2.0,全授权的调用方带
+`a2a-<cardName>.*`(§3.1),只列 per-skill group 的 authorizer 改为拦截(§5)
 
 ---
 
@@ -47,6 +48,12 @@ curl -s -H "Authorization: $ID_TOKEN" \
 
 把 `manifestVersion` 钉进你的 CI。字段只增不 bump,改语义会 bump。
 
+**当前是 `2.0`(2026-10-02)。** 从 1.0 升上来是因为改了一条规则:被授了卡上**全部** skill 的调用方,
+token 里带的是 `groups.wildcardSkillGroup`(`a2a-<cardName>.*`),不再是逐个 skill 的 group(§3.1)。只认
+per-skill group 的容器会拒掉的恰恰是这批调用方,所以这是改语义,不是加字段。2.0 同时新增
+`groups.grantLayers` 和 `invocation.brandClaim`(§3.1)。手里的 `a2a_preflight.py` 如果是 2.0 之前拷的,它只认
+major 1,会对 2.0 的 manifest 报 `manifest-version-unknown`(block)—— 重新拷一遍 §7.1 的两个文件即可。
+
 ---
 
 ## 2. 自动发生的部分
@@ -80,7 +87,9 @@ curl -s -H "Authorization: $ID_TOKEN" \
    **idToken** 把 app client id 放在 `aud` 里。配成 `allowedClients` 的症状是一个完全被授权
    的用户被拒,报 `Claim 'client_id' value mismatch with configuration`。
 3. **`customClaims`** —— `CONTAINS_ANY` 匹配 `cognito:groups`,值是**一个** group:
-   `a2a-<cardName>`。
+   门口 group `a2a-<cardName>`。**不能**换成你的 per-skill group 列表:全授权的调用方 token 里没有
+   任何 per-skill group(§3.1),这样配的 authorizer 正好把授权最全的人拒在门外,审批门报
+   `claim-skill-groups-only` 并拦下(§5)。
 
 ### 3.1 两层授权,读同一个 claim 的不同部分
 
@@ -88,8 +97,28 @@ curl -s -H "Authorization: $ID_TOKEN" \
 门口 (你的 Runtime authorizer)   CONTAINS_ANY ["a2a-<cardName>"]
                                  ← 一个 group,你这个 agent 的生命周期内永不改变
 容器里 (你的代码)                从同一个已验签 claim 里读 a2a-<cardName>.<skillId>
+                                 或 a2a-<cardName>.*(= 你卡上的全部 skill)
                                  ← 决定"这次调用被授了哪几个 skill"
 ```
+
+**你的容器必须把 `.*` 展开。** 某个用户在你这个 agent 上的有效授权覆盖了卡上**全部** skill 时,平台的
+pre-token 触发器会把逐个 skill 的 group 折叠成一个 `a2a-<cardName>.*`,为的是 token 体积(语音客户端拒收
+base64url 后超过 4096 字符的 token)。规则(manifest 的 `groups.wildcard` / `groups.wildcardSkillGroup`):
+
+- 判断 skill 之前,把 `*` 展开成**你自己卡上**的 skill id。按字面去比,它匹配不到任何 skill,你会把授权最全
+  的调用方全部拒掉。参考实现:`a2a-agent-registry/common/server.py` 的 `skills_from_claims`(用
+  `shared/a2a_groups.py` 的 `expand_skills`)。
+- 只认点名**你这张卡**的 `.*`;别的卡的 `.*` 在你这里什么都不授。`*` 只可能是**整个** skill 部分,
+  `a2a-x.a*`、`a2a-*.s` 都不是合法 group,不要当通配解析。
+- 它反映的是 token 签发那一刻的卡:你给卡加了 skill,已签发的 `.*` token 在刷新之前也覆盖新 skill(最多一个
+  idToken 有效期);之后签发的 token 按新卡计算,会回到逐个 skill 的 group。
+- 成员关系(管理员在控制台改的东西)永远按 skill 存,`.*` 只出现在 token 里。
+
+**一个用户持有哪些 group,是签发 token 时按三层算出来的**(manifest 的 `groups.grantLayers`:
+`platform` → `brand` → `user`):每个 agent 取最具体的、有条目的那一层,空条目表示该品牌或该用户被禁用。你只会
+看到结果 group,所以两个不同品牌的用户在你这里可以有不同的授权。同一个 token 上还有终端用户的品牌 id
+(`invocation.brandClaim`,即 `brand` claim,平台按服务端绑定写入,用户没有品牌时不带)。你的 agent 要按品牌
+区别行为时可以读它;它**不是**授权依据 —— `cognito:groups` 已经包含了品牌那一层的授权。
 
 **加 skill 不需要重新配 authorizer,也不需要重新部署 runtime。** 这是 2026-08-15 改的。
 以前门口那份列表枚举了每个 skill,而 `CONTAINS_ANY` **没有通配符**,于是被授了新 skill 的
@@ -171,12 +200,16 @@ finding。哪些拦、哪些不拦:
 | 严重度 | 含义 | 审批 |
 |---|---|---|
 | **`open`** | 有人能调到他不该调的(如 `customClaims` 缺失) | **拦** |
-| **`closed`** | 已授权的人被拒(如 pool / audience 配错) | **拦** |
-| `info` | Runtime 读不到(比如在别的账号),或 authorizer 还在用旧的 per-skill 列表 | 放行,报告 |
+| **`closed`** | 已授权的人被拒(如 pool / audience 配错,或 authorizer 还在用旧的 per-skill 列表) | **拦** |
+| `info` | Runtime 读不到(比如在别的账号) | 放行,报告 |
 
-`info` 不拦是刻意的:"读不到"不等于"配错了",而"还在用旧列表"的 runtime **今天是能用的**
-(门口命中任意一个即放行),只是还带着"加 skill 要重部署"这个耦合。**把能用的东西报成红色,
-是让检查被忽略的最快方式。**
+`info` 不拦是刻意的:"读不到"不等于"配错了"。**把能用的东西报成红色,是让检查被忽略的最快方式。**
+
+"还在用旧的 per-skill 列表"(`claim-skill-groups-only`)以前是 `info`:那时每个被授权的人都持有
+per-skill group,门口命中任意一个即放行,runtime 是能用的,只是还带着"加 skill 要重部署"的耦合。
+2026-10-02 起全授权的调用方只带门口 group 和 `a2a-<cardName>.*`(§3.1),这种 authorizer 会把他们拒在门外,
+所以它现在是 `closed`,批不过去。修法是重跑 `scripts/a2a-authorizer-contract.py`,把 `customClaims` 换成门口
+group,授权数据不用动。
 
 这样纠错回路完全在你这边:失败信息里直接给你要跑的命令,不需要经过点 Approve 的那个人。
 平台管理员可以 `?force=true` 强制批准,但会写进记录的 `statusReason` 留痕。
@@ -228,6 +261,8 @@ manifest 里没有的规则它会报 `manifest-incomplete` 而**不是**回落�
 | `group-name-too-long` | 卡完全合法,但那个 skill **永远授不出去**,而且只有真去授权时才发现 |
 | `url-unresolvable` | 我们没法从 url 回溯到 runtime,于是合规检查和路由都做不了 |
 | `uses-allowedClients` | 每一个已完整授权的用户都被拒,报的是 `client_id` 不匹配 |
+| `claim-skill-groups-only` | authorizer 列的是 per-skill group 而不是门口 group:授了全部 skill、token 里只有 `.*` 的用户在门口被拒 |
+| `manifest-version-unknown` | 你的 pre-flight 和 manifest 不是同一个大版本,它判的规则可能已经不是真正的规则 |
 | `no-claim-check` | **池子里谁都能调你的全部 skill,而且一切看起来都正常** |
 
 `no-claim-check` 是 `risk` 而不是 `note`,并且**会让 exit 1** —— 它的生产症状就是"能用"。
@@ -258,11 +293,11 @@ group,它报 FAIL 而不是 PASS;5xx 或传输错误也算 FAIL,因为那不能�
 2. `scripts/a2a-preflight.py --card ... --manifest ... --print-authorizer` 生成 authorizer
 3. `scripts/a2a-preflight.py --card ... --manifest ... --authorizer ...` **exit 0**
    —— 第 4–6 步的错这里全都会先被拦下来
-4. 容器里自己做 skill 层判断(空集合 → 拒绝)
+4. 容器里自己做 skill 层判断(空集合 → 拒绝),并把 `a2a-<cardName>.*` 展开成你自己卡上的全部 skill
 5. Runtime 部署完成,`protocolConfiguration.serverProtocol = A2A`,authorizer 配好
 6. 卡的 `url` 指向你的 runtime invocations 地址
 7. 提交记录到 Registry 并等审批 → `APPROVED`(不合规会 409 并告诉你哪里)
-8. 让管理员授权(全局或按用户),然后跑一次带两个用户的 smoke test
+8. 让管理员授权(全局、按品牌或按用户),然后跑一次带两个用户的 smoke test
 9. 需要的话:`action=a2a-gateway-reconcile&apply=true` 进 gateway
 
 把第 3 步放进你的 CI。它不需要我们账号的任何权限,所以从此我们不在你的排错回路里。

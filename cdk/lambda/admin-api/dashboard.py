@@ -33,6 +33,8 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
+import config_layers
+
 logger = logging.getLogger(__name__)
 
 AWS_REGION = os.environ.get("AWS_REGION", "us-west-2")
@@ -807,13 +809,34 @@ def _rollout_stage(ab_running, tenant_override_count):
     return "Canary" if tenant_override_count > 0 else "Percentage"
 
 
+def _user_tenant_rows(include_migrated: bool = False):
+    """{row key: item} for every per-USER entry-environment row.
+
+    Only keys that name a person. A brand's row lives in the brand's own partition
+    (tenant_env.py), but a scope-shaped key under `__global__` (one written before
+    that, or by hand) would otherwise be counted as a user canary. Rows the key
+    migration copied to their sub (`migratedTo`) are left out of a COUNT, since the
+    copy is what routes and counting both counts one user twice; a join by key may
+    keep them, for old sessions still recorded under the email.
+    """
+    resp = _table().query(
+        KeyConditionExpression=Key("userId").eq("__global__")
+        & Key("skillName").begins_with("__tenant_env_")
+    )
+    out = {}
+    for item in resp.get("Items", []):
+        sk = item.get("skillName", "")
+        key = sk[len("__tenant_env_"):-len("__")] if sk.endswith("__") else ""
+        if not key or not config_layers.is_user_key(key):
+            continue
+        if include_migrated or not item.get("migratedTo"):
+            out[key] = item
+    return out
+
+
 def _count_tenant_overrides():
     try:
-        resp = _table().query(
-            KeyConditionExpression=Key("userId").eq("__global__")
-            & Key("skillName").begins_with("__tenant_env_")
-        )
-        return len(resp.get("Items", []))
+        return len(_user_tenant_rows())
     except Exception as e:  # noqa: BLE001
         logger.warning("tenant_env count failed: %s", e)
         return 0
@@ -1202,21 +1225,13 @@ def _session_owners():
 
 
 def _tenant_modes():
-    """Map row key (sub) → entryEnvironment mode from the tenant_env rows."""
-    modes = {}
+    """Map row key (sub) → entryEnvironment mode from the per-user tenant_env rows."""
     try:
-        resp = _table().query(
-            KeyConditionExpression=Key("userId").eq("__global__")
-            & Key("skillName").begins_with("__tenant_env_")
-        )
-        for item in resp.get("Items", []):
-            sk = item.get("skillName", "")
-            key = sk[len("__tenant_env_"):-len("__")] if sk.endswith("__") else ""
-            if key:
-                modes[key] = item.get("mode", "default")
+        return {key: item.get("mode", "default")
+                for key, item in _user_tenant_rows(include_migrated=True).items()}
     except Exception as e:  # noqa: BLE001
         logger.warning("tenant_env query failed: %s", e)
-    return modes
+        return {}
 
 
 def _attribute(rows, dim):

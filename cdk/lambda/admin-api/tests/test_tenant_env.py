@@ -221,3 +221,173 @@ def test_index_dispatches_put_for_tenant_env_sk():
                  "requestContext": {"authorizer": {"claims": {"email": "x@y", "cognito:groups": "admin"}}}}
         index.handler(event, None)
     h.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# The brand layer: user > brand > default
+# ---------------------------------------------------------------------------
+
+class _Rows:
+    """The skills table, by (userId, skillName)."""
+
+    def __init__(self, *items):
+        self.items = {(i["userId"], i["skillName"]): dict(i) for i in items}
+
+    def get_item(self, Key, **_kw):
+        item = self.items.get((Key["userId"], Key["skillName"]))
+        return {"Item": dict(item)} if item else {}
+
+    def put_item(self, Item, **_kw):
+        self.items[(Item["userId"], Item["skillName"])] = dict(Item)
+
+    def delete_item(self, Key, **_kw):
+        self.items.pop((Key["userId"], Key["skillName"]), None)
+
+    def query(self, KeyConditionExpression, **_kw):
+        # Two shapes reach here: the brand registry (userId = "__brand__") and the
+        # user rows (userId = "__global__" AND skillName begins_with ...).
+        cond = KeyConditionExpression
+        if cond.expression_operator == "AND":
+            pk, prefix = cond._values[0]._values[1], cond._values[1]._values[1]
+        else:
+            pk, prefix = cond._values[1], ""
+        return {"Items": [dict(i) for (u, s), i in self.items.items()
+                          if u == pk and s.startswith(prefix)]}
+
+
+_REGISTRY = ({"userId": "__brand__", "skillName": "aws-a", "displayName": "AWS-A", "status": "active"},
+             {"userId": "__brand__", "skillName": "aws-b", "displayName": "AWS-B", "status": "active"})
+
+
+@pytest.fixture
+def brand_cache():
+    import brands
+    brands._reset_cache_for_tests()
+    yield
+    brands._reset_cache_for_tests()
+
+
+def test_a_brand_entry_environment_lives_in_the_brand_partition(brand_cache):
+    """Not as `__tenant_env___brand_aws-b____` under `__global__`, the user-row
+    shape the dashboard counts as a per-user canary."""
+    import tenant_env
+    rows = _Rows(*_REGISTRY)
+    with patch.object(tenant_env, "_table", return_value=rows):
+        resp = tenant_env.put_tenant_env(_event(
+            method="PUT", path_params={"userId": "__brand_aws-b__"}, body={"mode": "ab-targets"}))
+        assert resp["statusCode"] == 200, resp["body"]
+        assert rows.items[("__brand_aws-b__", "__tenant_env__")]["mode"] == "ab-targets"
+        assert not [k for k in rows.items if k[0] == "__global__"]
+        got = tenant_env.get_tenant_env(_event(query={"tenantEnv": "1", "userId": "__brand_aws-b__"}))
+        assert json.loads(got["body"])["mode"] == "ab-targets"
+        tenant_env.delete_tenant_env(_event(method="DELETE", path_params={"userId": "__brand_aws-b__"}))
+    assert ("__brand_aws-b__", "__tenant_env__") not in rows.items
+
+
+def test_ab_bundles_for_a_brand_with_its_own_prompt_asks_for_an_acknowledgement(brand_cache):
+    """The bundle replaces the whole prompt, the brand's persona included."""
+    import tenant_env
+    rows = _Rows(*_REGISTRY, {"userId": "__brand_aws-b__", "skillName": "__prompt_text__",
+                              "promptBody": "You speak for AWS-B."})
+    with patch.object(tenant_env, "_table", return_value=rows):
+        resp = tenant_env.put_tenant_env(_event(
+            method="PUT", path_params={"userId": "__brand_aws-b__"}, body={"mode": "ab-bundles"}))
+    assert resp["statusCode"] == 409
+    assert ("__brand_aws-b__", "__tenant_env__") not in rows.items
+
+
+def test_the_listing_reports_every_brands_entry_environment(brand_cache):
+    import tenant_env
+    rows = _Rows(*_REGISTRY,
+                 {"userId": "__brand_aws-b__", "skillName": "__tenant_env__",
+                  "mode": "ab-bundles", "updatedAt": "t", "updatedBy": "admin@x.com"},
+                 {"userId": "__global__", "skillName": "__tenant_env_sub-alice__",
+                  "mode": "default"})
+    with patch.object(tenant_env, "_table", return_value=rows):
+        body = json.loads(tenant_env.list_tenant_envs(_event())["body"])
+    assert [o["userId"] for o in body["overrides"]] == ["sub-alice"]
+    assert body["brands"] == [
+        {"brand": "aws-a", "userId": "__brand_aws-a__", "displayName": "AWS-A",
+         "isOverride": False, "mode": "default"},
+        {"brand": "aws-b", "userId": "__brand_aws-b__", "displayName": "AWS-B",
+         "isOverride": True, "mode": "ab-bundles", "updatedAt": "t",
+         "updatedBy": "admin@x.com"},
+    ]
+
+
+def test_a_scope_shaped_key_under_global_is_not_listed_as_a_user(brand_cache):
+    """The row a brand key used to produce here is not a person."""
+    import tenant_env
+    rows = _Rows(*_REGISTRY,
+                 {"userId": "__global__", "skillName": "__tenant_env___brand_aws-a____",
+                  "mode": "ab-bundles"},
+                 {"userId": "__global__", "skillName": "__tenant_env___global____",
+                  "mode": "ab-bundles"})
+    with patch.object(tenant_env, "_table", return_value=rows):
+        body = json.loads(tenant_env.list_tenant_envs(_event())["body"])
+    assert body["overrides"] == []
+
+
+def _own(rows, claims):
+    import tenant_env
+    with patch.object(tenant_env, "_table", return_value=rows):
+        return json.loads(tenant_env.get_own_tenant_env(_event(claims=claims))["body"])
+
+
+def test_own_mode_falls_back_from_the_user_to_their_brand_to_default():
+    brand_row = {"userId": "__brand_aws-b__", "skillName": "__tenant_env__", "mode": "ab-targets"}
+    rows = _Rows(brand_row)
+    assert _own(rows, {"sub": "sub-bob", "brand": "aws-b"}) == {
+        "mode": "ab-targets", "updatedAt": None, "updatedBy": None, "layer": "brand"}
+    assert _own(rows, {"sub": "sub-alice", "brand": "aws-a"}) == {
+        "mode": "default", "layer": "default"}
+    # No brand claim: no brand's routing, the least-privilege reading.
+    assert _own(rows, {"sub": "sub-bob"})["layer"] == "default"
+
+
+def test_a_users_own_default_row_holds_them_back_from_their_brands_ab():
+    rows = _Rows({"userId": "__brand_aws-b__", "skillName": "__tenant_env__", "mode": "ab-targets"},
+                 {"userId": "__global__", "skillName": "__tenant_env_sub-bob__", "mode": "default"})
+    assert _own(rows, {"sub": "sub-bob", "brand": "aws-b"})["mode"] == "default"
+    assert _own(rows, {"sub": "sub-bob", "brand": "aws-b"})["layer"] == "user"
+
+
+def test_the_brand_comes_from_the_claim_and_a_malformed_one_is_no_brand():
+    rows = _Rows({"userId": "__brand_AWS_B__", "skillName": "__tenant_env__", "mode": "ab-targets"})
+    assert _own(rows, {"sub": "sub-bob", "brand": "AWS_B"})["mode"] == "default"
+
+
+def test_unknown_brands_and_the_platform_are_refused_with_400(monkeypatch, brand_cache):
+    """Through the real resolver: an unregistered brand is a typo, and the platform
+    has no entry environment of its own ("default" is it)."""
+    import index, tenant_env
+    monkeypatch.undo()
+    monkeypatch.setenv("SKILLS_TABLE_NAME", "smarthome-skills-test")
+    rows = _Rows(*_REGISTRY)
+    with patch.object(tenant_env, "_table", return_value=rows), \
+            patch.object(tenant_env, "_cognito"):
+        for scope in ("__brand_aws-z__", "__global__", "__system__"):
+            resp = index.handler({
+                "resource": "/skills/{userId}/{skillName}", "httpMethod": "PUT",
+                "queryStringParameters": None,
+                "pathParameters": {"userId": scope, "skillName": "__tenant_env__"},
+                "body": '{"mode":"ab-targets"}',
+                "requestContext": {"authorizer": {"claims": {
+                    "email": "admin@x", "cognito:groups": "admin"}}}}, None)
+            assert resp["statusCode"] == 400, (scope, resp["body"])
+    assert [k for k in rows.items if k[0] != "__brand__"] == []
+
+
+def test_the_dashboard_counts_only_user_rows_as_tenant_overrides():
+    import dashboard
+    rows = _Rows({"userId": "__global__", "skillName": "__tenant_env_sub-alice__", "mode": "ab-bundles"},
+                 {"userId": "__global__", "skillName": "__tenant_env___brand_aws-a____", "mode": "ab-bundles"},
+                 {"userId": "__global__", "skillName": "__tenant_env_alice@x.com__",
+                  "mode": "ab-bundles", "migratedTo": "sub-alice"},
+                 {"userId": "__brand_aws-b__", "skillName": "__tenant_env__", "mode": "ab-targets"})
+    with patch.object(dashboard, "_table", return_value=rows):
+        assert dashboard._count_tenant_overrides() == 1
+        # The join by key keeps the migrated original, for sessions recorded
+        # under the email before the migration; never a scope.
+        assert dashboard._tenant_modes() == {"sub-alice": "ab-bundles",
+                                             "alice@x.com": "ab-bundles"}

@@ -1,4 +1,4 @@
-"""Pre token generation trigger: GLOBAL A2A grants, injected into `cognito:groups`.
+"""Pre token generation trigger: the A2A grant claim, written into `cognito:groups`.
 
 Why this Lambda exists
 ----------------------
@@ -57,12 +57,31 @@ Three ways this could break sign-in, and what is done about each
    `agent-registry-control` service model in Lambda's bundled botocore did exactly
    that: sign-in worked perfectly and every specialist quietly became unreachable.
 
+Three layers, then folded
+-------------------------
+The claim is computed from all three grant layers (shared/config_layers.py): the
+platform (`__global__`), the user's BRAND (`__brand_<id>__`, the brand
+`apply_brand_claim` just resolved from the binding) and the user (by sub), merged by
+`subagent_policy.effective_grants` — per sub-agent the most specific layer that has
+the key wins, `[]` meaning blocked. A user with no brand reads platform and user only.
+A brand that could not be LOOKED UP is different from no brand: the brand's layer may
+narrow what the platform grants, so reading without it could widen access, and the
+claim is left untouched instead, as for an unreadable catalog.
+
+Then `a2a_groups.compress` folds each sub-agent whose effective grant covers every
+skill its Registry card publishes into `a2a-<card>.*` (see a2a_groups.py for the rule
+and for why memberships never use it). The token rides in a WebSocket subprotocol for
+voice, which refuses one over 4096 encoded characters; a large claim is logged as a
+warning here, the only place that sees it before a user does (`GROUPS_CLAIM_WARN_BYTES`).
+
 `A2A_CLAIM_INJECTION=off` disables the whole thing without a deploy.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import time
 
@@ -71,6 +90,7 @@ import boto3
 import a2a_groups
 import agent_registry as registry_ns
 import brands
+import config_layers
 import subagent_policy
 
 logger = logging.getLogger()
@@ -84,6 +104,19 @@ GLOBAL_SCOPE = subagent_policy.GLOBAL_SCOPE
 # Registry round trip. The bucket forces a miss at least once a minute, which is the
 # same 60s staleness the orchestrator's own card cache accepts (`tools/a2a.py`).
 _CATALOG_TTL_SECONDS = 60
+
+# The voice client refuses an idToken whose base64url form passes 4096 characters
+# (chatbot/src/api/wsBearer.ts). It encodes the whole JWT a second time to carry it
+# in a WebSocket subprotocol, so every byte of claim JSON costs 4/3 * 4/3 = 16/9
+# characters of that budget. Modelled on what a Cognito idToken here carries (sub,
+# iss, aud, email, cognito:username, jti/origin_jti/event_id, the times, `brand`, and a
+# federated user's `identities`), a token with NO groups is about 1,870 characters
+# once encoded for voice: ~2,230 left, i.e. ~1,250 bytes of `cognito:groups`. A full
+# grant on the eight built-in agents was 1,164 bytes per-skill and is 457 folded.
+# Warning at 1,024 leaves about a fifth of the budget as headroom, so the warning
+# arrives while every user can still connect rather than after the first cannot.
+VOICE_TOKEN_LIMIT_CHARS = 4096
+GROUPS_CLAIM_WARN_BYTES = 1024
 
 _table = None
 _registry = None
@@ -106,7 +139,9 @@ def _registry_client():
     return _registry
 
 
-_catalog_cache: dict = {"bucket": None, "names": {}}
+# `names` is {recordId: card name}; `skills` is {card name: [skill id]} from the same
+# read, which is what `a2a_groups.compress` needs to tell a full grant from a partial.
+_catalog_cache: dict = {"bucket": None, "names": {}, "skills": {}}
 
 
 class CatalogUnavailable(RuntimeError):
@@ -135,6 +170,9 @@ def _grantable_record_names() -> dict[str, str]:
     admin API's sweep for the same reason. An empty GRANTABLE set out of a non-empty
     catalog is a real decision and is returned normally: that is what a rejected
     record, a stale draft or a narrowed-to-nothing override each produce.
+
+    Each grantable card's skill ids are cached alongside (`_catalog_skills`), from
+    the same read, so the fold and the grantability filter see one catalog.
     """
     bucket = int(time.time() // _CATALOG_TTL_SECONDS)
     if _catalog_cache["bucket"] == bucket:
@@ -144,6 +182,7 @@ def _grantable_record_names() -> dict[str, str]:
     now = time.time()
     grace = registry_ns.grant_grace_seconds()
     names: dict[str, str] = {}
+    skills: dict[str, list[str]] = {}
     seen = 0
     token = None
     while True:
@@ -178,14 +217,16 @@ def _grantable_record_names() -> dict[str, str]:
                 continue
             if not card_raw:
                 continue
-            import json
-
             try:
-                card_name = (json.loads(card_raw) or {}).get("name") or ""
+                card = json.loads(card_raw) or {}
             except ValueError:
-                card_name = ""
+                card = {}
+            card_name = (card.get("name") or "") if isinstance(card, dict) else ""
             if card_name:
                 names[record_id] = card_name
+                skills[card_name] = [
+                    str(s.get("id")) for s in (card.get("skills") or [])
+                    if isinstance(s, dict) and s.get("id")]
         token = resp.get("nextToken")
         if not token:
             break
@@ -195,7 +236,17 @@ def _grantable_record_names() -> dict[str, str]:
 
     _catalog_cache["bucket"] = bucket
     _catalog_cache["names"] = names
+    _catalog_cache["skills"] = skills
     return names
+
+
+def _catalog_skills() -> dict[str, list[str]]:
+    """{card name: [skill id]} from the catalog `_grantable_record_names` last read.
+
+    The fresh read or the last-known one, whichever produced the names in use. `{}`
+    folds nothing, which is always correct: per-skill groups are the unfolded claim.
+    """
+    return _catalog_cache.get("skills") or {}
 
 
 def _last_known_record_names() -> dict[str, str]:
@@ -208,13 +259,17 @@ def _last_known_record_names() -> dict[str, str]:
     return _catalog_cache.get("names") or {}
 
 
-def a2a_groups_for(sub: str) -> list[str]:
-    """The `a2a-` group names this user's grant INTENT entitles them to.
+def a2a_groups_for(sub: str, brand: str | None = None) -> list[str]:
+    """The `a2a-` group names this user's grant INTENT entitles them to, folded.
 
-    Global merged with the user's own override, per-user REPLACING global per
-    sub-agent — `subagent_policy.effective_grants`, the same function the admin API
-    materialises with. Two implementations of that merge would not fail loudly; one
-    class of user would simply end up with more access than an admin granted.
+    Platform, then `brand`'s layer, then the user's own override, the more specific
+    REPLACING the less per sub-agent — `subagent_policy.effective_grants`, the same
+    function the admin API materialises with. Two implementations of that merge would
+    not fail loudly; one class of user would simply end up with more access than an
+    admin granted. No brand (None, "", or not a brand id) reads no brand layer.
+
+    Returned sorted, then `a2a_groups.compress`ed against the catalog's skills, so a
+    fully granted sub-agent costs the token two groups however many skills it has.
 
     The override is read by the user's Cognito SUB, never their email. Several
     brands share this pool and a federated brand can bring a user whose email equals
@@ -225,9 +280,9 @@ def a2a_groups_for(sub: str) -> list[str]:
     NOT return [] in that case — see that class.
     """
     table = _skills_table()
-    global_intent = subagent_policy.read_intent(table, GLOBAL_SCOPE)
-    user_intent = subagent_policy.read_intent(table, sub) if sub else {}
-    effective = subagent_policy.effective_grants(global_intent, user_intent)
+    layers = [subagent_policy.read_intent(table, scope)
+              for scope in config_layers.scopes(brand or "", sub)]
+    effective = subagent_policy.effective_grants(*layers)
     if not effective:
         return []
 
@@ -247,7 +302,14 @@ def a2a_groups_for(sub: str) -> list[str]:
     # An empty result here is a DECISION, not a failure: every granted record was
     # rejected, deprecated, past its window, or narrowed to nothing. The
     # "cannot decide" cases raise above, before this point.
-    return sorted(subagent_policy.wanted_groups(effective, names))
+    return a2a_groups.compress(
+        sorted(subagent_policy.wanted_groups(effective, names)), _catalog_skills())
+
+
+def claim_bytes(groups: list[str]) -> int:
+    """The size of `cognito:groups` as JSON in the token payload, in bytes."""
+    return len(json.dumps(list(groups), separators=(",", ":"),
+                          ensure_ascii=False).encode("utf-8"))
 
 
 def apply_brand_claim(event) -> str | None:
@@ -295,15 +357,26 @@ def handler(event, _context=None):
     global intent — or a record leaving the grantable set — takes effect on the
     user's next token rather than needing a sign-out no one could afford at scale.
     """
+    brand_known = True
+    brand = None
     try:
-        apply_brand_claim(event)
+        brand = apply_brand_claim(event)
     except Exception as exc:  # noqa: BLE001
         # No brand claim is the least-privilege outcome, so sign-in proceeds.
         logger.exception("could not resolve the brand claim (%s)", exc)
+        brand_known = False
 
     try:
         if os.environ.get("A2A_CLAIM_INJECTION", "on").strip().lower() == "off":
             logger.info("A2A_CLAIM_INJECTION=off — leaving the claim untouched")
+            return event
+        if not brand_known:
+            # Not "no brand". The brand's layer can NARROW what the platform grants
+            # (`[]` blocks a sub-agent for the whole brand), so building the claim
+            # without it could hand this user more than an admin allowed. Same answer
+            # as an unreadable catalog: leave the claim to the real memberships.
+            logger.error("brand unknown for this token — leaving the a2a claim "
+                         "untouched so real memberships still apply")
             return event
 
         request = event.get("request") or {}
@@ -320,7 +393,7 @@ def handler(event, _context=None):
                      if not str(g).startswith(a2a_groups.GROUP_PREFIX)]
 
         try:
-            injected = a2a_groups_for(sub)
+            injected = a2a_groups_for(sub, brand)
         except CatalogUnavailable as exc:
             # Leave the claim ALONE. Not "inject nothing" — returning early here is
             # what makes the promise at the top of this file true: the user holds
@@ -333,9 +406,21 @@ def handler(event, _context=None):
 
 
         merged = preserved + [g for g in injected if g not in preserved]
-        logger.info("claim for %s: %d preserved + %d a2a group(s)",
-                    f"{sub[:8]}..." if sub else "<no sub>", len(preserved),
-                    len(injected))
+        size = claim_bytes(merged)
+        who = f"{sub[:8]}..." if sub else "<no sub>"
+        logger.info("claim for %s (brand=%s): %d preserved + %d a2a group(s), "
+                    "%d bytes", who, brand or "-", len(preserved), len(injected), size)
+        if size > GROUPS_CLAIM_WARN_BYTES:
+            # Logged, not trimmed: dropping a group to fit would be a silent
+            # revocation. The voice client is the first thing to break, and it says
+            # so to the user; this line is what lets an operator see it coming.
+            logger.warning(
+                "TOKEN SIZE: cognito:groups for %s is %d bytes over %d groups "
+                "(warn above %d). That costs ~%d of the %d characters the voice "
+                "client accepts; reduce per-skill grants or grant whole sub-agents, "
+                "which fold to one group each", who, size, len(merged),
+                GROUPS_CLAIM_WARN_BYTES, math.ceil(size * 16 / 9),
+                VOICE_TOKEN_LIMIT_CHARS)
 
         response_block = event.setdefault("response", {})
         override = response_block.setdefault("claimsOverrideDetails", {}) or {}

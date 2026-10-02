@@ -39,6 +39,13 @@ import a2a_runtimes  # a card's url -> the AgentCore Runtime behind it
 # Any user identifier -> the Cognito sub every per-user row is keyed by. See that
 # module for why it is never the email.
 import user_keys
+# The brand registry and user bindings, and the platform -> brand -> user layer
+# names every configurable object is stored under. Both copied from shared/.
+import brands
+import config_layers
+# Tool grants per layer -> the Cedar permit/forbid per tool. Byte-identical copy of
+# shared/tool_grants.py, which the deploy back-fill and the layer migration use too.
+import tool_grants
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -226,7 +233,8 @@ def list_skills(event):
         # The bundle is the two built-in runtimes only. A sub-agent's prompt is
         # read one at a time from the agent detail page, because bundling all
         # eight would make the Prompt tab pay for six reads it does not render.
-        out = {agent_type: _read_prompt_record(user_key, agent_type)
+        brand = _brand_above(user_key)
+        out = {agent_type: _read_prompt_record(user_key, agent_type, brand=brand)
                for agent_type in BUILTIN_AGENT_TYPES}
         out["userId"] = user_id
         out["userKey"] = user_key
@@ -667,29 +675,48 @@ def _prompt_sk(agent_type: str) -> str:
     return f"__prompt_{agent_type}__"
 
 
-def _read_prompt_record(user_id: str, agent_type: str) -> dict:
-    """Return the editable record at `user_id` scope plus the read-only global
-    context, for one (user, agent) pair.
+def _read_prompt_record(user_id: str, agent_type: str, brand: str | None = None) -> dict:
+    """Return the editable record at `user_id` scope plus the read-only context of
+    the layers above it, for one (scope, agent) pair.
 
     Fields:
       body            str — saved override at requested scope; "" if none
       updatedAt       str — timestamp of that saved override (empty if none)
       updatedBy       str — email of admin who last saved (empty if none)
       isOverride      bool — true iff body above came from a saved row
+      layer           str — "platform", "brand" or "user"
+      brand           str — the brand layer in play: a brand scope's own id, a
+                            user's bound brand, "" for the platform or an
+                            unbound user
       globalBody      str — current body saved at __global__ scope (empty
-                            if no global override). At user scope the UI
-                            shows this read-only as additive context.
+                            if no global override).
+      brandBody       str — the brand layer's body: at brand scope its own (the
+                            same as `body`), at user scope the user's brand's;
+                            "" when there is none.
+      inheritedBody   str — what this scope's body is appended to, composed the
+                            way the agent composes it: for a user, (global or the
+                            builtin default) + the brand body; for a brand, global
+                            or the builtin default; for the platform, the builtin
+                            default (which a platform body REPLACES).
       builtinDefault  str — hardcoded default shipped with agent image. Used
                             by the Global editor's "Revert to Default" flow.
 
-    Semantics match the agent runtime's additive `load_system_prompt`:
-    final prompt = global_body + "\\n\\n" + user_body (any empty part omitted),
-    with the built-in default used only when both are empty.
+    Semantics match the agent runtime's layered `load_system_prompt`: the platform
+    body stands in for the builtin default, then the brand body and the user body
+    are appended with "\\n\\n" (any empty part omitted). A brand or user body never
+    replaces the default. `brand` may be passed by a caller that reads several
+    prompts for one scope, so the binding is read once.
     """
     sk = _prompt_sk(agent_type)
+    layer = user_keys.layer(user_id)
+    if brand is None:
+        brand = _brand_above(user_id)
 
     def _read(uid: str) -> dict:
-        resp = table.get_item(Key={"userId": uid, "skillName": sk})
+        # Consistent: the console re-reads right after a save, and an eventually
+        # consistent read showed the brand's new persona as "No Brand Override"
+        # (seen 2026-10-02) while the row was already written.
+        resp = table.get_item(Key={"userId": uid, "skillName": sk}, ConsistentRead=True)
         item = resp.get("Item") or {}
         body = item.get("promptBody", "")
         return {
@@ -701,21 +728,40 @@ def _read_prompt_record(user_id: str, agent_type: str) -> dict:
 
     scope_rec = _read(user_id)
     # Always surface the current global body — at global scope it equals
-    # scope_rec.body; at user scope it's read-only context shown above the
-    # user's addendum editor.
-    global_rec = scope_rec if user_id == "__global__" else _read("__global__")
+    # scope_rec.body; below it, read-only context shown above the addendum editor.
+    global_rec = scope_rec if layer == "platform" else _read(GLOBAL_SCOPE)
+    brand_key = config_layers.brand_scope(brand) if layer != "platform" else ""
+    if layer == "brand":
+        brand_rec = scope_rec
+    else:
+        brand_rec = _read(brand_key) if brand_key else {"body": ""}
+
+    # The prompt the agent ships with, so the editor can show what an
+    # override replaces and offer "Revert to Default". A sub-agent's lives in
+    # a2a_prompt_defaults (generated from its system_prompt.md) because this
+    # Lambda is packaged without the a2a-agent-registry tree.
+    builtin = PROMPT_DEFAULTS.get(agent_type) or A2A_DEFAULTS.get(agent_type, "")
+    # Stripped and joined exactly as agent.load_system_prompt does, so the editor
+    # previews the text the model will get rather than an approximation of it.
+    base = global_rec["body"].strip() or builtin
+    if layer == "platform":
+        inherited = builtin
+    elif layer == "brand":
+        inherited = base
+    else:
+        inherited = "\n\n".join(p for p in (base, brand_rec["body"].strip()) if p)
 
     return {
         "body": scope_rec["body"],
         "updatedAt": scope_rec["updatedAt"],
         "updatedBy": scope_rec["updatedBy"],
         "isOverride": scope_rec["isOverride"],
+        "layer": layer,
+        "brand": brand if layer != "platform" else "",
         "globalBody": global_rec["body"],
-        # The prompt the agent ships with, so the editor can show what an
-        # override replaces and offer "Revert to Default". A sub-agent's lives in
-        # a2a_prompt_defaults (generated from its system_prompt.md) because this
-        # Lambda is packaged without the a2a-agent-registry tree.
-        "builtinDefault": PROMPT_DEFAULTS.get(agent_type) or A2A_DEFAULTS.get(agent_type, ""),
+        "brandBody": brand_rec["body"],
+        "inheritedBody": inherited,
+        "builtinDefault": builtin,
     }
 
 
@@ -1059,17 +1105,30 @@ def _resolve_user_for_session(session_id: str, kind: str) -> str:
 # ---------------------------------------------------------------------------
 
 def create_cognito_user(event):
-    """POST /users with body {action: 'create', email}.
+    """POST /users with body {action: 'create', email, brand?}.
     Creates the user with MessageAction=SUPPRESS (no invite email), then
     immediately sets a randomly generated 16-char permanent password. The
     password is returned in the response — admin shows it once to the
-    user, who can sign in directly without a forced password change."""
+    user, who can sign in directly without a forced password change.
+
+    Then BINDS the user to `brand` (default `aws-a`), the admin-created row of the
+    binding table in brands.py. Nothing else would: PostConfirmation does not run
+    for an admin-created user and pre-token binds only federated ones, so without
+    this an admin's new user signs in with no brand claim and gets no brand's
+    persona, grants or memory. The brand is checked against the registry BEFORE the
+    user exists, so a typo is a 400 rather than a user bound to a brand nothing
+    reads. A failed bind does not undo the user (the password has been issued and
+    is shown once): it is reported as `brandError` with `brand: ""`.
+    """
     if not COGNITO_USER_POOL_ID:
         return response(500, {"error": "COGNITO_USER_POOL_ID not configured"})
     body = json.loads(event.get("body") or "{}")
     email = (body.get("email") or "").strip().lower()
     if not email or "@" not in email:
         return response(400, {"error": "Valid email required"})
+    brand = str(body.get("brand") or brands.DEFAULT_BRAND).strip()
+    if not config_layers.valid_brand_id(brand) or not user_keys.known_brand(table, brand):
+        return response(400, {"error": f"unknown brand {brand!r}; GET /brands lists them"})
     try:
         # 16-char password mixing upper / lower / digit / symbol — satisfies
         # any reasonable Cognito password policy without a custom check.
@@ -1110,15 +1169,31 @@ def create_cognito_user(event):
             Permanent=True,
         )
         u = resp.get("User", {})
-        return response(200, {
+        sub = next((a.get("Value") for a in u.get("Attributes") or []
+                    if a.get("Name") == "sub"), "") or ""
+        bound, brand_error = "", ""
+        try:
+            if not sub:
+                sub = _resolve_user(u.get("Username") or email).key
+            bound = brands.bind(table, sub, brand, "admin")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("created %s but could not bind it to %s: %s", email, brand, exc)
+            brand_error = str(exc)
+        out = {
             "username": u.get("Username"),
             "email": email,
+            "sub": sub,
             # Status will be CONFIRMED after AdminSetUserPassword(Permanent=True),
             # but the AdminCreateUser response captured the pre-set value.
             # Return CONFIRMED explicitly so the UI doesn't have to refresh.
             "status": "CONFIRMED",
             "password": password,
-        })
+            # The brand IN EFFECT, which `bind` returns: an existing binding wins.
+            "brand": bound,
+        }
+        if brand_error:
+            out["brandError"] = brand_error
+        return response(200, out)
     except cognito_client.exceptions.UsernameExistsException:
         return response(409, {"error": f"User {email} already exists"})
     except Exception as e:
@@ -1225,7 +1300,53 @@ def list_cognito_users(_event):
             break
         params["PaginationToken"] = token
 
+    # Each user's bound brand (brands.py), "" when unbound. The binding, not the
+    # app client they last signed in through: it is what their `brand` claim says.
+    bound = _brand_bindings(u["sub"] for u in users)
+    for u in users:
+        u["brand"] = bound.get(u["sub"], "")
+
     return response(200, {"users": users})
+
+
+def list_brands(event):
+    """GET /brands — every active brand in the registry (brands.py).
+
+    For the console's scope pickers (each brand is a configuration layer, addressed
+    by `scope` wherever the API takes `__global__`) and for the brand choice when
+    an admin creates a user. `?refresh=1` skips the minute-long registry cache.
+
+    A registry read failure is a 503, not an empty list: "no brands" would let the
+    console offer only the platform layer as if that were the whole picture.
+    """
+    qs = event.get("queryStringParameters") or {}
+    try:
+        registry = brands.registry(table, refresh=qs.get("refresh") in ("1", "true"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("brand registry unreadable: %s", exc)
+        return response(503, {"error": "BrandRegistryUnavailable", "message": str(exc)})
+    out = []
+    for brand_id in sorted(registry):
+        scope = config_layers.brand_scope(brand_id)
+        if not scope:
+            # An id the readers cannot address as a layer; listing it would offer
+            # a scope every write to which is refused.
+            logger.warning("brand registry row %r is not a valid brand id; not listed",
+                           brand_id)
+            continue
+        row = registry[brand_id]
+        entry = {
+            "id": brand_id,
+            "displayName": row.get("displayName") or brand_id,
+            "login": row.get("login") or ("oidc" if row.get("idpName") else "password"),
+            "color": row.get("color") or "",
+            "appClientIds": sorted(str(c) for c in row.get("appClientIds") or []),
+            "scope": scope,
+        }
+        if row.get("idpName"):
+            entry["idpName"] = row["idpName"]
+        out.append(entry)
+    return response(200, {"brands": out, "defaultBrand": brands.DEFAULT_BRAND})
 
 
 # Curated list of Strands SDK + AgentCore built-in tools we expose to admins
@@ -1256,8 +1377,8 @@ def list_gateway_tools(_event):
 
     Target parsing lives in `gateway_catalog` because the Cedar write path needs
     exactly the same answer. When the two walked the targets separately, adding a
-    kind of target the Tool Policy page could list but `build_cedar_statement`
-    could not name was a one-line mistake away.
+    kind of target the Tool Policy page could list but `_tool_entry` could not
+    name was a one-line mistake away.
 
     `catalogError` is reported rather than swallowed: an unreachable gateway and a
     gateway with no targets both produce a short list, and only one of them is
@@ -1289,111 +1410,216 @@ def list_gateway_tools(_event):
     return response(200, {"tools": tools, "catalogError": "; ".join(errors)})
 
 
+# ---------------------------------------------------------------------------
+# Tool grants per layer: GET/PUT /users/{scope}/permissions (no `action`).
+#
+#   scope              row                                  becomes, in Cedar
+#   __global__         (__global__, __permissions__)        permit: every signed-in user
+#   __brand_<id>__     (__brand_<id>__, __permissions__)    permit/forbid on the brand tag
+#   <sub>              (<sub>, __permissions__)             permit/forbid on principal.id
+#
+# The rows are the intent; tool_grants.py compiles every layer's rows into one
+# permit and at most one forbid per tool, forbid winning.
+# ---------------------------------------------------------------------------
+
+_PERMISSIONS_SK = tool_grants.PERMISSIONS_SK
+# Inside API Gateway's 29 s integration timeout, with room for the reads and the
+# pre-write waits around it. A policy still settling when it runs out is reported
+# as unconfirmed, not assumed ACTIVE.
+_POLICY_SETTLE_SECONDS = 20
+
+
+def _tool_scope(user_id: str) -> tuple[str, str]:
+    """(layer, row key) for a tools scope: the platform, a brand, or a user's sub.
+
+    By sub because that is what Cedar's `principal.id` carries. The resolver
+    refuses a malformed or unknown brand and any other reserved `__x__` key (400)
+    and turns an email into its one sub.
+    """
+    key = _resolve_ddb_user_key(user_id)
+    layer = tool_grants.layer_of(key)
+    if not layer:
+        raise user_keys.UserKeyError(
+            f"{user_id!r} is not the platform, a brand or a user")
+    return layer, key
+
+
+def _permissions_row(key: str) -> dict:
+    if not key:
+        return {}
+    return table.get_item(
+        Key={"userId": key, "skillName": _PERMISSIONS_SK}).get("Item") or {}
+
+
+def _governable_tools(refresh: bool = False) -> tuple[list[str], str]:
+    """Every tool a gateway exposes (what Cedar can govern), and any catalog error."""
+    if not gateway_catalog.gateways():
+        return [], ""
+    catalog, errors = gateway_catalog.catalog(s3_client, refresh=refresh)
+    return sorted(e["name"] for e in catalog), "; ".join(errors)
+
+
 def get_user_permissions(event):
-    """GET /users/{userId}/permissions — get allowed tools for a user."""
+    """GET /users/{scope}/permissions: one layer's tool grants, what it inherits,
+    and what they add up to.
+
+        {userId, layer: platform|brand|user, allowedTools, deniedTools,
+         inherited: {platform: [...], brand: {id, allowedTools, deniedTools} | null},
+         effective, available, catalogError, updatedAt}
+
+    `inherited.brand` is a user's BOUND brand: the binding is what the pre-token
+    trigger writes into the `brand` claim, and the claim is what the brand permit
+    and forbid match. `effective` is what Cedar grants at this scope (allowed by
+    any layer, minus what the brand or the user denies): for a brand, what a member
+    with no row of their own gets; for the platform, every signed-in user.
+    `available` is every tool a gateway exposes.
+    """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))
     if not user_id:
         return response(400, {"error": "userId is required"})
-    # By sub: it is also what Cedar's `principal.id` carries (build_cedar_statement).
-    user_key = _resolve_ddb_user_key(user_id)
+    layer, key = _tool_scope(user_id)
+    names = tool_grants.tool_names
 
-    resp = table.get_item(Key={"userId": user_key, "skillName": "__permissions__"})
-    item = resp.get("Item")
-    if not item:
-        return response(200, {"userId": user_id, "allowedTools": []})
-    allowed = item.get("allowedTools", [])
-    if isinstance(allowed, set):
-        allowed = list(allowed)
+    own = _permissions_row(key)
+    platform = own if layer == tool_grants.PLATFORM else _permissions_row(
+        config_layers.PLATFORM_SCOPE)
+    brand_id = _brand_above(key)
+    if layer == tool_grants.BRAND:
+        brand = own
+    else:
+        brand = _permissions_row(config_layers.brand_scope(brand_id)) if brand_id else None
+
+    inherited = {
+        "platform": [] if layer == tool_grants.PLATFORM else names(platform.get("allowedTools")),
+        "brand": None,
+    }
+    if layer == tool_grants.USER and brand_id:
+        inherited["brand"] = {
+            "id": brand_id,
+            "allowedTools": names((brand or {}).get("allowedTools")),
+            "deniedTools": names((brand or {}).get("deniedTools")),
+        }
+    available, catalog_error = _governable_tools()
     return response(200, {
         "userId": user_id,
-        "allowedTools": allowed,
-        "updatedAt": item.get("updatedAt", ""),
+        "layer": layer,
+        "allowedTools": names(own.get("allowedTools")),
+        "deniedTools": [] if layer == tool_grants.PLATFORM else names(own.get("deniedTools")),
+        "inherited": inherited,
+        "effective": tool_grants.effective(
+            platform, brand, own if layer == tool_grants.USER else None),
+        "available": available,
+        "catalogError": catalog_error,
+        "updatedAt": own.get("updatedAt", ""),
     })
 
 
 def update_user_permissions(event):
-    """PUT /users/{userId}/permissions — update allowed tools and sync Cedar policies."""
+    """PUT /users/{scope}/permissions  body: {allowedTools?, deniedTools?}.
+
+    Writes the scope's row, then rebuilds the policies of the tools whose
+    membership at this scope moved, plus any whose last write never settled. A
+    field left out keeps its stored value, so a console that only knows
+    `allowedTools` cannot wipe a denial it never showed. The platform takes no
+    deniedTools (400): nothing sits beneath it.
+
+    Only the moved tools, because a tool in both the old and the new list cannot
+    need a new policy, and each rebuild is a throttle-prone control-plane call. On
+    what an ABSENT permit means, two measurements: with ZERO policies on the engine
+    the gateway served all six tools (2026-08); with policies present, a user named
+    in no permit got `tools/list` = [] (2026-09-18).
+
+    Every written policy is polled until it settles. If any ends anything but
+    ACTIVE the answer is 409 {error, failedPolicies: [{tool, policy, status,
+    reason}]}, never 200: a 200 over a failed attach is how a grant used to look
+    saved while the gateway served the user nothing. The row stays saved (it is
+    the intent) and the failure is recorded, so re-sending the save retries it.
+    """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))
     if not user_id:
         return response(400, {"error": "userId is required"})
 
     body = json.loads(event.get("body") or "{}")
-    new_tools = body.get("allowedTools", [])
-    if not isinstance(new_tools, list):
-        return response(400, {"error": "allowedTools must be a list"})
-    # By sub — `principal.id` in the Cedar permit is the token's sub, so a row
-    # keyed by email would be a grant that matches nobody.
-    user_key = _resolve_ddb_user_key(user_id)
+    for field in ("allowedTools", "deniedTools"):
+        value = body.get(field)
+        if value is not None and not (
+                isinstance(value, list) and all(isinstance(t, str) and t for t in value)):
+            return response(400, {"error": f"{field} must be a list of tool names"})
+    layer, key = _tool_scope(user_id)
+    if layer == tool_grants.PLATFORM and body.get("deniedTools"):
+        return response(400, {
+            "error": "the platform layer cannot deny a tool, because nothing sits "
+                     "beneath it; leave the tool out of allowedTools instead"})
 
-    # Read old permissions to determine which tools changed
-    old_resp = table.get_item(Key={"userId": user_key, "skillName": "__permissions__"})
-    old_item = old_resp.get("Item")
-    old_tools = list(old_item.get("allowedTools", [])) if old_item else []
+    names = tool_grants.tool_names
+    old = _permissions_row(key)
+    allowed = names(body["allowedTools"] if body.get("allowedTools") is not None
+                    else old.get("allowedTools"))
+    denied = [] if layer == tool_grants.PLATFORM else names(
+        body["deniedTools"] if body.get("deniedTools") is not None
+        else old.get("deniedTools"))
+    both = sorted(set(allowed) & set(denied))
+    if both:
+        return response(400, {
+            "error": f"allowed and denied at once: {', '.join(both)}. The forbid "
+                     f"would win, so the grant would read as given and act as a block."})
 
-    # Save to DynamoDB
-    ts = now_iso()
-    if new_tools:
-        table.put_item(Item={
-            "userId": user_key,
-            "skillName": "__permissions__",
-            "allowedTools": new_tools,
-            "updatedAt": ts,
-        })
+    if GATEWAY_ID:
+        # A tool no gateway exposes has no Cedar action, so a grant of it would be
+        # saved and enforce nothing. Only ADDED names are checked: an old row may
+        # still carry a built-in, and removing names must always be possible.
+        added = (set(allowed) - set(names(old.get("allowedTools")))) | \
+                (set(denied) - set(names(old.get("deniedTools"))))
+        if added:
+            available, catalog_error = _governable_tools(refresh=True)
+            unknown = sorted(added - set(available))
+            if unknown:
+                return response(400, {
+                    "error": "no gateway exposes these tools, so Cedar cannot govern them",
+                    "unknownTools": unknown,
+                    "catalogError": catalog_error,
+                })
+
+    if allowed or denied:
+        # Kept: anything else on the row, such as the layer migration's mark.
+        item = {k: v for k, v in old.items() if k not in ("allowedTools", "deniedTools")}
+        item.update({"userId": key, "skillName": _PERMISSIONS_SK,
+                     "allowedTools": allowed, "updatedAt": now_iso()})
+        if denied:
+            item["deniedTools"] = denied
+        table.put_item(Item=item)
     else:
-        # Remove permissions entry if no tools selected
-        table.delete_item(Key={"userId": user_key, "skillName": "__permissions__"})
+        table.delete_item(Key={"userId": key, "skillName": _PERMISSIONS_SK})
 
-    # Determine which tools need policy rebuild.
-    #
-    # The SYMMETRIC difference — only tools whose membership actually changed for
-    # this user. A tool present in both old and new cannot need a new policy: the
-    # policy is derived from every user holding it, and that set did not change.
-    # Rebuilding the unchanged ones is a wasted, throttle-prone control-plane call
-    # per tool per save.
-    #
-    # On what an ABSENT policy means, two measurements: with ZERO policies on the
-    # engine this gateway served all six tools (2026-08); with policies present, a
-    # user named in no permit gets `tools/list` = [] (2026-09-18, throwaway user
-    # with no `__permissions__` row). Every tool carries a permit today, so "no
-    # row" means "no tools", and the Tool Policy page shows exactly that instead
-    # of pre-ticking built-ins the gateway refuses.
-    affected_tools = set(old_tools) ^ set(new_tools)
-
+    result = {"userId": user_id, "layer": layer,
+              "allowedTools": allowed, "deniedTools": denied}
     if not GATEWAY_ID:
-        return response(200, {
-            "message": f"Permissions saved for '{user_id}' (policy sync skipped — no GATEWAY_ID)",
-            "allowedTools": new_tools,
-        })
+        return response(200, dict(
+            result, message=f"Permissions saved for '{user_id}' "
+                            f"(policy sync skipped: no GATEWAY_ID)"))
 
-    # Rebuild Cedar policies for each affected tool
-    errors = []
-    for tool_name in affected_tools:
-        try:
-            rebuild_tool_policy(tool_name)
-        except Exception as e:
-            logger.error(f"Failed to rebuild policy for tool '{tool_name}': {e}")
-            errors.append(f"{tool_name}: {str(e)}")
-
-    if errors:
-        return response(200, {
-            "message": f"Permissions saved for '{user_id}' with policy sync errors",
-            "allowedTools": new_tools,
-            "policyErrors": errors,
-        })
-
-    return response(200, {
-        "message": f"Permissions saved for '{user_id}'",
-        "allowedTools": new_tools,
-    })
+    rebuild = tool_grants.changes(old, {"allowedTools": allowed, "deniedTools": denied})
+    for tool, kinds in tool_grants.unsettled(table).items():
+        rebuild.setdefault(tool, set()).update(kinds)
+    failures = rebuild_tool_policies(rebuild)
+    result["rebuilt"] = sorted(rebuild)
+    if failures:
+        logger.error("tool policy rebuild for %s failed: %s", key, failures)
+        return response(409, dict(
+            result, failedPolicies=failures,
+            error="saved, but Cedar did not accept every policy, so the gateway "
+                  "may not enforce this save; re-send it to retry"))
+    return response(200, dict(result, message=f"Permissions saved for '{user_id}'"))
 
 
 # ---------------------------------------------------------------------------
 # A2A Permissions (per-user grants keyed by Registry recordId → [skillId,…])
 #
 # Stored as a single row in the skills table:
-#   userId     = <sub> | "__global__"      (never an email — see user_keys.py)
+#   userId     = <sub> | "__brand_<id>__" | "__global__"   (never an email — see
+#                user_keys.py)
 #   skillName  = "__a2a_permissions__"
 #   a2aGrants  = Map<String, List<String>>
 #
@@ -1515,10 +1741,12 @@ def _fetch_grantable_a2a_cards() -> list[dict]:
 def _resolve_user(identifier: str) -> "user_keys.ResolvedUser":
     """A UI-supplied identifier (sub, username or email) -> (row key, username).
 
-    Raises `user_keys.UserKeyError` — an ambiguous email is refused (409) rather
-    than guessed. `handler` turns the error into its HTTP status.
+    Raises `user_keys.UserKeyError` — an ambiguous email is refused (409), a
+    malformed or unknown brand scope and any other reserved `__x__` key are refused
+    (400). `handler` turns the error into its HTTP status.
     """
-    return user_keys.resolve(cognito_client, COGNITO_USER_POOL_ID, identifier)
+    return user_keys.resolve(cognito_client, COGNITO_USER_POOL_ID, identifier,
+                             table=table)
 
 
 def _resolve_ddb_user_key(user_id: str) -> str:
@@ -1529,12 +1757,82 @@ def _resolve_ddb_user_key(user_id: str) -> str:
     whose email equals another brand's user's — keyed by email those two would
     share skills, settings, prompts and grants. So an email resolves to its one
     user's sub, and an email held by several users is REFUSED (`AmbiguousEmail`,
-    409) instead of guessed. ``__global__`` and ``__brand_<id>__`` pass through
-    unchanged. See user_keys.py for the full rule.
+    409) instead of guessed. ``__global__`` and the ``__brand_<id>__`` of a brand in
+    the registry pass through unchanged; any other ``__x__`` is a 400. See
+    user_keys.py for the full rule.
     """
     if not user_id:
         return user_id
     return _resolve_user(user_id).key
+
+
+def _brand_above(key: str) -> str:
+    """The brand whose layer sits between the platform and `key`, or "".
+
+    A brand scope's own id; a user's BOUND brand (brands.py), which is what the
+    pre-token trigger writes into their `brand` claim and so what every reader
+    layers in for them; nothing for the platform or for an unbound user.
+    """
+    if key == GLOBAL_SCOPE:
+        return ""
+    own = config_layers.brand_of_scope(key)
+    if own:
+        return own
+    bound = brands.binding(table, key) or ""
+    # A binding the readers would not accept as a brand layer is no layer here
+    # either, or this page would show grants the user's token never gets.
+    return bound if config_layers.valid_brand_id(bound) else ""
+
+
+def _brand_bindings(subs) -> dict[str, str]:
+    """{sub: bound brand} for many users at once; unbound subs are left out.
+
+    BatchGetItem, 100 keys a call, because the Users page and the reconcile list
+    every user and a GetItem per user would be the slowest thing either does.
+    """
+    out: dict[str, str] = {}
+    keys = [{"userId": s, "skillName": brands.BINDING_SORT_KEY}
+            for s in dict.fromkeys(s for s in subs if s)]
+    for start in range(0, len(keys), 100):
+        request = {TABLE_NAME: {"Keys": keys[start:start + 100],
+                                "ProjectionExpression": "userId, brand"}}
+        for _attempt in range(5):
+            resp = dynamodb.batch_get_item(RequestItems=request)
+            for item in (resp.get("Responses") or {}).get(TABLE_NAME, []):
+                if item.get("brand"):
+                    out[item["userId"]] = str(item["brand"])
+            request = resp.get("UnprocessedKeys")
+            if not isinstance(request, dict) or not request:
+                break
+            time.sleep(0.1 * (2 ** _attempt))
+        else:
+            logger.warning("brand bindings left unread after retries: %d key(s)",
+                           len((request.get(TABLE_NAME) or {}).get("Keys") or []))
+    return out
+
+
+def _brand_members(brand: str) -> set[str]:
+    """The subs bound to `brand`: every `(<sub>, "__brand__")` row naming it.
+
+    A filtered scan, so it costs the whole table. Only the explicit, admin-driven
+    brand-wide passes (repair, reconcile) call it; a brand SAVE touches no
+    memberships at all, because brand grants reach a token as claims.
+    """
+    from boto3.dynamodb.conditions import Attr
+
+    subs: set[str] = set()
+    kwargs = {
+        "FilterExpression": Attr("skillName").eq(brands.BINDING_SORT_KEY)
+                            & Attr("brand").eq(brand),
+        "ProjectionExpression": "userId",
+    }
+    while True:
+        resp = table.scan(**kwargs)
+        subs.update(i["userId"] for i in resp.get("Items", []) if i.get("userId"))
+        token = resp.get("LastEvaluatedKey")
+        if not token:
+            return subs
+        kwargs["ExclusiveStartKey"] = token
 
 
 # ---------------------------------------------------------------------------
@@ -1545,51 +1843,74 @@ def _resolve_ddb_user_key(user_id: str) -> str:
 # prose: `browser-use` registers browse_web and `code-interpreter` registers
 # execute_python, so every user held both with no admin lever. Stored as one row:
 #   userId = <sub> | skillName = "__skill_policy__" | disabledSkills = [name, ...]
-# and read by the agent AFTER the merge (agent/skill_policy.py). Same route and
-# `?action=` dispatch as the A2A grants, for the same 20 KB resource-policy reason.
+# (or userId = `__brand_<id>__`, a list for every user of that brand) and read by
+# the agent AFTER the merge, brand list UNION user list (agent/skill_policy.py).
+# Same route and `?action=` dispatch as the A2A grants, for the same 20 KB
+# resource-policy reason.
 # ---------------------------------------------------------------------------
 
 _SKILL_POLICY_SK = "__skill_policy__"
 
 
-def get_user_skill_policy(event):
-    """GET /users/{userId}/permissions?action=skills -> {disabledSkills: [...]}."""
-    path_params = event.get("pathParameters") or {}
-    user_id = unquote(path_params.get("userId", ""))
-    if not user_id:
-        return response(400, {"error": "userId is required"})
-    ddb_key = _resolve_ddb_user_key(user_id)
+def _disabled_skills(key: str) -> tuple[list[str], dict]:
+    """The sorted disable list stored at one scope, and the row it came from."""
     item = table.get_item(
-        Key={"userId": ddb_key, "skillName": _SKILL_POLICY_SK}).get("Item") or {}
+        Key={"userId": key, "skillName": _SKILL_POLICY_SK}).get("Item") or {}
     raw = item.get("disabledSkills") or []
     disabled = sorted({str(s) for s in raw}) if isinstance(raw, (set, list, tuple)) else []
-    return response(200, {
-        "userId": user_id,
-        "disabledSkills": disabled,
-        "updatedAt": item.get("updatedAt", ""),
-    })
+    return disabled, item
 
 
-def update_user_skill_policy(event):
-    """PUT /users/{userId}/permissions?action=skills  body: {disabledSkills: [...]}.
+def get_user_skill_policy(event):
+    """GET /users/{scope}/permissions?action=skills -> {disabledSkills: [...]}.
 
-    An empty list deletes the row. Refused for `__global__`: the global scope IS the
-    baseline, so a global disable list would only be a slower way to delete the
-    skill. Keyed the way the agent reads per-user rows (sub), like A2A grants.
+    A brand scope has a list of its own. A user's response also carries their
+    brand's list (`brandDisabledSkills`), because the agent subtracts the UNION of
+    the two (agent/skill_policy.py): a skill the brand disabled stays gone however
+    the user's own list reads, and a page that showed only the user's row would
+    offer a checkbox that cannot give it back.
     """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))
     if not user_id:
         return response(400, {"error": "userId is required"})
-    if user_id == GLOBAL_SCOPE:
-        return response(400, {"error": "a disable list has no meaning for __global__; "
-                                       "delete the global skill instead"})
+    ddb_key = _resolve_ddb_user_key(user_id)
+    disabled, item = _disabled_skills(ddb_key)
+    out = {
+        "userId": user_id,
+        "layer": user_keys.layer(ddb_key),
+        "disabledSkills": disabled,
+        "updatedAt": item.get("updatedAt", ""),
+    }
+    if out["layer"] == "user":
+        brand = _brand_above(ddb_key)
+        out["brand"] = brand
+        out["brandDisabledSkills"] = (
+            _disabled_skills(config_layers.brand_scope(brand))[0] if brand else [])
+    return response(200, out)
+
+
+def update_user_skill_policy(event):
+    """PUT /users/{scope}/permissions?action=skills  body: {disabledSkills: [...]}.
+
+    An empty list deletes the row. Refused for `__global__`: the global scope IS the
+    baseline, so a global disable list would only be a slower way to delete the
+    skill. A brand scope's list disables platform skills for every user of that
+    brand. Keyed the way the agent reads per-user rows (sub), like A2A grants.
+    """
+    path_params = event.get("pathParameters") or {}
+    user_id = unquote(path_params.get("userId", ""))
+    if not user_id:
+        return response(400, {"error": "userId is required"})
     body = json.loads(event.get("body") or "{}")
     raw = body.get("disabledSkills", [])
     if not isinstance(raw, list):
         return response(400, {"error": "disabledSkills must be a list"})
     disabled = sorted({str(s).strip() for s in raw if str(s).strip()})
     ddb_key = _resolve_ddb_user_key(user_id)
+    if ddb_key == GLOBAL_SCOPE:
+        return response(400, {"error": "a disable list has no meaning for __global__; "
+                                       "delete the global skill instead"})
     ts = now_iso()
     if disabled:
         table.put_item(Item={
@@ -1605,14 +1926,28 @@ def update_user_skill_policy(event):
 
 
 def get_user_a2a_permissions(event):
-    """GET /users/{userId}/permissions?action=a2a — return a user's A2A grants
+    """GET /users/{scope}/permissions?action=a2a — return one scope's A2A grants
     plus the full catalog of APPROVED A2A agents so the UI renders in one round
-    trip."""
+    trip.
+
+    Any layer: `__global__`, `__brand_<id>__` or a user. `a2aGrants` is always the
+    scope's OWN row (what a save replaces); the layers above it travel alongside,
+    read-only, so the page can show what the scope inherits: `globalGrants` for a
+    brand or a user, `brand` + `brandGrants` for a user (their bound brand, the
+    one their token's `brand` claim names). `effectiveGrants` is the merge the
+    pre-token trigger and the agent apply (`subagent_policy.effective_grants`):
+    per sub-agent the most specific layer that has the key wins, `[]` = blocked.
+    """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))
     if not user_id:
         return response(400, {"error": "userId is required"})
     ddb_key = _resolve_ddb_user_key(user_id)
+    layer = user_keys.layer(ddb_key)
+    brand = _brand_above(ddb_key) if layer == "user" else config_layers.brand_of_scope(ddb_key)
+    global_grants = subagent_policy.read_intent(table, GLOBAL_SCOPE) if layer != "platform" else {}
+    brand_grants = (subagent_policy.read_intent(table, config_layers.brand_scope(brand))
+                    if layer == "user" and brand else {})
 
     resp = table.get_item(Key={"userId": ddb_key, "skillName": _A2A_PERMS_SK})
     item = resp.get("Item")
@@ -1662,9 +1997,14 @@ def get_user_a2a_permissions(event):
         if stale:
             logger.info("ignoring %d grant(s) for records that no longer exist: %s",
                         len(stale), stale)
+        # The inherited layers get the same filter, silently: they are read-only
+        # here, and their own scope's page reports their stale entries.
+        global_grants = {r: s for r, s in global_grants.items() if r in known}
+        brand_grants = {r: s for r, s in brand_grants.items() if r in known}
 
-    return response(200, {
+    out = {
         "userId": user_id,
+        "layer": layer,
         "a2aGrants": grants,
         "availableAgents": available,
         # Surfaced rather than hidden: the row still holds them, and an admin
@@ -1676,7 +2016,20 @@ def get_user_a2a_permissions(event):
         # console renders it instead of the "no agents" empty state.
         "catalogError": catalog_error,
         "updatedAt": (item or {}).get("updatedAt", ""),
-    })
+    }
+    if layer == "platform":
+        out["effectiveGrants"] = dict(grants)
+    elif layer == "brand":
+        out["brand"] = brand
+        out["globalGrants"] = global_grants
+        out["effectiveGrants"] = subagent_policy.effective_grants(global_grants, grants)
+    else:
+        out["brand"] = brand
+        out["globalGrants"] = global_grants
+        out["brandGrants"] = brand_grants
+        out["effectiveGrants"] = subagent_policy.effective_grants(
+            global_grants, brand_grants, grants)
+    return response(200, out)
 
 
 def update_user_a2a_permissions(event):
@@ -1772,6 +2125,7 @@ def update_user_a2a_permissions(event):
 
     return response(200, {
         "userId": user_id,
+        "layer": user_keys.layer(ddb_key),
         "a2aGrants": grants,
         "updatedAt": ts,
         "groupSync": sync,
@@ -1781,18 +2135,23 @@ def update_user_a2a_permissions(event):
 def _effective_access_lost(ddb_key: str, new_intent: dict) -> bool:
     """Would `new_intent` leave this user able to reach LESS than they can now?
 
-    Compares EFFECTIVE access — global merged with the user's own row, per-user
-    replacing global per sub-agent — not the row alone. A row that gains an entry
-    `{agent: []}` grows, yet the user loses that agent; only the effective view
-    sees it. Global scope always answers False: narrowing the global default has
-    never signed everyone out, and that fan-out is not this function's to add.
+    Compares EFFECTIVE access — global, then the user's brand, then the user's own
+    row, the more specific layer replacing per sub-agent — not the row alone. A row
+    that gains an entry `{agent: []}` grows, yet the user loses that agent; only the
+    effective view sees it, and only with the brand layer in it: a user blocking a
+    sub-agent that ONLY their brand grants loses it too. A scope (platform or
+    brand) always answers False: narrowing a default has never signed a whole
+    population out, and that fan-out is not this function's to add.
     """
     if user_keys.is_scope(ddb_key):
         return False
     global_intent = subagent_policy.read_intent(table, GLOBAL_SCOPE)
+    brand = _brand_above(ddb_key)
+    brand_intent = (subagent_policy.read_intent(table, config_layers.brand_scope(brand))
+                    if brand else {})
     before = subagent_policy.effective_grants(
-        global_intent, subagent_policy.read_intent(table, ddb_key))
-    after = subagent_policy.effective_grants(global_intent, new_intent)
+        global_intent, brand_intent, subagent_policy.read_intent(table, ddb_key))
+    after = subagent_policy.effective_grants(global_intent, brand_intent, new_intent)
     return any(set(skills) - set(after.get(rid, []))
                for rid, skills in before.items())
 
@@ -1815,8 +2174,10 @@ def _affected_users(user_id: str,
     A per-user change affects one user. A change to `__global__` affects **every**
     user, because global grants are inherited by anyone without an override — which
     is also why narrowing the global default can sign everyone out. A brand scope
-    (`__brand_<id>__`) affects nobody's memberships yet: brand-level grants are a
-    later phase, and nothing materialises them.
+    (`__brand_<id>__`) affects the users BOUND to that brand (brands.py), the ones
+    whose token carries it as their `brand` claim. Like global grants, a brand's
+    are claim-injected and never materialised, so a brand SAVE walks none of them
+    (see `_materialise_a2a_grants`); the brand-wide repair and reconcile do.
 
     **Two identifiers, and they are not interchangeable.** Cognito's admin APIs take
     the `Username` — a generated UUID for a native user, `<provider>_<id>` for a
@@ -1834,13 +2195,19 @@ def _affected_users(user_id: str,
     either, because it computed `wanted` the same wrong way — so the safety net
     shared the blind spot with the thing it was meant to catch.
     """
-    if user_id != "__global__":
-        if user_keys.is_scope(user_id):
-            return []
+    key = resolved.key if resolved else user_id
+    brand = config_layers.brand_of_scope(key)
+    if key != GLOBAL_SCOPE and not brand:
         # The caller's identifier may be an email, a username or a sub; resolve it
         # to both halves (see above) unless the caller already did.
         r = resolved or _resolve_user(user_id)
         return [(r.username or r.key, r.key)]
+    # The brand's members by sub; their usernames come from the one pool listing
+    # below, the same walk the global case makes. A bound sub Cognito no longer has
+    # is skipped: there is no user left to hold a membership.
+    members = _brand_members(brand) if brand else None
+    if members is not None and not members:
+        return []
     users: list[tuple[str, str]] = []
     params = {"UserPoolId": COGNITO_USER_POOL_ID, "Limit": 60}
     while True:
@@ -1854,11 +2221,31 @@ def _affected_users(user_id: str,
                  if a["Name"] == "sub"), "")
             # Falls back to the username when a listing somehow lacks the sub
             # (for a native user in this pool the two are the same value).
+            if members is not None and (sub or username) not in members:
+                continue
             users.append((username, sub or username))
         token = resp.get("PaginationToken")
         if not token:
             return users
         params["PaginationToken"] = token
+
+
+def _claim_brands(ddb_key: str) -> list[str]:
+    """The brands whose grant intent a save at `ddb_key` must have groups for.
+
+    A brand scope: itself. A user: their bound brand, whose grants their claim
+    carries. The platform: every brand in the registry, so a global save (or the
+    global repair) leaves the whole claim side backed by groups. A registry failure
+    there is logged, not raised: each brand's own save ensures its groups as well.
+    """
+    if ddb_key == GLOBAL_SCOPE:
+        try:
+            return sorted(b for b in brands.registry(table) if config_layers.valid_brand_id(b))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("brand registry unreadable; brand groups not ensured: %s", exc)
+            return []
+    brand = _brand_above(ddb_key)
+    return [brand] if brand else []
 
 
 def _materialise_a2a_grants(user_id: str, ddb_key: str, catalog: dict,
@@ -1917,7 +2304,11 @@ def _materialise_a2a_grants(user_id: str, ddb_key: str, catalog: dict,
         # intent as the target, a leftover global membership is `extra` and gets
         # dropped. An admin action, not a migration script — and deliberately not
         # something a routine save does.
-        affected = ([] if user_id == GLOBAL_SCOPE and not fan_out_global
+        #
+        # A brand scope is the same: its grants are claim-injected for the brand's
+        # users, so a brand save touches no membership, and the repair walks the
+        # brand's bound users (`_affected_users`).
+        affected = ([] if user_keys.is_scope(ddb_key) and not fan_out_global
                     else _affected_users(user_id, resolved=resolved))
 
         # Create every group ONCE before touching memberships. Groups are shared, so
@@ -1928,9 +2319,12 @@ def _materialise_a2a_grants(user_id: str, ddb_key: str, catalog: dict,
         # Every group the CLAIM could name has to exist too, not just the ones a
         # membership will reference: a sub-agent authorizer matches a group NAME, and
         # `cognito:groups` carrying a name no group backs is a normal state now. So
-        # the union covers global intent as well, even though global is never
-        # materialised.
+        # the union covers global intent and the brand intent the claim draws on,
+        # even though neither is ever materialised.
         wanted_any: set = subagent_policy.wanted_groups(global_intent, names)
+        for brand in _claim_brands(ddb_key):
+            wanted_any |= subagent_policy.wanted_groups(
+                subagent_policy.read_intent(table, config_layers.brand_scope(brand)), names)
         for _username, intent_key in affected:
             per_user = ({} if intent_key == "__global__"
                         else subagent_policy.read_intent(table, intent_key))
@@ -2401,8 +2795,19 @@ def reconcile_a2a_grants(event):
     """GET /users/{userId}/permissions?action=a2a-reconcile — intent vs reality.
 
     Read-only. Compares what DDB says each user should hold against the `a2a-`
-    groups they actually hold, for every user when called on `__global__`. A one-way
+    groups they actually hold: every user when called on `__global__`, the users
+    bound to a brand when called on `__brand_<id>__`, one user otherwise. A one-way
     materialisation drifts, and a sync with no way to see the drift is not a sync.
+
+    Per user, beside the membership diff: `brand` (their binding) and
+    `claimInjected`, the groups their token carries with no membership behind them
+    — what effective(global, their brand, them) grants beyond their own
+    materialised intent. Per skill, as memberships are; the pre-token trigger may
+    compress a fully granted card to `a2a-<card>.*` in the claim itself.
+    Top level, `claimInjectedGroups` is what the layers ABOVE the user inject (the
+    platform's; for a brand or a user, platform merged with that brand) and
+    `claimInjectedByBrand` the same per brand seen, so the platform-wide view can
+    show that brands differ.
     """
     if not COGNITO_USER_POOL_ID:
         return response(500, {"error": "COGNITO_USER_POOL_ID not configured"})
@@ -2422,18 +2827,41 @@ def reconcile_a2a_grants(event):
 
     names = _record_card_names(catalog)
     global_intent = subagent_policy.read_intent(table, "__global__")
+    brand_intents: dict[str, dict] = {}
+
+    def _brand_intent(brand: str) -> dict:
+        if brand not in brand_intents:
+            brand_intents[brand] = (
+                subagent_policy.read_intent(table, config_layers.brand_scope(brand))
+                if config_layers.valid_brand_id(brand) else {})
+        return brand_intents[brand]
+
+    def _claim(brand: str, per_user: dict) -> set:
+        return subagent_policy.wanted_groups(subagent_policy.effective_grants(
+            global_intent, _brand_intent(brand) if brand else {}, per_user), names)
+
+    affected = _affected_users(user_id, resolved=resolved)
+    scope_key = resolved.key if resolved else GLOBAL_SCOPE
+    scope_brand = _brand_above(scope_key)
+    if config_layers.is_brand_scope(scope_key):
+        user_brands = {sub: scope_brand for _u, sub in affected}
+    elif scope_key == GLOBAL_SCOPE:
+        user_brands = _brand_bindings(sub for _u, sub in affected)
+    else:
+        user_brands = {scope_key: scope_brand}
+
     # What the CLAIM adds on top of memberships, reported so an admin can tell the
-    # two apart. A globally granted group appears in a user's token and in no
-    # membership, which is correct and is NOT drift — but `AdminListGroupsForUser`
-    # cannot show it, so a page that only rendered memberships would look like every
-    # user had lost their global grants.
-    claim_injected = sorted(subagent_policy.wanted_groups(global_intent, names))
+    # two apart. A globally (or brand-) granted group appears in a user's token and
+    # in no membership, which is correct and is NOT drift — but
+    # `AdminListGroupsForUser` cannot show it, so a page that only rendered
+    # memberships would look like every user had lost their inherited grants.
+    claim_injected = sorted(_claim(scope_brand, {}))
     out = []
     # Same two identifiers as the write path, for the same reason. When this read
     # the override under the Cognito UUID it reported every user as in sync while
     # their saved intent said otherwise — a reconcile that cannot see the drift the
     # sync creates is worse than no reconcile, because it certifies the drift.
-    for username, intent_key in _affected_users(user_id, resolved=resolved):
+    for username, intent_key in affected:
         # PER-USER intent only, matching what materialisation now writes. Comparing
         # against the merged set would report every user as missing every global
         # group forever, and the repair would then write back the million
@@ -2441,18 +2869,27 @@ def reconcile_a2a_grants(event):
         per_user = ({} if intent_key == "__global__"
                     else subagent_policy.read_intent(table, intent_key))
         wanted = subagent_policy.wanted_groups(per_user, names)
+        brand = user_brands.get(intent_key, "")
         try:
-            out.append(subagent_policy.diff_user(
-                cognito_client, COGNITO_USER_POOL_ID, username, wanted))
+            row = subagent_policy.diff_user(
+                cognito_client, COGNITO_USER_POOL_ID, username, wanted)
         except Exception as exc:  # noqa: BLE001
-            out.append({"username": username, "error": str(exc), "inSync": False})
+            row = {"username": username, "error": str(exc), "inSync": False}
+        row["brand"] = brand
+        row["claimInjected"] = sorted(_claim(brand, per_user) - wanted)
+        out.append(row)
 
     return response(200, {
         "ok": True,
+        "layer": user_keys.layer(scope_key),
+        "brand": scope_brand,
         "users": out,
         "outOfSync": [u["username"] for u in out if not u.get("inSync")],
-        # Held by every user through the token, backed by no membership.
+        # Held through the token by every user below this scope who does not
+        # override it, backed by no membership.
         "claimInjectedGroups": claim_injected,
+        "claimInjectedByBrand": {
+            b: sorted(_claim(b, {})) for b in sorted(set(user_brands.values()) - {""})},
     })
 
 
@@ -2475,6 +2912,7 @@ def repair_a2a_grants(event):
     # cleanup of global memberships written before the pre-token trigger existed.
     # At a million users this is an hours-long job against a 25 RPS quota — see the
     # scaling note in shared/subagent_policy.py — so it stays an explicit action.
+    # On a brand scope the same pass walks that brand's bound users only.
     return response(200, _materialise_a2a_grants(
         user_id, resolved.key, catalog, fan_out_global=True,
         resolved=None if user_id == GLOBAL_SCOPE else resolved))
@@ -2483,8 +2921,11 @@ def repair_a2a_grants(event):
 def list_a2a_grants_for_record(event):
     """GET /registry/records?action=a2a-grants&recordId=X — reverse lookup.
 
-    Returns every user who has this recordId in their __a2a_permissions__ row,
-    plus the skills they were granted, for the Integration Registry read view.
+    Returns every scope that has this recordId in its __a2a_permissions__ row,
+    plus the skills it granted, for the Integration Registry read view. Each row
+    says which layer it is (`scope`: platform, brand or user; `brand` on a brand
+    row), because a brand's row is a grant to every user of that brand, and listing
+    `__brand_aws-b__` as if it were one person understates who holds the agent.
     """
     qs = event.get("queryStringParameters") or {}
     record_id = qs.get("recordId", "")
@@ -2507,11 +2948,18 @@ def list_a2a_grants_for_record(event):
                         skills = sorted(str(s) for s in skills)
                     else:
                         skills = []
-                    grants.append({
-                        "userId": item.get("userId", ""),
+                    key = item.get("userId", "")
+                    if not (user_keys.is_scope(key) or config_layers.is_user_key(key)):
+                        continue  # a reserved key no reader merges: grants nobody
+                    row = {
+                        "userId": key,
+                        "scope": user_keys.layer(key),
                         "skillIds": skills,
                         "updatedAt": item.get("updatedAt", ""),
-                    })
+                    }
+                    if row["scope"] == "brand":
+                        row["brand"] = config_layers.brand_of_scope(key)
+                    grants.append(row)
             token = resp.get("LastEvaluatedKey")
             if not token:
                 break
@@ -2744,196 +3192,89 @@ def ensure_gateway_policy_engine(policy_engine_arn, gateway_id=None, region=None
     logger.info(f"Associated policy engine {policy_engine_arn} (ENFORCE) with gateway {gateway_id}")
 
 
-def build_cedar_statement(tool_name, user_ids):
-    """Build a Cedar permit statement for a tool with per-user access control.
+def _tool_entry(tool_name):
+    """The tool's gateway_catalog row, or None when no gateway exposes it.
 
-    Uses the permit model with default-deny:
-      - If any user has the tool enabled → create a permit policy with principal.id checks
-      - If no users have the tool → no permit → default-deny blocks the tool
-
-    Requires gateway with authorizerType: CUSTOM_JWT so that principal.id
-    is available during policy evaluation.
-
-    `user_ids` must be Cognito **subs**, not emails. `principal.id` carries the
-    token's `sub`; the Admin Console keys these rows on `user.sub` for exactly this
-    reason. Measured on a live gateway: the identical statement written with an
-    email is ACTIVE and matches nobody, so the tool vanishes from `tools/list` and
-    the grant reads as a successful save that silently denies.
-
-    The `principal is ...` guard is load-bearing rather than defensive. Without it
-    the policy does not merely fail to match — it fails to ATTACH, with
-    `attribute 'id' on entity type 'AgentCore::UnauthenticatedUser' not found`,
-    leaving the policy UPDATE_FAILED while CreatePolicy/UpdatePolicy returned 200.
-
-    Cedar schema (discovered via StartPolicyGeneration):
-      action == AgentCore::Action::"{TargetName}___{toolName}"
-      resource == AgentCore::Gateway::"{gatewayArn}"
-      principal.id for user identity (from JWT)
-
-    Returns (statement, entry) where `entry` is the tool's gateway_catalog row —
-    the caller needs it to write the policy to the engine in the tool's OWN
-    region. Returning the region alongside the statement rather than looking it up
-    again is deliberate: the two lookups could disagree, and the failure mode is a
-    valid-looking policy in the wrong region's engine, which permits nothing.
+    The Cedar action is `{TargetName}___{toolName}` (discovered via
+    StartPolicyGeneration) and the resource is the tool's gateway, so both come
+    from the catalog row. A tool registered after this container warmed up is
+    absent from the cached catalog, and the old fallback to the bare tool name
+    produced a policy that permits nothing while reporting success, so a miss
+    re-reads the targets once. A miss while a gateway could not be read RAISES:
+    then "no gateway exposes it" is not known, and skipping the tool would answer
+    200 over a policy that was never rewritten.
     """
     entry = gateway_catalog.entry_for(tool_name, s3_client)
-    if entry is None:
-        # Re-read the targets once: a tool registered after this container warmed
-        # up is absent from the cached map, and the old fallback to the bare tool
-        # name produced a policy that permits nothing while reporting success.
-        entry = gateway_catalog.entry_for(tool_name, s3_client, refresh=True)
-    if entry is None:
-        # Still unknown — the tool is not on any Gateway target. Refuse rather
-        # than writing a policy whose action the Gateway will never emit.
-        raise ValueError(
-            f"tool '{tool_name}' is not exposed by any gateway target, so no "
-            f"Cedar action name exists for it; refusing to write a policy that "
-            f"would silently permit nothing"
-        )
-    action_name = entry["actionName"]
-    gateway_arn = gateway_catalog.gateway_arn(entry["gatewayId"], entry["region"])
+    if entry is not None:
+        return entry
+    catalog, errors = gateway_catalog.catalog(s3_client, refresh=True)
+    entry = next((e for e in catalog if e["name"] == tool_name), None)
+    if entry is None and errors:
+        raise RuntimeError(
+            f"tool '{tool_name}' is on no gateway that could be read, so its Cedar "
+            f"action is unknown: {'; '.join(errors)}")
+    return entry
 
-    if not user_ids:
-        return "", entry  # No permit → default-deny blocks this tool
 
-    conditions = " || ".join(
-        f'(principal.id) == "{uid}"' for uid in sorted(user_ids)
+def _tool_target(tool_name, engines):
+    """Where `tool_name`'s policies live (tool_grants.Target), or None for a tool
+    no gateway exposes.
+
+    The tool's own gateway decides which region's engine the policies go to. Web
+    search lives on a gateway in us-east-1, and a policy written to the us-west-2
+    engine for it would be ACTIVE, valid and completely inert. The gateway is
+    resolved BEFORE an engine is provisioned, so a tool that cannot be governed
+    leaves no engine behind. `engines` memoises (engine id) per region and gateway
+    for one rebuild.
+    """
+    entry = _tool_entry(tool_name)
+    if entry is None:
+        return None
+    region, gateway_id = entry["region"], entry["gatewayId"]
+    if (region, gateway_id) not in engines:
+        engine_id, engine_arn = ensure_policy_engine(region)
+        ensure_gateway_policy_engine(engine_arn, gateway_id, region)
+        engines[(region, gateway_id)] = engine_id
+    return tool_grants.Target(
+        tool=tool_name,
+        action_name=entry["actionName"],
+        gateway_arn=gateway_catalog.gateway_arn(gateway_id, region),
+        engine_id=engines[(region, gateway_id)],
+        control=gateway_catalog.control(region),
+        region=region,
     )
-    return (
-        f'permit(\n'
-        f'  principal,\n'
-        f'  action == AgentCore::Action::"{action_name}",\n'
-        f'  resource == AgentCore::Gateway::"{gateway_arn}"\n'
-        f') when {{\n'
-        f'  ((principal is AgentCore::OAuthUser) || (principal is AgentCore::IamEntity)) &&\n'
-        f'  ({conditions})\n'
-        f'}};'
-    ), entry
 
 
-def _wait_for_policy_settled(engine_id, policy_id, timeout=30, region=None):
-    """Block until a policy leaves CREATING/UPDATING. Returns its final status.
+def rebuild_tool_policies(changed):
+    """Rewrite the permit and/or forbid of each tool in `changed` ({tool: kinds})
+    from every layer's rows. Returns failures [{tool, policy, status, reason}].
 
-    UpdatePolicy and DeletePolicy both reject with ConflictException ("Policy
-    cannot be updated while it is in UPDATING status") while a previous edit is
-    still settling, and an update takes a few seconds to land. Two permission
-    saves in quick succession — or one save that touches several tools — would
-    otherwise have the second one fail, leaving DynamoDB saying the user has the
-    tool while Cedar still denies it.
+    A tool no gateway exposes is skipped: it has no Cedar action, so there is
+    nothing to write (the save path refuses to ADD one). Everything else goes
+    through tool_grants.rebuild, which the deploy back-fill and the layer
+    migration use too.
     """
-    deadline = time.time() + timeout
-    status = ""
-    control = gateway_catalog.control(region or REGION)
-    while time.time() < deadline:
+    if not changed:
+        return []
+    rows = tool_grants.scan_rows(table)
+    engines: dict = {}
+    targets, failures = [], []
+    for tool, kinds in sorted(changed.items()):
         try:
-            status = control.get_policy(
-                policyEngineId=engine_id, policyId=policy_id).get("status", "")
-        except Exception as e:
-            logger.warning(f"Could not read policy {policy_id} status: {e}")
-            return status
-        if status not in ("CREATING", "UPDATING"):
-            return status
-        time.sleep(2)
-    logger.warning(f"Policy {policy_id} still {status} after {timeout}s")
-    return status
-
-
-def rebuild_tool_policy(tool_name):
-    """Scan DynamoDB for all users with this tool and create/update/delete the Cedar policy.
-
-    The tool's own gateway decides which region's policy engine the policy is
-    written to. Web search lives on a gateway in us-east-1, and a policy written
-    to the us-west-2 engine for it would be ACTIVE, valid and completely inert.
-    """
-    # Resolve the gateway BEFORE provisioning an engine: `build_cedar_statement`
-    # raises for a tool no gateway exposes, and provisioning an engine first would
-    # leave a resource behind for a tool that cannot be governed.
-    cedar_stmt, entry = build_cedar_statement(tool_name, _tool_user_ids(tool_name))
-    region = entry["region"]
-    engine_id, engine_arn = ensure_policy_engine(region)
-    ensure_gateway_policy_engine(engine_arn, entry["gatewayId"], region)
-    control = gateway_catalog.control(region)
-
-    user_ids = _tool_user_ids(tool_name)
-
-    # Look up existing policy for this tool in DynamoDB
-    policy_record = table.get_item(
-        Key={"userId": "__system__", "skillName": f"__tool_policy_{tool_name}__"}
-    ).get("Item")
-    existing_policy_id = policy_record.get("policyId") if policy_record else None
-
-    policy_name = f"ToolPolicy_{tool_name.replace('-', '_')}"
-
-    if not cedar_stmt:
-        # No users have this tool → delete the permit policy (default-deny blocks it)
-        if existing_policy_id:
-            try:
-                _wait_for_policy_settled(engine_id, existing_policy_id, region=region)
-                control.delete_policy(
-                    policyEngineId=engine_id, policyId=existing_policy_id)
-            except Exception as e:
-                logger.warning(f"Failed to delete policy {existing_policy_id}: {e}")
-            table.delete_item(
-                Key={"userId": "__system__", "skillName": f"__tool_policy_{tool_name}__"})
-            logger.info(f"Deleted permit policy for tool '{tool_name}' (no authorized users)")
-        return
-
-    if existing_policy_id:
-        # A policy still settling from a previous edit rejects the update with
-        # ConflictException, which would leave DynamoDB and Cedar disagreeing
-        # about who may call this tool.
-        _wait_for_policy_settled(engine_id, existing_policy_id, region=region)
-        control.update_policy(
-            policyEngineId=engine_id,
-            policyId=existing_policy_id,
-            definition={"cedar": {"statement": cedar_stmt}},
-            validationMode="IGNORE_ALL_FINDINGS",
-        )
-        logger.info(f"Updated policy {existing_policy_id} for tool '{tool_name}' "
-                    f"with {len(user_ids)} users in {region}")
-    else:
-        # Create new policy
-        create_resp = control.create_policy(
-            policyEngineId=engine_id,
-            name=policy_name,
-            definition={"cedar": {"statement": cedar_stmt}},
-            description=f"Controls access to the {tool_name} tool",
-            validationMode="IGNORE_ALL_FINDINGS",
-        )
-        new_policy_id = create_resp["policyId"]
-        table.put_item(Item={
-            "userId": "__system__",
-            "skillName": f"__tool_policy_{tool_name}__",
-            "policyId": new_policy_id,
-            "policyName": policy_name,
-            # Which engine holds it, so a later delete does not have to re-derive
-            # the region from a catalog that may have changed under it.
-            "region": region,
-            "updatedAt": now_iso(),
-        })
-        logger.info(f"Created policy {new_policy_id} for tool '{tool_name}' "
-                    f"with {len(user_ids)} users in {region}")
-
-
-def _tool_user_ids(tool_name):
-    """Every user whose stored permissions include this tool."""
-    user_ids = []
-    scan_params = {
-        "FilterExpression": "skillName = :sk",
-        "ExpressionAttributeValues": {":sk": "__permissions__"},
-    }
-    while True:
-        resp = table.scan(**scan_params)
-        for item in resp.get("Items", []):
-            allowed = item.get("allowedTools", [])
-            if isinstance(allowed, set):
-                allowed = list(allowed)
-            if tool_name in allowed:
-                user_ids.append(item["userId"])
-        if "LastEvaluatedKey" not in resp:
-            break
-        scan_params["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
-    return user_ids
+            target = _tool_target(tool, engines)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("cannot resolve where tool '%s' is governed: %s", tool, exc)
+            failures.extend({"tool": tool, "policy": tool_grants.policy_name(tool, kind),
+                             "status": tool_grants.ERROR, "reason": str(exc)}
+                            for kind in sorted(kinds))
+            continue
+        if target is None:
+            logger.info("tool '%s' is on no gateway; nothing in Cedar to rebuild", tool)
+            continue
+        targets.append((target, kinds))
+    failures.extend(tool_grants.rebuild(
+        table, targets, rows, now=now_iso(), timeout=_POLICY_SETTLE_SECONDS))
+    return failures
 
 
 # ---------------------------------------------------------------------------
@@ -5146,6 +5487,9 @@ def _dispatch(event, context):
         except Exception as e:  # noqa: BLE001
             logger.exception("Dashboard handler error")
             return response(500, {"error": type(e).__name__, "message": str(e)})
+
+    if resource == "/brands" and method == "GET":
+        return list_brands(event)
 
     # User & tool permission routes
     if resource == "/users" and method == "GET":

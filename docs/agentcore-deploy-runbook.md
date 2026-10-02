@@ -62,7 +62,7 @@
 > ```
 >
 > 它把仓库里的共享代码(`a2a-agent-registry/common/`、`shared/memory_actor.py`、
-> `shared/agent_registry.py`)和两个包的 `demo-config.json`(来自 `cdk-outputs.json` +
+> `shared/config_layers.py`、`shared/agent_registry.py`)和两个包的 `demo-config.json`(来自 `cdk-outputs.json` +
 > `agentcore-state.json`)重新拷进包里。**demo 专属代码(`main.py`、`register_record.py`、
 > `publish_skill.py` 等)只存在于包里**:目录不存在时脚本会直接退出并提示先解开
 > `logs/agentcore-deploy-demo.tar.gz`,缺文件时拒绝写出。
@@ -120,6 +120,27 @@ python publish_skill.py --list      # 列出 registry 里所有 SKILL 记录(任
 **不要**在 `.agentcore-project/voice-workdir/` 里跑 `agentcore deploy`: 新版 CLI 把那个项目改写成了
 `harnesses`, 在那里 deploy 不会更新语音 runtime, 还可能把它删掉。三条 restore 任何一条回读不到
 CUSTOM_JWT 都会非零退出 —— 这时 chatbot 每一轮都会被拒, 别开始演示。
+
+**2026-10-02 那一轮改动(配置分三层 + token 里折叠成 `a2a-<card>.*`)的部署顺序不能反:**
+
+```bash
+# 在仓库根目录执行
+# 1. 先部署读 claim 的一方, 它们要先认得 a2a-<card>.*
+./venv/bin/python a2a-agent-registry/deploy.py --skip registry   # 8 个子 Agent; 跳过 registry 步骤, 它会把卡的 url 改回 runtime 并把 APPROVED 打回待审批
+#    主 Agent: 上面那 5 条(sync-agent-code + agentcore deploy + 3 条 restore)
+# 2. 再部署 CDK: pre-token(三层 + 折叠)、admin API(三层 + GET /brands)、user-init(不再写工具授权)、控制台品牌页
+bash scripts/02-build-frontends.sh && bash scripts/04-cdk-deploy.sh
+# 3. admin API 上线之后再迁移工具授权: 先看报告, 确认没有人的权限会变, 再写
+./venv/bin/python scripts/migrate-tool-grants-to-layers.py            # 只出报告(--verbose 列出每个用户)
+./venv/bin/python scripts/migrate-tool-grants-to-layers.py --apply
+```
+
+顺序反了会怎样: pre-token 先上线, 被授了某个子 Agent **全部** skill 的用户, token 里就只剩 `a2a-<card>` 和
+`a2a-<card>.*`, 还没更新的容器按字面比对 skill, 一个也认不出, 把他们全拒掉; 旧编排器也不会给他们注册
+`a2a_*` 工具。之前照本手册部署过 demo agent 的, 第 1 步也要先跑 `scripts/export-deploy-demo.py` 刷新代码包
+(包里的 `common/` 要带上展开 `.*` 的那版), 再重跑 Flow A 的 `deploy_runtime.py`。迁移必须等新 admin API 上线: 旧的 admin API(每次保存)和旧的 user-init(每次注册)都只按用户行重建
+工具策略, 会把刚写好的品牌 permit 和屏蔽一起抹掉。迁移脚本做什么、为什么不改变任何人的权限, 见
+[管理员手册 §4.1](admin_manual_管理员使用手册.md#41-cedar--policy-engine-enforce-模式)。
 
 下文用到的 `$ID_TOKEN` 是**管理员**的 idToken。管理员密码由 Secrets Manager 生成
 (`smarthome/admin-password`), 不在 `cdk-outputs.json` 里; 用仓库里的 helper 取 token, 密码不会经过
@@ -199,7 +220,8 @@ python deploy_runtime.py
 ```
 门口 (Runtime authorizer)  CONTAINS_ANY ["a2a-air-quality-agent"]
                            ← 一个 group, agent 生命周期内不变。没授权的连容器都进不去
-容器内 (common/server.py)  从同一个已验签 claim 读 a2a-air-quality-agent.<skill>
+容器内 (common/server.py)  从同一个已验签 claim 读 a2a-air-quality-agent.<skill>,
+                           或 a2a-air-quality-agent.*(两个 skill 都授了时, token 里折叠成这一个)
                            ← 推出"授了哪几个 skill"
 ```
 
@@ -266,7 +288,9 @@ curl -s -H "Authorization: $ID_TOKEN" \
 
 **这不只是报告 —— 它是审批门。** `open` / `closed` 两类不合规的 AGENT 记录批不过去
 (审批返回 409 并附上 finding 和要跑的命令), `info` 放行只报告; 平台管理员可以
-`?force=true` 强批并在 `statusReason` 留痕。严重度表与 `info` 为什么不拦, 见接入契约
+`?force=true` 强批并在 `statusReason` 留痕。2026-10-02 起, authorizer 列 per-skill group 而不是门口 group
+(`claim-skill-groups-only`)从 `info` 升为 `closed`: 授了全部 skill 的用户 token 里只有 `.*`, 会在门口被拒。
+严重度表与 `info` 为什么不拦, 见接入契约
 [§5 审批门](a2a-agent-onboarding.md#5-系统怎么检查你--而且这是审批门)。
 
 **加 skill 之后不再需要重跑这一步**(见 A2)。改卡名才需要。
@@ -279,6 +303,8 @@ Admin Console 的 **「平台契约」** 按钮复制 manifest,而不是手抄�
 **构建 → 子 Agent 策略**(`#/subAgentPolicy`)→ **范围**选用户(或「全局默认(所有用户)」)→
 展开 `air-quality-agent` → 勾 `ventilation_plan` → **保存授权**。
 (2026-08-12 起 A2A 授权从「工具策略 → 管理权限」里搬出来成了独立页面。)
+要给**一个品牌的所有用户**授权, 在 **构建 → 品牌 → 子 Agent** 里对 `air-quality-agent` 选「允许」并勾 skill;
+用户页的有效权限预览会显示 平台 → 品牌 → 用户 三层合并后的结果。
 
 后台做两件事: DynamoDB 里写 `a2aGrants`(按 recordId 存), 并落成**两个** Cognito
 group(不存在会自动建):
@@ -295,9 +321,9 @@ aws cognito-idp admin-list-groups-for-user --region us-west-2 \
   --user-pool-id us-west-2_HwYYt6qLz --username <邮箱> --query 'Groups[].GroupName'
 ```
 
-**2026-08-15 起, 全局授权不再落 membership。** 勾在 `__global__` 那一栏的授权由
-pre-token-generation trigger 在**发 token 时注入 `cognito:groups`**, 所以上面那条
-`admin-list-groups-for-user` **看不到它** —— 这是正常状态, 不是漂移。原因是 Cognito 的
+**2026-08-15 起, 全局授权不再落 membership; 2026-10-02 起品牌授权也一样。** 勾在 `__global__`
+或品牌那一层的授权由 pre-token-generation trigger 在**发 token 时注入 `cognito:groups`**(按 平台 → 该用户的
+品牌 → 用户 三层算), 所以上面那条 `admin-list-groups-for-user` **看不到它** —— 这是正常状态, 不是漂移。原因是 Cognito 的
 `AdminAddUserToGroup` 属于 `UserUpdate` 类别, 25 RPS 且不可调, 每次改 membership 还计一次
 MAU; "所有人都有"这件事写成一百万条 membership 是把一个常量写了一百万遍。**per-user
 授权仍然是真实 membership**(它是少数派, 而且需要立即强制登出的能力)。
@@ -316,6 +342,10 @@ p = tok.split(".")[1]; p += "=" * (-len(p) % 4)
 print(sorted(json.loads(base64.urlsafe_b64decode(p)).get("cognito:groups") or []))
 EOF
 ```
+
+两个 skill 都授了时, claim 里看到的是 `a2a-air-quality-agent` + `a2a-air-quality-agent.*`, 而不是两个
+per-skill group —— trigger 把全授权的子 Agent 折叠成一个通配 group 来省 token 体积, 成员关系仍按 skill 存。
+容器和编排器都会把 `.*` 展开成这张卡上的全部 skill。
 
 **授权在下次登录 / 新会话才生效** —— grant 在 token 的 claim 里, 手上那个旧 token
 里没有。演示时一定要重新登录, 否则会看起来像授权没生效。
@@ -587,7 +617,9 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 | 子 Agent 启动即崩(ImportError) | `pyproject.toml` 少了代码 import 的依赖 | 依赖清单要覆盖所有 import(`python-jose`, `mcp` 等) |
 | 注册好了、控制台显示 `approved`, 但**谁都调不到** | authorizer 的 pool / audience 不是本部署的 | A2A Agents 页看 `Authorizer` 列(`Callers refused`), 用 `a2a-authorizer-contract.py` 打印应有配置 |
 | 注册好了, 但**没授权的人也能调** | authorizer 没配 `customClaims`, 授权层等于不存在 | 同上, `Authorizer` 列会显示 `Too permissive`(红) |
-| 全局授权在 `admin-list-groups-for-user` 里看不到 | 2026-08-15 起全局授权由 token trigger 注入 claim, 不落 membership | 正常状态; 解 idToken 看 `cognito:groups`, 或看控制台 reconcile 页的 claim-injected 一行 |
+| 全局或品牌授权在 `admin-list-groups-for-user` 里看不到 | 2026-08-15 起全局授权、2026-10-02 起品牌授权由 token trigger 注入 claim, 不落 membership | 正常状态; 解 idToken 看 `cognito:groups`, 或看控制台 reconcile 页的 claim-injected 一行(每个用户还列出所属品牌) |
+| 授了某个子 Agent **全部** skill 的用户被拒(门口 401, 或进门后 "no skill grant"), 只授部分 skill 的人正常 | token 里是 `a2a-<card>.*`, 而 authorizer 还在列 per-skill group(门口拒), 或容器 / 编排器是认得 `.*` 之前的版本(容器拒、编排器不注册工具)—— 多半是 §0 那轮改动的部署顺序反了 | A2A Agents 页看 `Authorizer` 列(`claim-skill-groups-only` 现在是 `closed`), 用 `a2a-authorizer-contract.py` 改成门口 group; 重新部署子 Agent / 主 Agent |
+| pre-token 日志里出现 `TOKEN SIZE: cognito:groups ... bytes` | claim 超过 1,024 字节(多半是大量按 skill 的部分授权); 语音客户端拒收 base64url 后超过 4096 字符的 token, 最先坏的是语音 | 改成按整个子 Agent 授权(全授权会折叠成一个 `.*`); trigger 只告警, 不会删组 |
 | `deprecate` 之后想恢复, 一切操作都被拒 | `DEPRECATED` 是终态(记录仍以 `DEPRECATED` 列出, 但无法再变更状态; 要清掉用 `delete_registry_record`) | 只能重建记录 → 新 recordId → 把授权逐条迁过去。临时停用请用 `reject` |
 | Skill ERP 提交了, 「Registry 动态」面板 30 秒后还是空的 | 规则没匹配(看 `list-rules`), 或 admin Lambda 的 `REGISTRY_ID` 是 PLACEHOLDER 导致事件被当作"别的 registry"丢弃(日志 `ignored registry`), 或面板显示的是黄色"读取失败"而不是空 | 按上一节三步查; 面板把"读不到"和"没有事件"分开显示, 先看是哪一种 |
 | 一次 `cdk deploy` 之后 sweep 报 `registryId failed to satisfy constraint` | admin Lambda 的 `REGISTRY_ID` 被重置成 PLACEHOLDER(**改了 CDK 声明的 environment 才会触发**, 只改代码不会) | 按名字合并恢复环境变量, 再跑 `scripts/check-registry-wiring.py` 确认 exit 0。完整核对步骤见[管理员手册 §11.8](admin_manual_管理员使用手册.md#11-其他重要事项) |

@@ -40,7 +40,8 @@ def _patched(agent_mod, monkeypatch):
     seen = {}
 
     def _fake(prompt, session_id=None, actor_id=None, auth_header=None,
-              headers=None, on_event=None, json_output=False, user_key=None):
+              headers=None, on_event=None, json_output=False, user_key=None,
+              brand=None):
         seen["json_output"] = json_output
         return "{}"
 
@@ -95,7 +96,8 @@ def test_json_mode_composes_with_streaming(agent_mod, monkeypatch):
     seen = {}
 
     def _fake(prompt, session_id=None, actor_id=None, auth_header=None,
-              headers=None, on_event=None, json_output=False, user_key=None):
+              headers=None, on_event=None, json_output=False, user_key=None,
+              brand=None):
         seen["json_output"] = json_output
         return '{"ok": true}'
 

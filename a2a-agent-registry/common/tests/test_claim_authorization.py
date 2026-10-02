@@ -57,6 +57,30 @@ def test_a_skill_group_does_not_grant_a_sibling_skill():
     assert "incident_response" not in granted
 
 
+def test_a_wildcard_grants_every_skill_of_this_agent_and_nothing_more():
+    srv._SKILL_IDS = frozenset({"risk_assessment", "incident_response"})
+    claims = _claims(["a2a-home-security-agent", "a2a-home-security-agent.*"])
+    assert srv.skills_from_claims(claims, "home-security-agent") == {
+        "risk_assessment", "incident_response"}
+
+
+def test_a_wildcard_on_another_agent_grants_nothing_here():
+    srv._SKILL_IDS = frozenset({"risk_assessment"})
+    claims = _claims(["a2a-device-control-agent", "a2a-device-control-agent.*"])
+    assert srv.skills_from_claims(claims, "home-security-agent") == frozenset()
+
+
+def test_half_a_wildcard_grants_nothing():
+    srv._SKILL_IDS = frozenset({"risk_assessment"})
+    claims = _claims(["a2a-home-security-agent.risk*", "a2a-*.risk_assessment"])
+    assert srv.skills_from_claims(claims, "home-security-agent") == frozenset()
+
+
+def test_enforce_admits_an_unexpanded_wildcard_rather_than_refusing_a_full_grant():
+    srv._SKILL_IDS = frozenset({"risk_assessment"})
+    srv.enforce_allowed_skills(frozenset({"*"}), srv._SKILL_IDS)
+
+
 def test_missing_agent_name_refuses_rather_than_matching_everything():
     with pytest.raises(PermissionError):
         srv.skills_from_claims(_claims(["a2a-x.y"]), "")

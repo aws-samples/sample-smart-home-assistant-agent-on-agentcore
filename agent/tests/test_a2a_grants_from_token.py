@@ -85,6 +85,15 @@ def test_bearer_prefix_is_optional(agent_mod):
     assert agent_mod.grants_from_user_token(f"bearer {tok}") == {"a-agent": ["s1"]}
 
 
+def test_a_wildcard_group_comes_back_as_star_for_the_tool_builder_to_expand(agent_mod):
+    """Expanding needs the card, which this module does not have; dropping the
+    group instead would leave a fully granted user with no specialists."""
+    tok = _token({"sub": "u1", "cognito:groups": [
+        "a2a-a-agent", "a2a-a-agent.*", "a2a-b-agent.s1", "a2a-c-agent.s*"]})
+    assert agent_mod.grants_from_user_token(tok) == {"a-agent": ["*"],
+                                                     "b-agent": ["s1"]}
+
+
 def test_a_single_group_claim_arriving_unwrapped_still_parses(agent_mod):
     """Some IdP configurations emit a lone group as a bare string, not a list."""
     tok = _token({"sub": "u1", "cognito:groups": "a2a-a-agent.s1"})

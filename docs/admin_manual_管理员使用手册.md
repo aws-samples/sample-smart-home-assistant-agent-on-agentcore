@@ -31,7 +31,7 @@
 | **Gateway** | MCP Server,聚合设备控制、发现、KB 检索等 Lambda 工具;执行 Cedar 策略 | Tool Policy / Integration Registry |
 | **Memory** | 短期会话 + 长期事实/偏好/摘要/情景 (**四种**内置策略全开) | Memories |
 | **Registry** | Skill/A2A 描述符托管 + 审批工作流。**审批已搬进 Admin Console**(§8.6) | Skills → "Add approved skill from AWS Agent Registry" |
-| **Policy Engine** | Cedar 策略评估 (per-user tool permit + default-deny)。**定时场景也走这条链** | Tool Policy |
+| **Policy Engine** | Cedar 策略评估 (按平台 / 品牌 / 用户三层的 tool permit + 屏蔽用的 forbid + default-deny)。**定时场景也走这条链** | Tool Policy / 品牌 |
 | **Identity** (Cognito) | 用户认证、`principal.id` 来源 | Identity / Models / Tool Policy 的用户列表 |
 | **Evaluator** | 对话质量打分、数据集评测 | Quality Evaluation 入口 |
 | **Knowledge Base** (Bedrock KB + S3 Vectors) | RAG 检索,按 scope 元数据隔离 | Knowledge Base |
@@ -178,7 +178,7 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
        ▼
 ④ 同一个 token 作为 Bearer 发给 Gateway
        ▼
-⑤ AgentCore Gateway (AUTH=CUSTOM_JWT) → Cedar 按 principal.id 评估;
+⑤ AgentCore Gateway (AUTH=CUSTOM_JWT) → Cedar 按 principal.id 与 brand tag 评估;
        │ 按用户分区的工具另有 forbid: user_id 必须等于 token 的 sub (KB: email)
        ▼
 ⑥ Lambda Target / Knowledge Base (JWT email 用于 scope 过滤)
@@ -193,6 +193,7 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 | Runtime Session Header | `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` | `user-session-<随机 UUID>`,每次登录一个 |
 | Memory actor_id (sanitize 后) | 替换 `@`/`.` → `_` | `alice_example_com` |
 | Cedar principal.id | Cognito `sub` UUID | `78d153c0-7011-...` |
+| 品牌(配置的中间层) | idToken 的 `brand` claim,由 pre-token 触发器按服务端绑定写入,请求里无法指定 | `aws-b` → 读 `__brand_aws-b__` 这一层 |
 | KB metadata filter | email | `scope = alice@example.com` OR `scope = __shared__` |
 
 **为什么 Runtime 和 Gateway 都用 CUSTOM_JWT?**
@@ -216,13 +217,13 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 
 用户管理集中在 **Admin Console → Build → Identity** 页(2026-07-29 从 Overview 收敛过来):
 
-- **新增用户**: 终端用户可在 Chatbot 自助注册(`AllowAdminCreateUserOnly=false`,邮箱验证);管理员也可在 Identity 页点 `+ Add User`,系统生成一次性显示的永久密码(不发邀请邮件)。
+- **新增用户**: 终端用户可在 Chatbot 自助注册(`AllowAdminCreateUserOnly=false`,邮箱验证),注册时按所用 app client 绑定到对应品牌;管理员也可在 Identity 页点 `+ Add User`,选一个品牌(默认 `aws-a`;品牌不存在直接 400,不会先建出用户),系统生成一次性显示的永久密码(不发邀请邮件)并把用户绑定到该品牌。绑定只写一次(`brands.bind` 不会改动已有绑定,控制台里创建后也改不了),所以品牌要在创建时选对。绑定失败不会回滚用户(密码已经发出),响应里带 `brandError`、`brand` 为空,这时用户没有品牌 claim。用户表有 **品牌** 列,"未绑定"单独显示 —— 未绑定的用户只拿平台层和用户层。
 - **平台管理员账号**: `admin@smarthome.local`,密码由 Secrets Manager 生成(`smarthome/admin-password`,JSON `{username, password}`,专用 KMS 密钥并开启轮换),不再是栈里的常量,也不再是 CloudFormation 输出(输出 `AdminPasswordSecretArn` 取代了 `AdminPassword`)。首次登录在 Secrets Manager 控制台查看,或 `aws secretsmanager get-secret-value --secret-id smarthome/admin-password --query SecretString --output text` 取 `password` 字段。bootstrap 自定义资源(`cdk/lambda/admin-bootstrap`)在 Create 和 Update 时都会把这个密码设为永久密码,所以老部署在下一次 `cdk deploy` 后旧的固定密码即失效。需要以管理员身份登录的脚本经 `scripts/admin_credentials.py` 在运行时读取(先看 `SMARTHOME_ADMIN_PASSWORD`,否则读 secret),从不打印。
 - **授予 / 撤销 admin 权限**: Identity 页每行的 `Make Admin` / `Remove Admin` 按钮,或在 Cognito 控制台改 `admin` 组。Admin Console 登录时校验 `cognito:groups` 声明;Admin API 在服务端按**精确组名**判断(`caller_groups`)。以前是对整串 claim 做子串匹配(`"admin" in groups`),名字里含 "admin" 的任何组都会被当成平台管理员。
 - **删除用户**: Identity 页 `Delete`(带确认弹窗)。用户相关数据(技能、记忆、KB 文档)会被遗留但不删除。
 - **自我保护**: 不能对自己降权或删除自己,这两个按钮会置灰。
 
-> **⚠️ 管理员新建的用户不会自动获得工具权限。** Cognito 的 PostConfirmation 触发器只在**自助注册**时触发,`AdminCreateUser` 不触发。所以在 Identity 页新建用户后,还要去 **Tool Policy** 页手动授权,并按 §4.2 的方法复核 Cedar 策略状态。
+> **新用户的工具来自品牌层,不再写按用户的授权行。** 自助注册和管理员新建都一样:用户从第一个 token 起就拿到其品牌在 `__brand_<id>__` 这一行允许的工具(§4.5;迁移脚本给每个品牌写入了主 Gateway 的工具,§4.1)。PostConfirmation 触发器(`smarthome-user-init`)现在只做两件事:按注册所用的 app client 绑定品牌、建 KB 目录;它不再给新用户写 `__permissions__`、也不再重建 Cedar 策略。它只在**自助注册**时触发,`AdminCreateUser` 不触发,所以管理员新建用户时由 Admin API 自己绑定品牌。某个用户要比品牌多或少一个工具,才需要去 **Tool Policy** 给他单独设"允许 / 屏蔽",并按 §4.2 的方法复核 Cedar 策略状态。
 
 ---
 
@@ -230,18 +231,31 @@ header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 J
 
 ### 4.1 Cedar + Policy Engine (ENFORCE 模式)
 
-Gateway 启用 Policy Engine,每个 **工具** 维护一条 `permit` 策略,白名单列出被授权用户的 `principal.id`。无匹配策略 = 默认拒绝(工具对用户不可见)。
+Gateway 启用 Policy Engine。工具授权分三层存在 `__permissions__` 行里:平台 `__global__`(只有 `allowedTools`)、品牌 `__brand_<id>__` 和用户 `<sub>`(各有 `allowedTools` / `deniedTools`)。`shared/tool_grants.py` 把所有层编译成每个**工具**最多两条策略:
+
+- `ToolPolicy_<工具>`(permit):平台允许,**或**调用方 token 的 `brand` tag 是允许它的品牌,**或**调用方的 sub 在允许它的用户里;
+- `ToolBlock_<工具>`(forbid):调用方的品牌或调用方本人屏蔽了它。
+
+最终 = 任一层允许 − 品牌或用户屏蔽。Cedar 里 forbid 优先,所以**品牌屏蔽的工具,用户自己的允许也恢复不了**。没有任何一层允许 = 没有 permit = 默认拒绝(工具对用户不可见)。
 
 ```cedar
-permit(
-  principal,
-  action == AgentCore::Action::"SmartHomeDeviceControl___control_device",
-  resource == AgentCore::Gateway::"arn:aws:bedrock-agentcore:...:gateway/{id}"
-) when {
-  ((principal is AgentCore::OAuthUser) || (principal is AgentCore::IamEntity)) &&
-  ((principal.id) == "sub-uuid-alice" || (principal.id) == "sub-uuid-bob")
+permit(principal, action == AgentCore::Action::"SmartHomeDeviceControl___control_device",
+       resource == AgentCore::Gateway::"arn:aws:bedrock-agentcore:...:gateway/{id}") when {
+  (principal is AgentCore::OAuthUser) ||                                    // 平台允许
+  ((principal is AgentCore::OAuthUser) && principal.hasTag("brand") &&
+     (principal.getTag("brand") == "aws-a")) ||                             // 品牌允许
+  (((principal is AgentCore::OAuthUser) || (principal is AgentCore::IamEntity)) &&
+     ((principal.id) == "sub-uuid-alice"))                                  // 用户允许
+};
+forbid(principal is AgentCore::OAuthUser, action == ..., resource == ...) when {
+  (principal.hasTag("brand") && (principal.getTag("brand") == "aws-b")) || // 品牌屏蔽
+  ((principal.id) == "sub-uuid-bob")                                        // 用户屏蔽
 };
 ```
+
+每个子句只在有对应行时出现。2026-10-02 在线上实测了两件事:Cedar 能以 tag 读到自定义的 `brand` claim(`getTag("brand")` 匹配上 AWS-B 的 token,值不对就匹配不上);被 forbid 屏蔽的工具 Gateway 的 `tools/list` 里**不出现**,模型根本看不到它。
+
+**从"只有按用户授权"迁到三层,不改变任何人的权限**:`scripts/migrate-tool-grants-to-layers.py`(默认只出报告,`--apply` 才写)。它给注册表里还没授权任何工具的品牌写入主 Gateway 的工具(当前 6 个;`WebSearch` 在 us-east-1 的 Gateway 上,仍按用户授权),再给绑定到这些品牌、但手里少了其中某些工具的用户逐个写**显式屏蔽**(没有授权行的用户就写一行屏蔽全部),`allowedTools` 一个不动,未绑定品牌的用户不碰。它会算出每个用户迁移前后的有效工具集,只要有一个人会变就拒绝 `--apply`。参考部署上报告是 30 个用户没有授权行、8 个用户是收窄过的集合。`--apply` 的顺序是先写用户屏蔽和 `ToolBlock_*`,再写品牌行和 `ToolPolicy_*`,最后逐条回读;可重复跑。**什么时候跑**见[部署手册 §0](agentcore-deploy-runbook.md#0-环境准备-演示前-10-分钟做完)。
 
 **permit 只管「谁能调这个工具」,不管「调谁的设备」。** 设备和 KB 的 Lambda 按 `user_id` 参数分区;
 Agent 会从已验证的 token 注入它、不让模型看见,但这只挡住了模型 —— 持有工具授权和有效 token 的用户
@@ -264,21 +278,23 @@ KB 按 email 分区,条件换成 `principal.hasTag("email") && context.input has
 - 实测:本人 `sub` 放行;别人的 `sub`、缺 `user_id`、别人的 email 都被拒,报
   `Policy evaluation denied due to UserIdBinding_...`;每次调用约多 45 ms。先 LOG_ONLY 观察、再切 ACTIVE。
 - 重新施加:`python scripts/setup-agentcore.py --only-tool-binding [--log-only]`(先改 schema 再建 forbid)。
-  它依赖 policy engine,而 engine 是第一次授权工具时才挂上的;全新部署还没有用户时,完整 setup 只会大声
-  告警,要等第一个用户注册后再跑一次。
+  它依赖 policy engine,而 engine 是第一次经 Admin API 保存工具授权时才挂上的;全新部署时完整 setup 只会大声
+  告警,要等第一次在 Tool Policy 或品牌页保存工具授权之后再跑一次。用户注册不再挂 engine:注册已经不写工具授权了。
 
 ### 4.2 C 端用户权限配置(运维管理员操作路径)
 
-**场景**: 新增用户 `carol@example.com`,只允许查询设备+KB,**不允许控制设备**。
+**场景**: 新增用户 `carol@example.com`(品牌 AWS-A,品牌层允许全部设备工具),**不允许她控制设备**。
 
-1. 登录 **Admin Console → Tool Policy**(旧称 Tool Access,同一页面)。
-2. 在用户表格找到 Carol,点击 `Edit`。
-3. 勾选 `discover_devices`、`query_knowledge_base`,**不勾** `control_device`。
-4. 点击 **Save Permissions**。Admin Lambda 会:
-   - 把 Carol 的 allowed list 写入 DynamoDB (`{cognitoSub}/__permissions__`);
-   - 重新扫描所有拥有 `control_device` 的用户,**不包含 Carol** 重写该工具的 `permit` 策略;
-   - 对 `discover_devices` 和 `query_knowledge_base`,把 Carol 的 sub 加进 permit 白名单。
+1. 登录 **Admin Console → Tool Policy**(旧称 Tool Access,同一页面)。整个品牌的默认在 **Build → 品牌 → 工具** 里改;平台默认(对所有已登录用户)在本页的 **平台默认(所有用户)** 按钮里改。
+2. 在用户表格找到 Carol(表里有 **品牌** 列),点击 `Edit`。
+3. 每个工具三种状态:**继承**(本层不表态,沿用平台和品牌的决定)/ **允许** / **屏蔽**。旁边一列显示继承来的结果(平台、她的品牌各自怎么说),**最终结果**一列显示保存后她实际能不能用、由哪一层决定。把 `control_device` 设成 **屏蔽**,其余保持继承。
+4. 点击保存。Admin Lambda 会:
+   - 把 Carol 这一层写入 DynamoDB (`{cognitoSub}/__permissions__` 的 `deniedTools`);
+   - 只重建这一层变化了的工具(这里是 `control_device` 的 `ToolBlock_` forbid),外加上次没落成 ACTIVE 的策略;
+   - 轮询每条写过的策略,直到它稳定。有任何一条不是 ACTIVE 就返回 **409** 并列出 `failedPolicies`,页面会把失败的工具一直显示着,而不是报成功;授权行已保存,原样再保存一次就是重试。
 5. **Mode Toggle**: Policy Engine 有 `ENFORCE` / `LOG_ONLY` 两档。调试时切到 LOG_ONLY 观察命中情况,正式切回 ENFORCE。
+
+> 品牌层的**屏蔽**在用户页上撤不掉(forbid 优先)。要给某个用户放开品牌屏蔽的工具,只能改品牌层。页面算出的"最终结果"和 API 返回的 `effective` 不一致时会直接告警,以 API 为准。
 
 > **每个 Gateway 工具旁边会列出"谁在用它"。** 撤销一个工具的影响面不止聊天:撤掉 `control_device` 会同时停掉该用户的聊天指令、**定时场景**、灯效子 Agent 和设备控制子 Agent。这一列是从各 Agent 自己声明的工具清单生成的(子 Agent 的 `tools.py` 里的 `WANTED`,主 Agent 的 `scoped_suffixes`),不是手写的表 —— 手写的表会在某个 Agent 改工具时**静默过期**,页面照样渲染,只是答案错了。
 >
@@ -295,7 +311,7 @@ KB 按 email 分区,条件换成 `principal.hasTag("email") && context.input has
 
 > **⚠️ 保存成功不等于授权生效 —— 一定要复核策略状态。**
 >
-> **症状**:保存返回 200,但该用户的 Agent 回"抱歉,这超出我的知识范围" —— 策略落在了 `UPDATE_FAILED`,Gateway 对他返回 0 个工具,全链路没有任何报错。机制(为什么 200 不代表 attach 成功、为什么连 `DenyDecisions` 都是 0)见架构文档 [§9.5](architecture-and-design.md#95-per-user-tool-permission-management)。
+> **症状**:保存返回 200,但该用户的 Agent 回"抱歉,这超出我的知识范围" —— 策略落在了 `UPDATE_FAILED`,Gateway 对他返回 0 个工具,全链路没有任何报错。机制(为什么 200 不代表 attach 成功、为什么连 `DenyDecisions` 都是 0)见架构文档 [§9.5](architecture-and-design.md#95-per-user-tool-permission-management)。现在 Admin API 会自己轮询并在失败时返回 409,但轮询只有 20 秒,超时仍在 `UPDATING` 的策略照样要按下面的方法复核。
 >
 > 复核方法(授权后等约 75 秒,`UPDATING` 是正常中间态,`UPDATE_FAILED` 不是):
 >
@@ -320,25 +336,41 @@ KB 按 email 分区,条件换成 `principal.hasTag("email") && context.input has
 
 ### 4.4 生产落地建议
 
-- **组权限 vs 用户权限**: 当前工具 permit 只写 `principal.id`,单策略上限 153KB / ~3800 用户。要按组授权,Cedar 能以**字符串 tag** 的形式读 JWT claim(2026-10-02 实测):`principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"family\"*"`。tag 的值是紧凑 JSON 文本,所以组名两边要带引号,才能区分 `family` 和 `family.x`;`email`、`token_use` 同理。属性写法(`principal.groups`)不可用 —— 2026-08-15 那次只测了这种写法,于是得出了「Cedar 读不到 `cognito:groups`」的错误结论。
+- **按群体授权 vs 按用户授权**: 工具 permit 已经按品牌授权了(读 `brand` tag,§4.1),一个品牌只占一个子句,不随用户数增长;按用户的子句只剩个别例外,单策略上限 153KB / ~3800 个 `principal.id`。要再按别的组授权,Cedar 能以**字符串 tag** 的形式读 JWT claim(2026-10-02 实测):`principal.hasTag("cognito:groups") && principal.getTag("cognito:groups") like "*\"family\"*"`。tag 的值是紧凑 JSON 文本,所以组名两边要带引号,才能区分 `family` 和 `family.x`;`email`、`token_use`、`brand` 同理。属性写法(`principal.groups`)不可用 —— 2026-08-15 那次只测了这种写法,于是得出了「Cedar 读不到 `cognito:groups`」的错误结论。
 - **变更审计**: DynamoDB 更新时应开启 Stream + 写 CloudTrail,避免单点修改无迹可寻。
 
-### 4.5 全局授权与按用户收回(Skill / 工具 / 子 Agent)
+### 4.5 三层授权与收回(平台 / 品牌 / 用户)
 
-权限模型是**全局 ∪ 按用户**。三类对象各有一个"把全局给的东西从某一个用户身上拿走"的入口:
+每个可配置对象都按**平台(`__global__`)→ 品牌(`__brand_<id>__`)→ 用户(`<sub>`)**三层叠加,层名统一定义在
+`shared/config_layers.py`。品牌只取自已验证 token 的 `brand` claim(pre-token 触发器按服务端绑定写入),没有品牌
+claim 的用户只读平台层和用户层。各对象的合并规则不同:
 
-| 对象 | 默认 | 按用户收回 | 入口 |
-|------|------|-----------|------|
-| Skill | 全局 Skill 对所有人生效 | 该用户的 `__skill_policy__` 行列出**不给**他的 Skill,在合并之后扣除(`agent/skill_policy.py`)。携带工具的 Skill(`browser-use` → `browse_web`、`code-interpreter` → `execute_python`,以及声明了 `http_request` / `file_write` 的 Skill)关闭后工具一并收回,下一轮对话生效 | Build → Skills,scope 选该用户 → "该用户继承的全局 Skill" 开关 → 保存 Skill 策略 |
-| Gateway 工具 | **默认拒绝**:策略存在时,没被任何 permit 点名的用户 `tools/list` 为空 | 不勾即可;页面对没有任何授权行的用户会直接告警,而不是预先勾上内置工具 | Build → Tool Policy(§4.2) |
-| A2A 子 Agent | 全局授权对所有人生效 | 每个子 Agent 三种状态:**继承全局**(无条目)/ **替换**(列出 skill)/ **禁用**(空列表 `[]`)。点"为该用户单独配置"并取消勾选全部 skill 才是禁用;保存会把该用户登出 | Build → 子 Agent 策略(`#/subAgentPolicy`) |
+| 对象 | 合并规则 | 平台 / 用户入口 | 品牌入口 |
+|------|---------|----------------|---------|
+| Skill | 并集,同名时更具体的一层覆盖;`__x__` 这类保留行不会被当成 Skill | Build → Skills(scope 选平台或用户) | Skills 页 scope 选品牌 |
+| Skill 关闭列表 `__skill_policy__` | 品牌列表 ∪ 用户列表,在合并之后扣除(`agent/skill_policy.py`)。品牌关掉的平台 Skill,用户设置**恢复不了**;平台层没有列表(400),不要的平台 Skill 直接删。携带工具的 Skill(`browser-use` → `browse_web`、`code-interpreter` → `execute_python`,以及声明了 `http_request` / `file_write` 的 Skill)关闭后工具一并收回,下一轮对话生效 | Skills 页 scope 选该用户 → "该用户继承的平台和品牌 Skill" 开关 | 品牌 → 平台 Skill |
+| 文字模型 `__settings__` | 用户 > 品牌 > 平台 > Agent 环境变量 `MODEL_ID` | Build → Models | 品牌 → 模型 |
+| 提示词 `__prompt_<type>__`(文字、语音、每个子 Agent) | 平台**替换**内置提示词;品牌人设、用户追加内容依次**追加**,永远不替换内置提示词 | Prompt 页 / Agents 详情页 | 同一页 scope 选品牌,或 品牌 → 人设 |
+| Gateway 工具 `__permissions__` | **默认拒绝**;任一层允许 − 品牌或用户屏蔽(forbid 优先,§4.1)。每个工具 继承 / 允许 / 屏蔽 三态 | Build → Tool Policy(§4.2) | 品牌 → 工具 |
+| A2A 子 Agent `__a2a_permissions__` | 每个子 Agent 取**最具体的、有条目的那一层**,整条替换:**继承**(无条目)/ **替换**(列出 skill)/ **禁用**(空列表 `[]`)。用户页点"为该用户单独配置"并取消勾选全部 skill 才是禁用,保存会把该用户登出 | Build → 子 Agent 策略(`#/subAgentPolicy`),预览显示三层合并的结果 | 品牌 → 子 Agent |
+| 入口环境 | 用户行 > 品牌行 `(__brand_<id>__, __tenant_env__)` > `default`;用户行写 `default` 也算一个选择,能把单个用户留在品牌的 A/B 之外 | Optimization → 入口环境表"按用户" | 同一张表"按品牌",或 品牌 → 入口环境 |
 
-**全局 A2A 授权不是 Cognito 组成员关系。** 它由 Cognito 的 pre token generation 触发器
+**品牌页(Build → 品牌,`#/brands`)**按品牌把它在上面各对象上的那一层集中在一处编辑,每一部分都把平台给的内容和品牌自己的设置并排显示。Admin API 里凡是接受 `__global__` 的地方都接受 `__brand_<id>__`;品牌 id 格式不对、或注册表里没有这个品牌,一律 400,其他 `__x__` 保留键(`__system__` 等)也是 400;`GET /brands` 列出当前品牌。
+
+**平台和品牌的 A2A 授权都不是 Cognito 组成员关系。** Cognito 的 pre token generation 触发器
 `smarthome-pre-token`(`cdk/lambda/pre-token/index.py`,CDK 中的 `PreTokenLambda`)在签发
-token 时算出,直接写进 ID token 的 `cognito:groups` claim;按用户授权仍是真实的组成员关系。
-所以 `AdminListGroupsForUser` 不再是"这个用户能访问哪些子 Agent"的完整答案 —— 看 token
-里的 claim,或看子 Agent 策略页的有效权限预览。全局授权变更对已签发的 token 要等用户重新
-登录 / 刷新 token 才生效。应急开关:触发器环境变量 `A2A_CLAIM_INJECTION=off`(不需要部署)。
+token 时按 平台 → 该用户品牌 → 用户 三层算出有效授权,直接写进 ID token 的 `cognito:groups` claim;
+按用户授权另外仍会落成真实的组成员关系。所以 `AdminListGroupsForUser` 不再是"这个用户能访问
+哪些子 Agent"的完整答案 —— 看 token 里的 claim,或看子 Agent 策略页的有效权限预览,对账结果里每个用户
+也会列出 `brand` 和只来自 claim 的 `claimInjected`。平台或品牌层的变更不会登出任何人,对已签发的 token
+要等用户重新登录 / 刷新 token 才生效。品牌**查不到**(读绑定出错)时触发器不改 claim,只保留真实成员关系,
+因为少了品牌层可能放宽权限。应急开关:触发器环境变量 `A2A_CLAIM_INJECTION=off`(不需要部署)。
+
+**token 里的组可能是 `a2a-<card>.*`。** 某个子 Agent 的有效授权覆盖了它卡上的**全部** skill 时,触发器把
+它的逐个 skill 组折叠成一个 `a2a-<card>.*`(只折叠 claim,成员关系仍按 skill),为的是 token 体积:语音客户端
+拒收 base64url 后超过 4096 字符的 token,8 个内建子 Agent 全授权时逐个 skill 要 1,164 字节,折叠后 457 字节。
+`cognito:groups` 超过 1,024 字节时触发器会打 `TOKEN SIZE` 警告日志,但不删组 —— 删组就是静默收回授权。
+看到这条警告,应改成按整个子 Agent 授权。
 
 ---
 
@@ -491,7 +523,7 @@ SubmitForApproval         │                          │
 
 ### 8.4 Global vs User-scope 的覆盖
 
-DynamoDB 存两条记录:`__global__/{skillName}` 和 `{userEmail}/{skillName}`。Agent 加载时先 global 后 user,**同名时 user 覆盖 global**。所以 VIP 用户定制 skill 不会影响他人。
+DynamoDB 最多存三条记录:`__global__/{skillName}`、`__brand_<id>__/{skillName}` 和 `{userSub}/{skillName}`。Agent 加载时依次读平台、调用方 token 里 `brand` 对应的品牌、用户,**同名时更具体的一层覆盖**(用户 > 品牌 > 平台)。所以 VIP 用户定制 skill 不会影响他人,某个品牌专属的 skill 也只对该品牌的用户生效。品牌专属 skill 在 Skills 页把 scope 选为该品牌后导入和编辑。
 
 ### 8.5 Skill 删除的级联
 
@@ -652,14 +684,15 @@ target(`_attach_runtime_arns` 会在日志里打 `fleet: gateway ... has no runt
 ### 9.5.2 逐个 Agent 改 prompt
 
 点列表里的 agent 名进详情页:卡片元数据、公开的 skill、实时指标,以及**该 agent 的
-system prompt**。编辑器与 Prompt 页是同一个组件,所以"恢复默认"和"按用户追加"
-两个语义在两处不会漂移。
+system prompt**。编辑器与 Prompt 页是同一个组件,所以"恢复默认"和"按品牌 / 按用户追加"
+的语义在两处不会漂移;scope 可选平台、品牌或用户。
 
 - 子 Agent 的 prompt 以 **AgentCard 名**为 key(`__prompt_light-effect-agent__`),
   这是控制台、Registry 记录、运行中的容器三方各自独立推导出来、且一致的唯一标识。
 - **保存后下一次请求即生效**,不用重新部署容器。运行时每次请求都读一遍,故意不加缓存:
   加了 TTL 就会出现"我明明存了但看起来被忽略"的现象,而那正是这个功能要消灭的问题。
-- 全局覆盖是**替换**镜像里自带的 prompt;按用户覆盖是**追加**在全局结果之后。
+- 全局覆盖是**替换**镜像里自带的 prompt;品牌覆盖**追加**在全局结果之后(只对 token 里带该品牌的调用方),
+  按用户覆盖再追加在品牌之后。品牌或用户这一行单独存在时也只是追加在自带 prompt 之后,不会顶替它。
 - `Tool` 和 `A/B variant` 两行会说明自己为什么没有 prompt,而不是给一个坏掉的编辑器。
 
 > **改 prompt 时不要删掉路由标记的相关约定**,但也不必自己写它 —— 标记
@@ -1023,9 +1056,13 @@ python3 scripts/simulate-users.py run --days-back 45
 - **每次上传/删除后必须点 Sync**,触发 Bedrock `StartIngestionJob` 才会把新文档向量化(查 **Knowledge Base → Sync Status**)。
 - **`user_id` 防篡改**: Agent 用本地 wrapper 替换 MCP 的 `query_knowledge_base`,从已验证的 token 注入 `actor_id`(email),LLM 无法伪造他人身份;Gateway 上还有一条 Cedar forbid,要求 `user_id` 等于 token 的 `email` tag,所以绕过 Agent 直接调 Gateway 的用户也伪造不了(§4.1)。
 
-### 11.2 Agent Prompt 编辑的两个层级
+### 11.2 Agent Prompt 编辑的三个层级
 
-- Global + Per-user **additive** 拼接: `effective = global + "\n\n" + user`。
+- 平台 + 品牌 + 用户 **additive** 拼接: `effective = (global 或内置提示词) + "\n\n" + brand + "\n\n" + user`,空的部分省略。
+  平台这一行是**整段**提示词,设了就顶替内置提示词;品牌人设和用户追加内容**永远只是追加**。以前只有用户行、没有平台行时,
+  Agent 会把那段追加内容当成整段系统提示词来跑,现在不会了。
+- 语音提示词同样三层(各层的 `__prompt_voice__` 行);平台没设时,底是语音的内置提示词 `VOICE_SYSTEM_PROMPT`,
+  不是文字的 —— 把品牌人设追加到文字提示词后面交给 Nova Sonic,它是跟不了的。
 - 文本 Agent 和语音 Agent 提示词**独立**(语音提示词包含 MCP 前缀的工具名 `SmartHomeDeviceDiscovery___discover_devices`),切勿把文本 prompt 直接复制到 voice 侧,否则工具路由失效。
 
 ### 11.3 Voice Agent 的限制

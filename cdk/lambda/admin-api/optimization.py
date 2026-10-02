@@ -74,8 +74,9 @@ def _scope_key(scope: str) -> str:
     global _cognito_client
     if _cognito_client is None:
         _cognito_client = boto3.client("cognito-idp", region_name=AWS_REGION)
+    # The table carries the brand registry a brand scope is checked against.
     return user_keys.resolve(_cognito_client, os.environ.get("COGNITO_USER_POOL_ID", ""),
-                             scope or "__global__").key
+                             scope or "__global__", table=_ddb_table()).key
 
 
 def _now_iso() -> str:

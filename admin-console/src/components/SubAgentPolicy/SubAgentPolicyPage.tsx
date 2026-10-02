@@ -13,9 +13,14 @@
  * stores are shown side by side because a save can succeed at the first and fail at
  * the second, and only the second is what actually enforces.
  *
+ * Grants are layered platform → brand → user, and per sub-agent the most specific
+ * layer that has an entry wins outright (api/configLayers.effectiveGrants). A brand's
+ * own entries are edited on the Brands page; here they show up as what a user of that
+ * brand inherits.
+ *
  * Three things here exist because of how this fails rather than how it works:
- *   - the effective-permission preview, because per-user grants REPLACE global per
- *     sub-agent, so ticking one skill can mean taking three away;
+ *   - the effective-permission preview, because a per-user grant REPLACES the
+ *     inherited one per sub-agent, so ticking one skill can mean taking three away;
  *   - the confirmation before narrowing, because saving signs affected users out;
  *   - the sync status and reconcile action, because a one-way materialisation drifts.
  */
@@ -44,9 +49,20 @@ import {
   repairA2AGrants,
   updateUserA2APermissions,
 } from '../../api/adminApi';
+import {
+  Grants,
+  PLATFORM_SCOPE,
+  brandScope,
+  canonicalGrants,
+  effectiveGrants,
+  grantSource,
+  narrows,
+} from '../../api/configLayers';
 import { useI18n } from '../../i18n';
+import { useBrands } from '../Brands/useBrands';
+import { buildScopeOptions, scopeLabel } from '../scopeOptions';
 
-const GLOBAL = '__global__';
+const GLOBAL = PLATFORM_SCOPE;
 
 interface Props {
   error: string;
@@ -54,17 +70,6 @@ interface Props {
   clearMessages: () => void;
   setError: (msg: string) => void;
   setSuccess: (msg: string) => void;
-}
-
-type Grants = Record<string, string[]>;
-
-/** Per-user grants REPLACE global grants for a sub-agent they both mention.
- *
- *  Mirrors the agent and the backend. A union would be easier to explain but would
- *  remove the ability to narrow one user below the global baseline, and would
- *  silently widen access for anyone already relying on an override. */
-function effectiveGrants(globalGrants: Grants, userGrants: Grants): Grants {
-  return { ...globalGrants, ...userGrants };
 }
 
 /** Whether a failure is API Gateway giving up rather than the work failing.
@@ -81,11 +86,16 @@ const SubAgentPolicyPage: React.FC<Props> = ({
   error, success, clearMessages, setError, setSuccess,
 }) => {
   const { t } = useI18n();
+  const { brands } = useBrands();
   const [users, setUsers] = useState<CognitoUserInfo[]>([]);
   const [scope, setScope] = useState<string>(GLOBAL);
   const [agents, setAgents] = useState<A2AAvailableAgent[]>([]);
   const [catalogError, setCatalogError] = useState('');
   const [globalGrants, setGlobalGrants] = useState<Grants>({});
+  // The middle layer for a user: the brand they are bound to ("" when unbound) and
+  // that brand's own entries. Always empty at the platform scope.
+  const [userBrand, setUserBrand] = useState('');
+  const [brandGrants, setBrandGrants] = useState<Grants>({});
   const [draft, setDraft] = useState<Grants>({});
   const [saved, setSaved] = useState<Grants>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -104,10 +114,12 @@ const SubAgentPolicyPage: React.FC<Props> = ({
     }
   }, [setError]);
 
-  /** Load the selected scope's grants, plus global whenever the scope is a user.
+  /** Load the selected scope's grants, plus the layers above it for a user.
    *
-   *  Global is needed even when editing one user, because the preview has to show
-   *  what is inherited and what is being replaced. */
+   *  The platform's and the user's brand's grants are needed even when editing one
+   *  user, because the preview has to show what is inherited, from where, and what
+   *  is being replaced. The user response carries the brand layer; reading it
+   *  separately is only for a backend that does not. */
   const loadScope = useCallback(async (target: string) => {
     setLoading(true);
     try {
@@ -118,27 +130,53 @@ const SubAgentPolicyPage: React.FC<Props> = ({
       setSaved(own.a2aGrants || {});
       if (target === GLOBAL) {
         setGlobalGrants(own.a2aGrants || {});
+        setUserBrand('');
+        setBrandGrants({});
       } else {
-        const g = await getUserA2APermissions(GLOBAL);
-        setGlobalGrants(g.a2aGrants || {});
+        const g = own.globalGrants ?? (await getUserA2APermissions(GLOBAL)).a2aGrants;
+        setGlobalGrants(g || {});
+        const brand = own.brand ?? users.find((u) => u.sub === target)?.brand ?? '';
+        setUserBrand(brand);
+        if (own.brandGrants) {
+          setBrandGrants(own.brandGrants);
+        } else if (brand && brandScope(brand)) {
+          setBrandGrants((await getUserA2APermissions(brandScope(brand))).a2aGrants || {});
+        } else {
+          setBrandGrants({});
+        }
       }
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
+  // `users` only feeds the fallback for a backend that does not report the brand.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setError]);
 
   useEffect(() => { loadUsers(); }, [loadUsers]);
   useEffect(() => { loadScope(scope); }, [scope, loadScope]);
 
-  const scopeOptions = useMemo(() => [
-    { value: GLOBAL, label: t('subagent.globalScope') },
-    ...users.map((u) => ({
-      value: u.email || u.username || u.sub,
-      label: u.email || u.username || u.sub,
-    })),
-  ], [users, t]);
+  const labels = useMemo(() => ({
+    platform: t('subagent.globalScope'),
+    brand: (name: string) => t('scope.brand', { name }),
+  }), [t]);
+
+  // Users by sub, with their brand beside the email: two brands can share an email,
+  // and the API refuses one it cannot resolve. Brand scopes are edited on the Brands
+  // page, so they are not offered here.
+  const scopeOptions = useMemo(
+    () => buildScopeOptions({ labels, brands, users, includeBrands: false }),
+    [labels, brands, users],
+  );
+  const scopeName = scopeLabel(scope, labels, brands, users);
+  const brandName = brands.find((b) => b.id === userBrand)?.displayName || userBrand;
+
+  /** What a user of this brand gets before their own entries: platform, then brand. */
+  const inherited = useMemo(
+    () => effectiveGrants(globalGrants, brandGrants),
+    [globalGrants, brandGrants],
+  );
 
   /** Per-user scope has three states per sub-agent, and the key is the state:
    *
@@ -154,9 +192,9 @@ const SubAgentPolicyPage: React.FC<Props> = ({
     scope === GLOBAL || Object.prototype.hasOwnProperty.call(draft, recordId);
 
   /** The list a sub-agent's checkboxes show: the user's own when overridden,
-   *  otherwise the inherited global one. */
+   *  otherwise what they inherit (their brand's entry, else the platform's). */
   const shownSkills = (recordId: string): string[] =>
-    isOverridden(recordId) ? (draft[recordId] || []) : (globalGrants[recordId] || []);
+    isOverridden(recordId) ? (draft[recordId] || []) : (inherited[recordId] || []);
 
   const toggle = (recordId: string, skillId: string) => {
     setDraft((prev) => {
@@ -173,10 +211,10 @@ const SubAgentPolicyPage: React.FC<Props> = ({
 
   /** Start an override FROM the inherited list, so unticking narrows it. */
   const overrideAgent = (recordId: string) => {
-    setDraft((prev) => ({ ...prev, [recordId]: [...(globalGrants[recordId] || [])] }));
+    setDraft((prev) => ({ ...prev, [recordId]: [...(inherited[recordId] || [])] }));
   };
 
-  /** Drop the override: back to inheriting global. */
+  /** Drop the override: back to inheriting (brand, then platform). */
   const inheritAgent = (recordId: string) => {
     setDraft((prev) => {
       const next = { ...prev };
@@ -187,12 +225,10 @@ const SubAgentPolicyPage: React.FC<Props> = ({
 
   /** Canonical form for comparison. Under GLOBAL an empty list means nothing, so
    *  it is dropped; under a user it is a block and must survive. */
-  const canon = useCallback((g: Grants) => JSON.stringify(
-    Object.fromEntries(Object.entries(g)
-      .filter(([, v]) => scope !== GLOBAL || v.length)
-      .sort(([a], [b]) => a.localeCompare(b)))), [scope]);
-
-  const dirty = useMemo(() => canon(draft) !== canon(saved), [draft, saved, canon]);
+  const dirty = useMemo(() => {
+    const layer = scope === GLOBAL ? 'platform' : 'user';
+    return canonicalGrants(draft, layer) !== canonicalGrants(saved, layer);
+  }, [draft, saved, scope]);
 
   /** Whether saving would take access away from anyone.
    *
@@ -202,15 +238,11 @@ const SubAgentPolicyPage: React.FC<Props> = ({
    *
    *  Compared on EFFECTIVE access, not on the row: blocking an inherited sub-agent
    *  adds a key to the row, yet the user loses the agent. */
-  const narrowing = useMemo(() => {
-    const before = scope === GLOBAL ? saved : effectiveGrants(globalGrants, saved);
-    const after = scope === GLOBAL ? draft : effectiveGrants(globalGrants, draft);
-    for (const [recordId, had] of Object.entries(before)) {
-      const has = after[recordId] || [];
-      if (had.some((s) => !has.includes(s))) return true;
-    }
-    return false;
-  }, [draft, saved, globalGrants, scope]);
+  const narrowing = useMemo(() => (scope === GLOBAL
+    ? narrows(saved, draft)
+    : narrows(effectiveGrants(globalGrants, brandGrants, saved),
+              effectiveGrants(globalGrants, brandGrants, draft))),
+  [draft, saved, globalGrants, brandGrants, scope]);
 
   const doSave = async () => {
     clearMessages();
@@ -277,7 +309,7 @@ const SubAgentPolicyPage: React.FC<Props> = ({
     }
   };
 
-  const effective = effectiveGrants(globalGrants, draft);
+  const effective = effectiveGrants(globalGrants, brandGrants, draft);
   const agentName = (recordId: string) =>
     agents.find((a) => a.recordId === recordId)?.name || recordId;
 
@@ -336,9 +368,23 @@ const SubAgentPolicyPage: React.FC<Props> = ({
                 }
                 onChange={({ detail }) => setScope(detail.selectedOption.value as string)}
                 options={scopeOptions}
+                filteringType="auto"
               />
             </div>
           </FormField>
+
+          {scope === GLOBAL && (
+            <CloudscapeBox color="text-body-secondary" fontSize="body-s">
+              {t('subagent.brandsElsewhere')}
+            </CloudscapeBox>
+          )}
+          {scope !== GLOBAL && !loading && (
+            <CloudscapeBox color="text-body-secondary" fontSize="body-s">
+              {userBrand
+                ? t('subagent.layersForUser', { brand: brandName })
+                : t('subagent.unboundUser')}
+            </CloudscapeBox>
+          )}
 
           {scope !== GLOBAL && !loading && agents.length > 0 && (
             <CloudscapeBox color="text-body-secondary" fontSize="body-s">
@@ -377,7 +423,9 @@ const SubAgentPolicyPage: React.FC<Props> = ({
                           show it: an inherited agent and a blocked one both look
                           like "ticks from somewhere else" or "no ticks". */}
                       {scope !== GLOBAL && !overridden && (
-                        <Badge>{t('subagent.inherits')}</Badge>
+                        grantSource(agent.recordId, globalGrants, brandGrants, null) === 'brand'
+                          ? <Badge color="blue">{t('subagent.inheritsBrand', { brand: brandName })}</Badge>
+                          : <Badge>{t('subagent.inherits')}</Badge>
                       )}
                       {scope !== GLOBAL && overridden && granted.length === 0 && (
                         <Badge color="red">{t('subagent.blocked')}</Badge>
@@ -399,7 +447,7 @@ const SubAgentPolicyPage: React.FC<Props> = ({
                               ? inheritAgent(agent.recordId)
                               : overrideAgent(agent.recordId))}
                           >
-                            {overridden ? t('subagent.useGlobal') : t('subagent.override')}
+                            {overridden ? t('subagent.useInherited') : t('subagent.override')}
                           </Button>
                         </span>
                       )}
@@ -451,17 +499,25 @@ const SubAgentPolicyPage: React.FC<Props> = ({
                 the agent had never been granted, which is the confusion that let the
                 bug hide. */}
             {Object.entries(effective)
-              .filter(([recordId, skills]) => skills.length || isOverridden(recordId))
+              .filter(([recordId, skills]) => skills.length
+                || grantSource(recordId, globalGrants, brandGrants, draft) !== 'platform')
               .map(([recordId, skills]) => {
-                const overridden = isOverridden(recordId);
+                // The layer the effective entry came from: the most specific one that
+                // has the key. A `[]` from the brand is a brand block, and is shown
+                // as one rather than as "not granted".
+                const source = grantSource(recordId, globalGrants, brandGrants, draft);
                 return (
                   <div key={recordId}>
                     <code>{agentName(recordId)}</code>{' → '}
                     <code>[{skills.join(', ')}]</code>{'  '}
-                    {overridden && skills.length === 0 ? (
+                    {source === 'user' && skills.length === 0 ? (
                       <Badge color="red">{t('subagent.blocked')}</Badge>
-                    ) : overridden ? (
+                    ) : source === 'user' ? (
                       <Badge color="blue">{t('subagent.replacesGlobal')}</Badge>
+                    ) : source === 'brand' && skills.length === 0 ? (
+                      <Badge color="red">{t('subagent.blockedByBrand', { brand: brandName })}</Badge>
+                    ) : source === 'brand' ? (
+                      <Badge color="blue">{t('subagent.fromBrand', { brand: brandName })}</Badge>
                     ) : (
                       <Badge>{t('subagent.inheritedFromGlobal')}</Badge>
                     )}
@@ -570,7 +626,7 @@ const SubAgentPolicyPage: React.FC<Props> = ({
           <div>
             {scope === GLOBAL
               ? t('subagent.confirmGlobal')
-              : t('subagent.confirmUser').replace('{user}', scope)}
+              : t('subagent.confirmUser').replace('{user}', scopeName)}
           </div>
         </SpaceBetween>
       </Modal>

@@ -116,6 +116,56 @@ def test_build_tools_filters_unauthorized_skills(monkeypatch):
     assert name == "a2a_energy_optimization_agent_estimate_savings"
 
 
+def _names(tools):
+    return sorted(getattr(t, "tool_name", None) or getattr(t, "__name__", "")
+                  for t in tools)
+
+
+def test_a_wildcard_grant_registers_every_skill_of_that_card(monkeypatch):
+    """`a2a-<agent>.*` is how the pre-token trigger writes a full grant. Reading it
+    as a skill literally named "*" would register nothing, and a fully granted user
+    would be the one user with no specialists."""
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {"energy-optimization-agent": CARD_ENERGY})
+    tools = build_a2a_tools(grants={"energy-optimization-agent": ["*"]},
+                            registry_id="test-registry")
+    assert _names(tools) == [
+        "a2a_energy_optimization_agent_estimate_savings",
+        "a2a_energy_optimization_agent_tariff_analysis",
+    ]
+
+
+def test_a_wildcard_on_one_card_never_registers_another_cards_skills(monkeypatch):
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {
+        "energy-optimization-agent": CARD_ENERGY,
+        "home-security-agent": CARD_SECURITY,
+    })
+    tools = build_a2a_tools(grants={"energy-optimization-agent": ["*"]},
+                            registry_id="test-registry")
+    assert not [n for n in _names(tools) if "home_security" in n]
+
+
+def test_the_tools_and_the_routing_table_expand_a_wildcard_identically(monkeypatch):
+    """The prompt naming a tool that was not registered (or the reverse) makes the
+    model answer from its own knowledge, silently."""
+    import a2a_prompt
+    from tools.a2a import build_a2a_tools
+
+    cards = {"energy-optimization-agent": CARD_ENERGY,
+             "home-security-agent": CARD_SECURITY}
+    _patch_card_fetch(monkeypatch, cards)
+    grants = {"energy-optimization-agent": ["*"],
+              "home-security-agent": ["risk_assessment"]}
+    tools = build_a2a_tools(grants=grants, registry_id="test-registry")
+    table = a2a_prompt.build_routing_table(grants, cards)
+    for name in _names(tools):
+        assert name in table
+    assert table.count("a2a_") == len(tools)
+
+
 def test_registry_failure_is_soft(monkeypatch):
     """If fetch_agent_card raises, the tool is skipped — no exception out."""
     from tools import a2a as a2a_mod

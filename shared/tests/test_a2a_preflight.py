@@ -253,9 +253,17 @@ def test_a_missing_manifest_rule_is_reported_not_defaulted(card, manifest, path)
 def test_an_unknown_manifest_major_refuses_to_judge(card, manifest):
     """A major bump means a rule changed. Reporting a confident verdict against rules we
     no longer understand is worse than reporting none."""
-    manifest["manifestVersion"] = "2.0"
+    manifest["manifestVersion"] = f"{pf.UNDERSTOOD_MAJOR + 1}.0"
     findings = pf.check(card, manifest)
     assert _codes(findings) == {"manifest-version-unknown"}
+
+
+def test_the_checker_understands_the_major_the_platform_publishes(card, manifest):
+    """A manifest major bump without this one moving would make every agent team's
+    pre-flight refuse to judge anything, the day the platform ships it."""
+    assert int(a2a_manifest.MANIFEST_VERSION.split(".")[0]) == pf.UNDERSTOOD_MAJOR
+    assert not [f for f in pf.check(card, manifest)
+                if f["code"].startswith("manifest-")]
 
 
 def test_a_manifest_with_no_version_is_refused(card, manifest):
@@ -373,15 +381,16 @@ def test_no_customClaims_is_a_RISK_because_the_symptom_is_that_it_works(
     assert pf.is_blocking(findings), "a wide-open agent must stop a deploy"
 
 
-def test_a_pre_migration_authorizer_is_only_a_note(card, manifest):
-    """It works today; it is merely still coupled. Blocking it would refuse every
-    runtime not yet migrated, and a checker that fails on working configs gets skipped."""
+def test_a_pre_migration_authorizer_blocks(card, manifest):
+    """A caller granted every skill carries `a2a-<agent>.*` (manifest 2.0) and no
+    per-skill group, so an authorizer that enumerates per-skill groups refuses them.
+    It was a note while every grantee held per-skill groups."""
     authorizer = _match(pf.expected_authorizer(card, manifest),
                         ["a2a-third-party-agent.do_a_thing",
                          "a2a-third-party-agent.do_another"])
     findings = pf.check_authorizer(card, authorizer, manifest)
     assert _codes(findings) == {"claim-skill-groups-only"}
-    assert not pf.is_blocking(findings)
+    assert pf.is_blocking(findings)
 
 
 def test_a_foreign_agents_group_is_a_RISK(card, manifest):

@@ -173,25 +173,23 @@ def test_an_empty_match_list_is_closed():
 def test_a_pre_migration_authorizer_is_info_not_closed():
     """The 8 built-ins look like this until their next deploy, and they WORK.
 
-    Every granted user holds these per-skill groups, CONTAINS_ANY passes on any one
-    of them, and the container applies the same check afterwards. Reporting CLOSED
-    ("granted users are refused") would be false, and a red row an operator cannot
-    reproduce is how a check earns being ignored. The finding it does raise names the
-    real cost: the next skill added to this card will refuse its grantees.
+    It was INFO while every grantee held per-skill groups. Since the claim folds
+    (manifest 2.0), a caller granted EVERY skill holds `a2a-<card>.*` and no
+    per-skill group, so this shape refuses exactly the most-granted callers: CLOSED,
+    "granted users are refused", is now the literal fact.
     """
     findings = conf.check(CARD, _authorizer(groups=SKILL_GROUPS), DISCOVERY, CLIENT)
     assert _codes(findings) == {"claim-skill-groups-only"}
-    assert conf.worst_severity(findings) == conf.INFO
-    assert "ADDING A SKILL" in findings[0]["detail"]
+    assert conf.worst_severity(findings) == conf.CLOSED
+    assert "EVERY skill" in findings[0]["detail"]
 
 
-def test_a_partial_pre_migration_list_is_still_only_info():
-    """One skill group is enough for the door, which is exactly why the old
-    per-skill enumeration bought no authorization."""
+def test_a_partial_pre_migration_list_is_closed_too():
+    """Naming one skill group refuses the folded claim just the same."""
     findings = conf.check(CARD, _authorizer(groups=[SKILL_GROUPS[0]]),
                           DISCOVERY, CLIENT)
     assert _codes(findings) == {"claim-skill-groups-only"}
-    assert conf.worst_severity(findings) == conf.INFO
+    assert conf.worst_severity(findings) == conf.CLOSED
 
 
 def test_naming_both_shapes_is_fully_conformant():

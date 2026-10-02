@@ -30,6 +30,7 @@ already fallen behind, and the copies below now have exactly one correct destina
 What it refreshes, every run:
   - `air-quality/common/` from a2a-agent-registry/common (tests and caches excluded)
   - `air-quality/memory_actor.py` from shared/memory_actor.py
+  - `air-quality/config_layers.py` from shared/config_layers.py
   - `agent_registry.py` in both bundle ROOTS (deploy-time only) from shared/
   - `demo-config.json` in both bundles, from cdk-outputs.json + agentcore-state.json
   - the runbook and the index README
@@ -300,12 +301,12 @@ def main(argv=None) -> int:
             canonical = (REPO / "shared" / "agent_registry.py").read_bytes()
             if not dst.exists() or dst.read_bytes() != canonical:
                 stale.append(f"STALE    {bundle.name}/agent_registry.py")
-        actor_dst = PAYLOAD / "memory_actor.py"
-        actor_src = (REPO / "shared" / "memory_actor.py").read_bytes()
-        if not actor_dst.exists():
-            stale.append(f"MISSING  {AGENT}/memory_actor.py")
-        elif actor_dst.read_bytes() != actor_src:
-            stale.append(f"STALE    {AGENT}/memory_actor.py")
+        for name in ("memory_actor.py", "config_layers.py"):
+            dst = PAYLOAD / name
+            if not dst.exists():
+                stale.append(f"MISSING  {AGENT}/{name}")
+            elif dst.read_bytes() != (REPO / "shared" / name).read_bytes():
+                stale.append(f"STALE    {AGENT}/{name}")
         for src, name in ((REPO / "scripts" / "a2a-preflight.py", "a2a-preflight.py"),
                           (REPO / "shared" / "a2a_preflight.py", "a2a_preflight.py")):
             dst = AGENT_BUNDLE / name
@@ -355,6 +356,11 @@ def main(argv=None) -> int:
     #    exactly like a user with no history.
     shutil.copy2(REPO / "shared" / "memory_actor.py", PAYLOAD / "memory_actor.py")
     log(f"memory_actor.py -> {AGENT}/ (inside the shipped payload)")
+    # Same for the configuration layers, which the governed prompt reads to find
+    # the caller's brand persona. Without it the bundle logs a warning and runs on
+    # the platform and user prompt layers only.
+    shutil.copy2(REPO / "shared" / "config_layers.py", PAYLOAD / "config_layers.py")
+    log(f"config_layers.py -> {AGENT}/ (inside the shipped payload)")
 
     # 4. Prove the payload still stands alone, before writing a tarball that says so.
     problems = _check_payload_is_self_contained()

@@ -39,13 +39,17 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // `{{name}}` placeholders are substituted rather than having callers concatenate
   // around a translated fragment. Word order differs between the locales — "expire
   // in 5 min" against "5 分钟后撤销" — so a string built by concatenation can only
-  // be right in one of them.
+  // be right in one of them. The older `{name}` form is substituted too: most
+  // strings use it with a caller-side `.replace`, and a string in that form passed
+  // `params` here used to reach the screen with the braces still in it.
   const t = useCallback(
     (key: string, params?: Record<string, string | number>): string => {
       const template = locales[language][key] ?? locales.en[key] ?? key;
       if (!params) return template;
       return Object.entries(params).reduce(
-        (out, [name, value]) => out.split(`{{${name}}}`).join(String(value)),
+        (out, [name, value]) => out
+          .split(`{{${name}}}`).join(String(value))
+          .split(`{${name}}`).join(String(value)),
         template,
       );
     },

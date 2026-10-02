@@ -262,7 +262,9 @@ def build_a2a_tools(
 ) -> list[Any]:
     """Return a list of Strands tools — one per granted (agent, skill) pair.
 
-    ``grants`` is keyed on AgentCard name, as a Cognito grant group encodes it.
+    ``grants`` is keyed on AgentCard name, as a Cognito grant group encodes it. A
+    skill id of ``"*"`` (the claim's ``a2a-<agent>.*``) grants every skill that
+    agent's card publishes, and only that agent's.
 
     ``user_token`` is the caller's own token and is now the ONLY credential: the
     sub-agent's Runtime authorizer validates it and checks its `cognito:groups` claim
@@ -322,12 +324,12 @@ def build_a2a_tools(
             logger.warning("A2A card %s has no endpoint; skipped", agent_name)
             continue
 
-        card_skill_ids = {s.get("id") for s in (card.get("skills") or [])}
+        # `a2a-<agent>.*` arrives as "*" and becomes every skill THIS card has —
+        # the same expansion the routing table applies, so the two still agree.
+        granted = a2a_prompt.granted_skill_ids(skill_ids, card)
         for skill in card.get("skills") or []:
             sid = skill.get("id", "")
-            if sid not in skill_ids:
-                continue
-            if sid not in card_skill_ids:
+            if not sid or sid not in granted:
                 continue
             tool = _make_skill_tool(
                 strands_tool=strands_tool,

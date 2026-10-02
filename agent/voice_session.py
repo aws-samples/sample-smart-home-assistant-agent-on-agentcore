@@ -741,7 +741,7 @@ async def handle_voice_session(
         blocks: list[str] = []
         try:
             if SKILLS_TABLE_NAME:
-                for skill in load_skills_from_dynamodb(user_key):
+                for skill in load_skills_from_dynamodb(user_key, brand=who.brand):
                     if skill.name != "all-devices-on":
                         continue
                     body = _rewrite_tool_names(skill.instructions or "")
@@ -760,7 +760,11 @@ async def handle_voice_session(
         # Falls open on any error.
         try:
             rh = getattr(context, "request_headers", None) or {}
-            return load_system_prompt(user_key, "voice", headers=rh)
+            # The voice factory prompt is the base, not the text agent's: a brand
+            # persona appended to the text prompt would hand Nova Sonic a
+            # text-mode prompt it cannot follow.
+            return load_system_prompt(user_key, "voice", headers=rh, brand=who.brand,
+                                      factory=VOICE_SYSTEM_PROMPT)
         except Exception as e:
             logger.warning(f"Voice WS: voice prompt override load failed, using default: {e}")
             return None

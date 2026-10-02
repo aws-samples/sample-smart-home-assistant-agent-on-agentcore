@@ -65,6 +65,7 @@ def _reset(_load_module):
     _load_module._registry = _mock_registry
     _load_module._catalog_cache["bucket"] = None
     _load_module._catalog_cache["names"] = {}
+    _load_module._catalog_cache["skills"] = {}
     os.environ.pop("A2A_CLAIM_INJECTION", None)
 
 
@@ -89,8 +90,12 @@ def _intent(global_grants=None, user_grants=None, extra_rows=None):
         {"Item": rows.get(Key["userId"], {})} if rows.get(Key["userId"]) else {})
 
 
-def _registry(records):
-    """records: [(recordId, cardName, status, age)]"""
+def _registry(records, skills=None):
+    """records: [(recordId, cardName, status, age)]; skills: {recordId: [skill id]}.
+
+    Cards publish no skills unless `skills` says so, which keeps the fold out of
+    every test that is not about it: with nothing to cover, nothing is folded.
+    """
     _mock_registry.list_registry_records.return_value = {
         "registryRecords": [
             {"recordId": rid, "name": name, "status": status,
@@ -98,9 +103,11 @@ def _registry(records):
             for rid, name, status, age in records]}
     import json
     by_id = {rid: name for rid, name, _s, _a in records}
+    published = skills or {}
     _mock_registry.get_registry_record.side_effect = lambda **kw: {
         "descriptors": {"a2aAgentCard": {"data": json.dumps(
-            {"name": by_id[kw["recordId"]], "skills": []})}}}
+            {"name": by_id[kw["recordId"]],
+             "skills": [{"id": s} for s in published.get(kw["recordId"], [])]})}}}
 
 
 def _event(groups=None, email="alice@example.com", sub=ALICE_SUB):
@@ -441,3 +448,208 @@ def test_a_brand_lookup_failure_never_fails_sign_in(_load_module, monkeypatch):
     _intent()
     out = _load_module.handler(_brand_event())
     assert _brand_claim(out) is None
+
+
+# ---------------------------------------------------------------------------
+# The brand layer: platform, then the user's bound brand, then the user
+# ---------------------------------------------------------------------------
+
+BRAND_B = "__brand_aws-b__"
+
+
+def _bound(monkeypatch, module, brand):
+    monkeypatch.setattr(module.brands, "binding", lambda t, s: brand)
+
+
+def test_a_brand_grant_reaches_a_user_bound_to_that_brand(_load_module, monkeypatch):
+    _bound(monkeypatch, _load_module, "aws-b")
+    _intent(extra_rows={BRAND_B: {"a2aGrants": {"rec-energy": ["estimate_savings"]}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    assert _claim(_load_module.handler(_event())) == \
+        [f"a2a-{ENERGY}", f"a2a-{ENERGY}.estimate_savings"]
+
+
+def test_a_brand_block_narrows_a_platform_grant(_load_module, monkeypatch):
+    """`[]` at the brand layer blocks the sub-agent for every user of the brand."""
+    _bound(monkeypatch, _load_module, "aws-b")
+    _intent(global_grants={"rec-energy": ["estimate_savings"],
+                           "rec-qa": ["answer_from_docs"]},
+            extra_rows={BRAND_B: {"a2aGrants": {"rec-energy": []}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1)),
+               ("rec-qa", QA, "APPROVED", timedelta(days=1))])
+
+    assert _claim(_load_module.handler(_event())) == \
+        [f"a2a-{QA}", f"a2a-{QA}.answer_from_docs"]
+
+
+def test_the_user_layer_replaces_the_brand_layer(_load_module, monkeypatch):
+    _bound(monkeypatch, _load_module, "aws-b")
+    _intent(user_grants={"rec-energy": ["tariff_analysis"]},
+            extra_rows={BRAND_B: {"a2aGrants": {"rec-energy": ["estimate_savings"]}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    assert _claim(_load_module.handler(_event())) == \
+        [f"a2a-{ENERGY}", f"a2a-{ENERGY}.tariff_analysis"]
+
+
+def test_an_unbound_user_reads_no_brand_layer(_load_module, monkeypatch):
+    _bound(monkeypatch, _load_module, None)
+    _intent(extra_rows={BRAND_B: {"a2aGrants": {"rec-energy": ["estimate_savings"]}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    assert _claim(_load_module.handler(_event())) == []
+    read = {c.kwargs["Key"]["userId"] for c in _mock_table.get_item.call_args_list
+            if c.kwargs["Key"]["skillName"] == "__a2a_permissions__"}
+    assert read == {"__global__", ALICE_SUB}
+
+
+def test_another_brands_grants_never_reach_this_user(_load_module, monkeypatch):
+    _bound(monkeypatch, _load_module, "aws-a")
+    _intent(extra_rows={BRAND_B: {"a2aGrants": {"rec-energy": ["estimate_savings"]}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    assert _claim(_load_module.handler(_event())) == []
+
+
+def test_a_brand_that_cannot_be_looked_up_leaves_the_claim_untouched(
+        _load_module, monkeypatch):
+    """Unknown is not "no brand": the brand may block what the platform grants, so
+    building the claim without it could widen access."""
+    def boom(t, s):
+        raise RuntimeError("ddb down")
+    monkeypatch.setattr(_load_module.brands, "binding", boom)
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    event = _event(groups=["admin", f"a2a-{QA}.answer_from_docs"])
+    out = _load_module.handler(event)
+    assert out is event
+    assert "groupOverrideDetails" not in (
+        (out.get("response") or {}).get("claimsOverrideDetails") or {})
+
+
+# ---------------------------------------------------------------------------
+# The fold: a fully granted sub-agent is `a2a-<card>` + `a2a-<card>.*`
+# ---------------------------------------------------------------------------
+
+ENERGY_SKILLS = ["estimate_savings", "tariff_analysis", "usage_audit"]
+
+
+def test_a_grant_covering_every_catalog_skill_is_folded(_load_module):
+    _intent(global_grants={"rec-energy": list(ENERGY_SKILLS)})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))],
+              skills={"rec-energy": ENERGY_SKILLS})
+
+    assert _claim(_load_module.handler(_event(groups=["admin"]))) == \
+        ["admin", f"a2a-{ENERGY}", f"a2a-{ENERGY}.*"]
+
+
+def test_a_partial_grant_keeps_its_per_skill_groups(_load_module):
+    _intent(global_grants={"rec-energy": ["estimate_savings", "usage_audit"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))],
+              skills={"rec-energy": ENERGY_SKILLS})
+
+    assert _claim(_load_module.handler(_event())) == [
+        f"a2a-{ENERGY}", f"a2a-{ENERGY}.estimate_savings",
+        f"a2a-{ENERGY}.usage_audit"]
+
+
+def test_the_fold_follows_the_merged_grant_not_any_one_layer(_load_module, monkeypatch):
+    """The platform grants everything; the brand narrows; the fold must see the
+    narrowed grant, or the brand's narrowing is undone by a `*`."""
+    _bound(monkeypatch, _load_module, "aws-b")
+    _intent(global_grants={"rec-energy": list(ENERGY_SKILLS)},
+            extra_rows={BRAND_B: {"a2aGrants": {"rec-energy": ["estimate_savings"]}}})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))],
+              skills={"rec-energy": ENERGY_SKILLS})
+
+    assert _claim(_load_module.handler(_event())) == \
+        [f"a2a-{ENERGY}", f"a2a-{ENERGY}.estimate_savings"]
+
+
+def test_a_warm_fallback_folds_against_the_catalog_it_last_read(_load_module):
+    _intent(global_grants={"rec-energy": list(ENERGY_SKILLS)})
+    _mock_registry.list_registry_records.side_effect = RuntimeError("throttled")
+    _load_module._catalog_cache["names"] = {"rec-energy": ENERGY}
+    _load_module._catalog_cache["skills"] = {ENERGY: list(ENERGY_SKILLS)}
+
+    assert _claim(_load_module.handler(_event())) == \
+        [f"a2a-{ENERGY}", f"a2a-{ENERGY}.*"]
+
+
+def test_a_card_skill_the_user_was_not_granted_prevents_the_fold(_load_module):
+    """The card gained a skill nobody granted yet: the next token goes back to
+    per-skill groups, so the `*` an older token carried stops covering it."""
+    _intent(global_grants={"rec-energy": ["estimate_savings", "tariff_analysis"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))],
+              skills={"rec-energy": ENERGY_SKILLS})
+
+    claim = _claim(_load_module.handler(_event()))
+    assert f"a2a-{ENERGY}.*" not in claim
+    assert f"a2a-{ENERGY}.tariff_analysis" in claim
+
+
+# ---------------------------------------------------------------------------
+# Token size: warned about here, before the voice client refuses it
+# ---------------------------------------------------------------------------
+
+def _many_agents(n, skills_each):
+    records, skills, grants = [], {}, {}
+    for i in range(n):
+        rid, name = f"rec-{i}", f"specialist-number-{i:02d}-agent"
+        ids = [f"skill_with_a_long_name_{j}" for j in range(skills_each)]
+        records.append((rid, name, "APPROVED", timedelta(days=1)))
+        skills[rid] = ids
+        grants[rid] = ids[:-1]          # never the full set, so nothing folds
+    return records, skills, grants
+
+
+def test_a_claim_past_the_threshold_is_logged_as_a_warning(_load_module, caplog):
+    records, skills, grants = _many_agents(8, 4)
+    _intent(global_grants=grants)
+    _registry(records, skills=skills)
+
+    with caplog.at_level("WARNING"):
+        claim = _claim(_load_module.handler(_event(groups=["admin"])))
+    assert _load_module.claim_bytes(claim) > _load_module.GROUPS_CLAIM_WARN_BYTES
+    assert "TOKEN SIZE" in caplog.text
+    # Logged, never trimmed: dropping a group to fit would be a silent revocation.
+    assert len(claim) == 1 + 8 * (1 + 3)
+
+
+def test_a_small_claim_is_not_warned_about(_load_module, caplog):
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+
+    with caplog.at_level("WARNING"):
+        _load_module.handler(_event(groups=["admin"]))
+    assert "TOKEN SIZE" not in caplog.text
+
+
+def test_folding_keeps_a_full_grant_on_every_built_in_agent_under_the_threshold(
+        _load_module):
+    """The point of the fold, measured on the real cards: per-skill, a user granted
+    everything carries 29 groups and passes the warning threshold; folded, 16."""
+    import json as _json
+
+    registry_dir = os.path.join(LAMBDA_DIR, "..", "..", "..", "a2a-agent-registry")
+    records, skills, unfolded = [], {}, ["admin"]
+    for entry in sorted(os.listdir(registry_dir)):
+        path = os.path.join(registry_dir, entry, "card.json")
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            card = _json.load(fh)
+        ids = [s["id"] for s in card.get("skills") or []]
+        records.append((f"rec-{entry}", card["name"], "APPROVED", timedelta(days=1)))
+        skills[f"rec-{entry}"] = ids
+        unfolded += [f"a2a-{card['name']}"] + [f"a2a-{card['name']}.{i}" for i in ids]
+    assert len(records) >= 8
+    _intent(global_grants=dict(skills))
+    _registry(records, skills=skills)
+
+    folded = _claim(_load_module.handler(_event(groups=["admin"])))
+    assert len(folded) == 1 + 2 * len(records)
+    assert _load_module.claim_bytes(unfolded) > _load_module.GROUPS_CLAIM_WARN_BYTES
+    assert _load_module.claim_bytes(folded) < _load_module.GROUPS_CLAIM_WARN_BYTES

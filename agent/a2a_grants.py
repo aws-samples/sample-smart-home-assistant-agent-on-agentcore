@@ -14,6 +14,11 @@ The claim also carries a bare `a2a-<agent>` per granted agent — the group the
 sub-agent's authorizer matches. This module ignores it, and must: `grants_from_claim`
 answers "which skills", and counting a group with no skill component would invent a
 skill named `""` and offer the model a tool for it.
+
+A fully granted agent arrives as `a2a-<agent>.*` instead of one group per skill (the
+pre-token trigger folds them to keep the token small). It is returned here as the
+literal `"*"`, because this module has no card to expand it against; the tool builder
+and the routing table expand it with `a2a_prompt.granted_skill_ids`.
 """
 
 from __future__ import annotations
@@ -62,6 +67,8 @@ def claims_without_verifying(token: str | None) -> dict:
 
 def grants_from_user_token(auth_header: str | None) -> dict[str, list[str]]:
     """`{agentCardName: [skill_id, ...]}` from the caller's `cognito:groups`.
+
+    A skill id may be `"*"`, meaning every skill of that agent's card.
 
     Keyed on the AgentCard NAME, not the Registry recordId the old grants table used:
     a grant group encodes the name, because that is what the sub-agent knows itself

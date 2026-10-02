@@ -98,11 +98,102 @@ def test_an_unknown_non_email_is_kept_literally():
     assert r.key == "sub-of-a-deleted-user"
 
 
-@pytest.mark.parametrize("scope", ["__global__", "__brand_aws-b__", "__brand_acme_1__"])
-def test_scopes_pass_through_without_a_lookup(scope):
+class _Registry:
+    """The skills table as brands.registry reads it: `("__brand__", <id>)` rows."""
+
+    def __init__(self, *brand_ids, inactive=()):
+        self.rows = [{"userId": "__brand__", "skillName": b, "status": "active"}
+                     for b in brand_ids]
+        self.rows += [{"userId": "__brand__", "skillName": b, "status": "disabled"}
+                      for b in inactive]
+        self.queries = 0
+
+    def query(self, **_kw):
+        self.queries += 1
+        return {"Items": list(self.rows)}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_brand_cache():
+    import brands
+    brands._reset_cache_for_tests()
+    yield
+    brands._reset_cache_for_tests()
+
+
+def test_the_platform_scope_passes_through_without_a_lookup():
     d = _Directory()
-    assert uk.resolve(d, "pool", scope).key == scope
+    assert uk.resolve(d, "pool", "__global__").key == "__global__"
     assert d.calls == []
+
+
+def test_a_registered_brand_scope_passes_through_without_a_directory_lookup():
+    d = _Directory()
+    r = uk.resolve(d, "pool", "__brand_aws-b__", table=_Registry("aws-a", "aws-b"))
+    assert r.key == "__brand_aws-b__"
+    assert d.calls == []
+
+
+@pytest.mark.parametrize("scope", ["__brand_acme_1__", "__brand_AWS-B__", "__brand___",
+                                   "__brand__", "__brand_-x__", "__brand_aws-b"])
+def test_a_brand_scope_in_a_shape_config_layers_does_not_read_is_refused(scope):
+    """The old pattern let `__brand_acme_1__` through, a key no reader merges: a
+    save there was reported as working and changed nothing."""
+    with pytest.raises(uk.UnknownBrand) as exc:
+        uk.resolve(_Directory(), "pool", scope, table=_Registry("aws-b"))
+    assert exc.value.status == 400
+
+
+def test_a_well_formed_brand_the_registry_does_not_know_is_refused():
+    with pytest.raises(uk.UnknownBrand) as exc:
+        uk.resolve(_Directory(), "pool", "__brand_aws-z__", table=_Registry("aws-a", "aws-b"))
+    assert exc.value.status == 400
+
+
+def test_an_inactive_brand_is_not_a_scope_an_admin_can_write():
+    with pytest.raises(uk.UnknownBrand):
+        uk.resolve(_Directory(), "pool", "__brand_old__",
+                   table=_Registry("aws-a", inactive=("old",)))
+
+
+def test_a_brand_added_since_the_cache_filled_is_found_on_one_refresh():
+    reg = _Registry("aws-a")
+    uk.resolve(_Directory(), "pool", "__brand_aws-a__", table=reg)
+    reg.rows.append({"userId": "__brand__", "skillName": "aws-b", "status": "active"})
+    assert uk.resolve(_Directory(), "pool", "__brand_aws-b__", table=reg).key == "__brand_aws-b__"
+    assert reg.queries == 2
+
+
+def test_an_unreadable_brand_registry_is_a_503_not_unknown():
+    broken = MagicMock()
+    broken.query.side_effect = RuntimeError("ProvisionedThroughputExceededException")
+    with pytest.raises(uk.DirectoryUnavailable) as exc:
+        uk.resolve(_Directory(), "pool", "__brand_aws-b__", table=broken)
+    assert exc.value.status == 503
+
+
+def test_a_brand_scope_without_the_table_is_refused_not_waved_through():
+    with pytest.raises(uk.DirectoryUnavailable):
+        uk.resolve(_Directory(), "pool", "__brand_aws-b__")
+
+
+@pytest.mark.parametrize("key", ["__system__", "__skill_scan__", "__erp_owner__", "____"])
+def test_other_reserved_keys_are_not_users(key):
+    """They used to fall through to the username lookup and come back as "a deleted
+    user", so the platform's own bookkeeping could be read and written as a person's
+    rows."""
+    d = _Directory()
+    with pytest.raises(uk.NotAUser) as exc:
+        uk.resolve(d, "pool", key, table=_Registry("aws-b"))
+    assert exc.value.status == 400
+    assert d.calls == []
+
+
+def test_layer_names_the_configuration_layer_of_a_row_key():
+    assert uk.layer("__global__") == "platform"
+    assert uk.layer("__brand_aws-b__") == "brand"
+    assert uk.layer("sub-a") == "user"
+    assert uk.is_scope("__brand_aws-b__") and not uk.is_scope("__brand_acme_1__")
 
 
 @pytest.mark.parametrize("bad", ["", "   ", 'a"b@x.com', "a\\b"])

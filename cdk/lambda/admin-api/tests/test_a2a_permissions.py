@@ -404,11 +404,20 @@ def test_a_federated_username_resolves_to_its_sub():
 
 
 def test_a_brand_scope_passes_through_unresolved():
+    """Checked against the brand registry in the skills table, never Cognito."""
+    import brands
     import index
+    brands._reset_cache_for_tests()
     _mock_ac.list_users.reset_mock()
-    with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
-        assert index._resolve_ddb_user_key("__brand_aws-b__") == "__brand_aws-b__"
-        assert index._resolve_ddb_user_key("__global__") == "__global__"
+    _mock_table.query.side_effect = None
+    _mock_table.query.return_value = {"Items": [
+        {"userId": "__brand__", "skillName": "aws-b", "status": "active"}]}
+    try:
+        with patch.object(index, "COGNITO_USER_POOL_ID", "pool"):
+            assert index._resolve_ddb_user_key("__brand_aws-b__") == "__brand_aws-b__"
+            assert index._resolve_ddb_user_key("__global__") == "__global__"
+    finally:
+        brands._reset_cache_for_tests()
     _mock_ac.list_users.assert_not_called()
 
 

@@ -40,7 +40,10 @@ A grant is a Cognito group on the end user's own token, in two shapes (see
      ``a2a-<agent>``, so AgentCore refuses a caller with no grant on this agent
      *before* the container is reached.
   2. **Here.** This module derives the skill subset from the ``a2a-<agent>.<skill>``
-     groups in the same claim, after verifying the token itself.
+     groups in the same claim, after verifying the token itself. A fully granted
+     caller carries ``a2a-<agent>.*`` instead (the pre-token trigger folds the
+     per-skill groups to keep the token small), which means every skill in THIS
+     agent's card.json and nothing on any other agent.
 
 The door used to be handed the full per-skill list. It was dropped because both
 checks were then asking the identical question — ``CONTAINS_ANY`` passes on any one
@@ -208,9 +211,16 @@ def enforce_allowed_skills(allowed: frozenset[str], skill_ids: frozenset[str]) -
     A caller with no verified user token, or one whose ``cognito:groups`` names no
     skill here, is refused rather than waved through: an omission must not be more
     permissive than an explicit grant.
+
+    ``allowed`` may still hold the wildcard if a caller skipped
+    ``skills_from_claims``; it is expanded against ``skill_ids`` here too, so a
+    full grant is never refused for naming its skills as ``*``.
     """
     if not skill_ids:
         return  # agent publishes no skills; nothing to gate
+    from common import a2a_groups
+
+    allowed = a2a_groups.expand_skills(allowed, skill_ids)
     if not allowed:
         raise PermissionError(
             f"no skill grant on this agent — the caller's verified token carries "
@@ -237,12 +247,17 @@ def _strip_bearer(raw: str) -> str:
     return raw.split(" ", 1)[1].strip() if raw.lower().startswith("bearer ") else raw
 
 
-def skills_from_claims(claims: dict, agent_name: str) -> frozenset[str]:
+def skills_from_claims(claims: dict, agent_name: str,
+                       skill_ids: frozenset[str] | None = None) -> frozenset[str]:
     """The skills this token grants on this agent, from ``cognito:groups``.
 
     Empty means no grant, which the caller turns into a refusal. Deliberately not
     "empty means unrestricted": that inversion is the one bug in an authorization
     path that nobody notices, because everything keeps working.
+
+    ``a2a-<agent>.*`` comes back as every id in ``skill_ids`` (default: this
+    agent's own card, ``_SKILL_IDS``). Only groups naming ``agent_name`` are read,
+    so another agent's wildcard contributes nothing here.
     """
     from common import a2a_groups
 
@@ -254,7 +269,9 @@ def skills_from_claims(claims: dict, agent_name: str) -> frozenset[str]:
         raise PermissionError(
             "this agent does not know its own card name, so it cannot tell which "
             "grants apply to it and refuses rather than guessing")
-    return a2a_groups.skills_for_agent(claims.get(GROUPS_CLAIM) or [], agent_name)
+    return a2a_groups.expand_skills(
+        a2a_groups.skills_for_agent(claims.get(GROUPS_CLAIM) or [], agent_name),
+        _SKILL_IDS if skill_ids is None else skill_ids)
 
 
 def resolve_caller(a2a_context, require_user_identity: bool) -> CallerIdentity:
@@ -500,11 +517,12 @@ def _make_per_request_executor(base_executor_cls, agent_kwargs: dict,
             # would make a saved prompt look like it had been ignored for as long
             # as the TTL lasted. A DynamoDB GetItem is nothing beside the LLM call
             # that follows, and the orchestrator reads its own prompt per request
-            # for the same reason.
+            # for the same reason. The brand is the verified token's claim, so a
+            # caller cannot pick another brand's persona.
             kwargs = dict(agent_kwargs)
             kwargs["system_prompt"] = resolve_system_prompt(
                 agent_kwargs["name"], agent_kwargs["system_prompt"],
-                user_id=caller.sub,
+                user_id=caller.sub, brand=caller.brand,
             )
 
             # The user's long-term memory, shared with the orchestrator and read

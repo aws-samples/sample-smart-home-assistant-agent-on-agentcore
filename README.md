@@ -355,7 +355,7 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 
 用户重新登录后即可进入控制台（`admin` 组信息在 idToken 的 `cognito:groups` 声明里，需要重新签发令牌才会生效）。
 
-> **注意**：管理员在 Identity 页新建的用户**不会**自动获得工具权限 —— Cognito 的 PostConfirmation 触发器只在自助注册时触发。这类用户还需要去 **Tool Policy** 页手动授权，并按 [管理员手册 §4.2](docs/admin_manual_管理员使用手册.md) 复核 Cedar 策略状态。
+> **注意**：新用户（自助注册或管理员在 Identity 页新建）都不再写按用户的工具授权：工具来自其**品牌**这一层（Identity 页新建时选品牌，自助注册按所用 app client 绑定）。只有要比品牌多给或少给某个工具时，才去 **Tool Policy** 给该用户单独设「允许 / 屏蔽」，并按 [管理员手册 §4.2](docs/admin_manual_管理员使用手册.md) 复核 Cedar 策略状态。
 
 ### 生成测试数据（模拟真实用户）
 
@@ -694,6 +694,8 @@ ValidationException: Connector integration web-search is not available for this 
 ### 部署顺序（A2A 相关改动）
 
 > 历史:2026-08-12 曾做过一次 m2m → claim 的协调切换。旧的 m2m 双 token 模型和 `--legacy-m2m-auth` 开关已从代码中删除,sub-agent 现在只接受终端用户自己的 idToken,不再有并存窗口。
+>
+> **2026-10-02 那一轮改动(配置分三层 + token 里折叠成 `a2a-<card>.*`)顺序相反:** 先部署子 Agent 和主 runtime(第 3、4 步),再 `cdk deploy`(带 pre-token 的改动),最后跑工具授权迁移脚本。原因和命令见[部署手册 §0](docs/agentcore-deploy-runbook.md#0-环境准备-演示前-10-分钟做完)。
 
 ```bash
 # 1. CDK：admin Lambda 的 IAM 等基础设施
@@ -1120,7 +1122,7 @@ Grant a self-registered user access to this console, either way:
 
 The user must sign in again for it to take effect — group membership arrives in the idToken's `cognito:groups` claim, so a fresh token is required.
 
-> **Note**: users an administrator creates from the Identity page do **not** get tool permissions automatically — Cognito's PostConfirmation trigger only fires for self-signup. Those users still need an explicit grant on **Tool Policy**, verified per [the admin manual §4.2](docs/admin_manual_管理员使用手册.md).
+> **Note**: no new user, self-registered or created from the Identity page, gets a per-user tool grant any more: their tools come from their **brand**'s layer (the Identity page picks the brand at creation; self-signup binds the brand of the app client used). Give a user an explicit Allow or Block on **Tool Policy** only when they should differ from their brand, verified per [the admin manual §4.2](docs/admin_manual_管理员使用手册.md).
 
 ### Generate test data (simulated users)
 

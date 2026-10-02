@@ -247,8 +247,11 @@ def test_no_images_still_routes_to_kimi(agent_mod):
         # rather than ignored: a default of True would put JSON in front of every
         # chatbot user, and this is the call site that decides.
         json_output=False,
-        # Per-user DynamoDB rows are read by the token's sub, Memory by the email.
+        # Per-user DynamoDB rows are read by the token's sub, Memory by
+        # `{brand}_{sub}`, and the brand layer of every layered object by the
+        # token's brand claim.
         user_key="sub-test",
+        brand="aws-a",
     )
     assert out == {"response": "OK", "status": "success"}
 

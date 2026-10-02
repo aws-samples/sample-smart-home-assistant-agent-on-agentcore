@@ -704,7 +704,10 @@ export class SmartHomeStack extends cdk.Stack {
 
     // ========================
     // Lambda - User Init (Cognito Post-Confirmation trigger)
-    // Auto-provisions all tool permissions for newly confirmed users.
+    // Binds a new user to the brand of the app they signed up through, and creates
+    // their knowledge-base folder. It grants no tools: the brand layer's Cedar
+    // permit covers every user of the brand (shared/tool_grants.py), so it needs no
+    // policy-engine or gateway permissions either.
     // Separate Lambda to avoid circular dependency with admin API's Cognito authorizer.
     // ========================
     const userInitLambda = new lambda.Function(this, "UserInitLambda", {
@@ -716,60 +719,10 @@ export class SmartHomeStack extends cdk.Stack {
       memorySize: 256,
       environment: {
         SKILLS_TABLE_NAME: skillsTable.tableName,
-        GATEWAY_ID: "PLACEHOLDER_SET_BY_SETUP_SCRIPT",
       },
       logRetention: logs.RetentionDays.ONE_WEEK,
     });
     skillsTable.grantReadWriteData(userInitLambda);
-
-    // Grant permissions for AgentCore Gateway tools and policy management
-    userInitLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: [
-        "bedrock-agentcore:CreatePolicyEngine",
-        "bedrock-agentcore:GetPolicyEngine",
-        "bedrock-agentcore:ListPolicyEngines",
-        "bedrock-agentcore:CreatePolicy",
-        "bedrock-agentcore:UpdatePolicy",
-        "bedrock-agentcore:DeletePolicy",
-        "bedrock-agentcore:ListPolicies",
-        "bedrock-agentcore:GetPolicy",
-        "bedrock-agentcore:ManageAdminPolicy",
-        "bedrock-agentcore:ManageResourceScopedPolicy",
-        "bedrock-agentcore:GetGateway",
-        "bedrock-agentcore:UpdateGateway",
-        "bedrock-agentcore:ListGatewayTargets",
-        "bedrock-agentcore:GetGatewayTarget",
-        // REQUIRED for CreatePolicy/UpdatePolicy to succeed: the policy engine
-        // calls back into the gateway while attaching a policy. Without it the
-        // policy lands in UPDATE_FAILED ("Insufficient permissions to call
-        // gateway with ID ...") while the API still returns 200 — the gateway
-        // then serves ZERO tools to that user and the agent degrades to a
-        // polite refusal with nothing logged as an error anywhere.
-        "bedrock-agentcore:InvokeGateway",
-      ],
-      resources: ["*"],
-    }));
-
-    // S3 read for gateway tool schemas stored in CDK assets bucket
-    userInitLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["s3:GetObject"],
-      resources: [`arn:aws:s3:::cdk-*-assets-${cdk.Aws.ACCOUNT_ID}-${cdk.Aws.REGION}/*`],
-    }));
-
-    // iam:PassRole + PutRolePolicy for gateway policy engine association
-    userInitLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["iam:PassRole", "iam:PutRolePolicy"],
-      resources: ["*"],
-      conditions: {
-        StringEquals: {
-          "iam:PassedToService": "bedrock-agentcore.amazonaws.com",
-        },
-      },
-    }));
-    userInitLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["iam:PutRolePolicy"],
-      resources: ["arn:aws:iam::*:role/AgentCore-*"],
-    }));
 
     userPool.addTrigger(cognito.UserPoolOperation.POST_CONFIRMATION, userInitLambda);
 
@@ -1015,6 +968,17 @@ export class SmartHomeStack extends cdk.Stack {
       .addResource("dashboard")
       .addMethod("GET", dashboardIntegration, authMethodOptions);
 
+    // The brand registry for the console's scope pickers and Brands page —
+    // GET /brands. Same plain-Integration trick, one wildcard permission: the
+    // resource policy read back at 12.4 KB over 30 statements (2026-10-02).
+    adminLambda.addPermission("AdminApiBrandsInvoke", {
+      principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+      sourceArn: `arn:aws:execute-api:${this.region}:${this.account}:${adminApi.restApiId}/*/*/brands`,
+    });
+    adminApi.root
+      .addResource("brands")
+      .addMethod("GET", dashboardIntegration, authMethodOptions);
+
     // NOTE: Browser-session + workspace-file probing does NOT get its own
     // API Gateway path because the admin Lambda's auto-generated resource
     // policy is already at the 20 KB cap (see the similar note for prompt
@@ -1195,10 +1159,10 @@ export class SmartHomeStack extends cdk.Stack {
         // GATE now, so a non-conformant agent cannot be published by clicking
         // Approve.
         "bedrock-agentcore:GetAgentRuntime",
-        // See the userInitLambda grant above — CreatePolicy/UpdatePolicy fail
-        // silently (policy → UPDATE_FAILED, gateway serves 0 tools, API still
-        // 200) without InvokeGateway. This is why only 5 of 30 users had
-        // working tool permissions.
+        // CreatePolicy/UpdatePolicy fail silently without it (policy ->
+        // UPDATE_FAILED, gateway serves 0 tools, API still 200): the policy
+        // engine calls back into the gateway while attaching a policy. This is
+        // why only 5 of 30 users once had working tool permissions.
         "bedrock-agentcore:InvokeGateway",
       ],
       resources: ["*"],

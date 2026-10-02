@@ -240,3 +240,14 @@ def test_read_intent_missing_row_is_no_grants():
     table = MagicMock()
     table.get_item.return_value = {}
     assert sp.read_intent(table, "alice") == {}
+
+
+def test_three_layers_most_specific_wins_per_sub_agent():
+    """Platform, then brand, then user (shared/config_layers.py)."""
+    platform = {"rec-energy": ["advise", "forecast"], "rec-qa": ["answer"]}
+    brand = {"rec-energy": []}                      # the brand blocks energy
+    user = {"rec-energy": ["advise"]}               # one user gets one skill back
+    assert sp.effective_grants(platform, brand, {}) == {"rec-energy": [], "rec-qa": ["answer"]}
+    assert sp.effective_grants(platform, brand, user) == {"rec-energy": ["advise"],
+                                                          "rec-qa": ["answer"]}
+    assert sp.effective_grants(platform, {}, {}) == platform

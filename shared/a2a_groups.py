@@ -12,8 +12,9 @@ deployment units derive these strings independently:
   - `a2a-agent-registry/deploy.py`      writes the authorizer's match list
   - `a2a-agent-registry/common/server.py`  derives the caller's skill set
   - `cdk/lambda/admin-api`             materialises DDB intent into memberships
-  - `cdk/lambda/pre-token`             injects GLOBAL grants into the claim itself,
-                                       with no membership behind them
+  - `cdk/lambda/pre-token`             writes the claim itself from all three grant
+                                       layers (platform, brand, user), with no
+                                       membership needed behind a group
   - `agent/`                           decides which `a2a_*` tools to register
 
 The trigger is worth calling out: it makes a group name that appears in the claim
@@ -56,7 +57,34 @@ The grant side must emit `a2a-<agent>` BEFORE any authorizer starts requiring it
 Flip the authorizer first and every already-granted user is refused until the next
 materialisation reaches them. `check` in `shared/a2a_conformance.py` accepts a
 skill-group-only authorizer as INFO rather than CLOSED for exactly this window: such
-a runtime is not broken, it is merely still coupled.
+a runtime is not broken, it is merely still coupled. The wildcard below ends that
+window: a folded claim carries no per-skill group, so a skill-group-only authorizer
+refuses every caller granted all of its skills. (All eight built-in runtimes read
+back door-only on 2026-10-02.)
+
+The wildcard: `a2a-<agent>.*` means every skill the agent has
+-------------------------------------------------------------
+A third shape, and it exists for TOKEN SIZE only. Every group rides in the idToken,
+and the voice client refuses a token whose base64url form passes 4096 characters
+(chatbot/src/api/wsBearer.ts). A user granted every skill of all eight built-in
+agents carried 29 groups, about 1.2 KB of claim, which puts a federated user's voice
+token within a few groups of that limit. Folded, the same grant is one door group
+plus one `.*` per agent.
+
+  - Written ONLY into the claim, by the pre-token trigger (`compress`), and only when
+    the effective grant covers every skill the agent's Registry card has at that
+    moment. Memberships stay per-skill: they are what an admin edits, and a
+    membership named `*` would survive the card gaining a skill nobody granted.
+  - Every reader expands it (`expand_skills`) to the skills of THAT agent: its own
+    card's skills in the container, the Registry card's in the orchestrator. Keyed
+    by agent like every other group, so a `*` on one agent can never reach another.
+  - `*` is outside `_SAFE`, so no real skill id collides with it, and it is legal
+    only as the ENTIRE skill part. `a2a-x.a*` and `a2a-*.s` decode to nothing.
+
+The cost, stated rather than discovered: a `*` is resolved when it is READ, so a
+skill added to the card is covered by an already-issued token until that token is
+refreshed (one idToken lifetime). The next token is built against the new catalog,
+no longer covers it, and goes back to per-skill groups.
 """
 
 from __future__ import annotations
@@ -79,6 +107,9 @@ SEPARATOR = "."
 # that one of the four callers derives differently.
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
+# The skill part meaning "every skill this agent has". Only ever a whole skill part.
+WILDCARD = "*"
+
 MAX_GROUP_NAME = 128
 
 
@@ -91,14 +122,18 @@ def group_name(agent_name: str, skill_id: str) -> str:
 
     >>> group_name("knowledge-qa-agent", "answer_from_docs")
     'a2a-knowledge-qa-agent.answer_from_docs'
+    >>> group_name("knowledge-qa-agent", WILDCARD)
+    'a2a-knowledge-qa-agent.*'
 
     Raises rather than sanitising. A sanitised name is a name some other caller
     will sanitise differently, and the failure is silent in both directions.
+    `WILDCARD` is accepted as a skill id only on its own; see the module docstring
+    for who may write it.
     """
     agent, skill = (agent_name or "").strip(), (skill_id or "").strip()
     if not _SAFE.match(agent):
         raise GroupNameError(f"agent name {agent_name!r} is not group-name safe")
-    if not _SAFE.match(skill):
+    if skill != WILDCARD and not _SAFE.match(skill):
         raise GroupNameError(f"skill id {skill_id!r} is not group-name safe")
     name = f"{GROUP_PREFIX}{agent}{SEPARATOR}{skill}"
     if len(name) > MAX_GROUP_NAME:
@@ -141,12 +176,20 @@ def parse_group(name: str) -> tuple[str, str] | None:
     as one would invent a skill named "" and offer the orchestrator a tool for it.
     Use `agent_of_group` when the question is "which agent does this group belong
     to", which is what a revocation sweep asks.
+
+    `a2a-<agent>.*` decodes to `(agent, WILDCARD)`, which a reader must expand with
+    `expand_skills` before comparing it to anything. A `*` anywhere else (`a2a-x.a*`,
+    `a2a-*.s`) is None: half a wildcard is not a pattern this convention has, and
+    decoding it as a literal would be one reader's guess another reader does not
+    make.
     """
     if not name or not name.startswith(GROUP_PREFIX):
         return None
     body = name[len(GROUP_PREFIX):]
     agent, sep, skill = body.partition(SEPARATOR)
     if not sep or not agent or not skill:
+        return None
+    if WILDCARD in agent or (WILDCARD in skill and skill != WILDCARD):
         return None
     return agent, skill
 
@@ -169,6 +212,8 @@ def agent_of_group(name: str) -> str | None:
     if not name or not name.startswith(GROUP_PREFIX):
         return None
     agent = name[len(GROUP_PREFIX):].partition(SEPARATOR)[0]
+    if WILDCARD in agent:
+        return None  # a wildcard never names an agent
     return agent or None
 
 
@@ -178,6 +223,10 @@ def grants_from_claim(groups: list[str] | tuple[str, ...] | None) -> dict[str, l
     Groups that are not ours are ignored rather than rejected: the same claim
     carries `admin`, and a pool is free to hold groups this system knows nothing
     about.
+
+    A wildcard group comes back as the literal `WILDCARD` in that agent's list. It
+    is not expanded here because this module does not know any card's skills; the
+    caller does, and must pass the list through `expand_skills`.
     """
     out: dict[str, set[str]] = {}
     for raw in groups or ():
@@ -191,13 +240,90 @@ def grants_from_claim(groups: list[str] | tuple[str, ...] | None) -> dict[str, l
 
 def skills_for_agent(groups: list[str] | tuple[str, ...] | None,
                      agent_name: str) -> frozenset[str]:
-    """The skills the claim grants on one agent. Empty means no access at all."""
+    """The skills the claim grants on one agent. Empty means no access at all.
+
+    May contain `WILDCARD`; see `expand_skills`.
+    """
     return frozenset(grants_from_claim(groups).get(agent_name, ()))
 
 
 def skill_groups_for_agent(agent_name: str, skill_ids) -> list[str]:
     """One group per skill — what an admin hands out, and what the container reads."""
     return [group_name(agent_name, s) for s in sorted(set(skill_ids))]
+
+
+def expand_skills(granted, card_skill_ids) -> frozenset[str]:
+    """`granted` with `WILDCARD` replaced by every id in `card_skill_ids`.
+
+    >>> sorted(expand_skills({"*"}, ["a", "b"]))
+    ['a', 'b']
+    >>> sorted(expand_skills({"a"}, ["a", "b"]))
+    ['a']
+
+    `card_skill_ids` must be the skills of the SAME agent `granted` was read for —
+    the container's own card, or the orchestrator's Registry card for that name.
+    That is the whole cross-agent guarantee: `grants_from_claim` keys by agent, so
+    the only skills a `*` can become are the ones its own agent publishes.
+
+    Literal ids pass through untouched, published or not, so every caller keeps
+    filtering against the card exactly as it did before the wildcard existed.
+    """
+    out = {str(s) for s in (granted or ()) if s}
+    if WILDCARD in out:
+        out.discard(WILDCARD)
+        out.update(str(s) for s in (card_skill_ids or ()) if s)
+    return frozenset(out)
+
+
+def compress(groups, skills_by_agent: dict) -> list[str]:
+    """The claim with each FULLY granted agent's skill groups folded into `.*`.
+
+    >>> compress(["admin", "a2a-x", "a2a-x.a", "a2a-x.b", "a2a-y", "a2a-y.a"],
+    ...          {"x": ["a", "b"], "y": ["a", "b"]})
+    ['admin', 'a2a-x', 'a2a-x.*', 'a2a-y', 'a2a-y.a']
+
+    `skills_by_agent` is `{agentCardName: [skill_id, ...]}` from the Registry
+    catalog. An agent's skill groups are folded when they cover every skill its
+    card publishes, or when the claim already holds its `.*`; the wildcard takes the
+    place of the first of them, so the order is otherwise unchanged. Door groups,
+    other agents' groups and groups that are not ours pass through as they came.
+
+    Never folds what it cannot prove. An agent absent from the catalog, or whose
+    card lists no skills, keeps its per-skill groups: those are always correct, and
+    a `*` built from a guess would grant whatever that card turns out to have.
+    Skill groups for skills the card no longer publishes are dropped with the rest,
+    because the wildcard grants everything they could.
+
+    Only the pre-token trigger calls this. See the module docstring for why a
+    membership is never named `*`.
+    """
+    groups = list(groups or ())
+    held: dict[str, set[str]] = {}
+    for raw in groups:
+        parsed = parse_group(str(raw))
+        if parsed is not None:
+            held.setdefault(parsed[0], set()).add(parsed[1])
+
+    wildcard_for: dict[str, str] = {}
+    for agent, skills in held.items():
+        published = {str(s) for s in (skills_by_agent or {}).get(agent) or () if s}
+        if WILDCARD in skills or (published and published <= skills):
+            try:
+                wildcard_for[agent] = group_name(agent, WILDCARD)
+            except GroupNameError:
+                continue  # leave an unencodable agent's groups exactly as they were
+
+    out: list[str] = []
+    emitted: set[str] = set()
+    for raw in groups:
+        parsed = parse_group(str(raw))
+        if parsed is None or parsed[0] not in wildcard_for:
+            out.append(raw)
+            continue
+        if parsed[0] not in emitted:
+            emitted.add(parsed[0])
+            out.append(wildcard_for[parsed[0]])
+    return out
 
 
 def authorizer_groups(agent_name: str, skill_ids=()) -> list[str]:

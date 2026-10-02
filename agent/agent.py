@@ -38,6 +38,7 @@ import a2a_groups
 from a2a_grants import grants_from_user_token
 # The verified caller of a request. Identity is read from the token only.
 import caller
+import config_layers
 # Binds a runtime session to the first verified user who uses it.
 import session_guard
 import skill_policy
@@ -101,42 +102,40 @@ def _get_dynamodb():
 # `__prompt_<type>__`) are keyed by the caller's Cognito `sub` — `Caller.user_key`.
 # NOT by email: several brands share one user pool, and a brand that federates its
 # own IdP can produce a user with the same email as another brand's user. Keyed by
-# email, the two would share skills, settings and prompts. Memory is the one store
-# still keyed by email (`Caller.actor_id`); it is migrated separately.
+# email, the two would share skills, settings and prompts. Memory is keyed by
+# `{brand}_{sub}` (`Caller.actor_id`).
+#
+# Each of these objects has three layers, read platform -> brand -> user
+# (config_layers.py): `__global__`, `__brand_<id>__` for the caller's brand claim,
+# and the sub.
 _NOT_A_USER_KEY = ("", "default", "__global__")
 
 
-def load_skills_from_dynamodb(user_key: str) -> list:
-    """Load global + user-specific skills from DynamoDB, return list of Skill instances.
+def load_skills_from_dynamodb(user_key: str, brand: str = "") -> list:
+    """The caller's skills: platform UNION brand UNION user, as Skill instances.
 
-    `user_key` is the caller's Cognito sub (see `_NOT_A_USER_KEY` above).
+    A layer replaces a same-named skill from a less specific one. `user_key` is the
+    caller's Cognito sub (see `_NOT_A_USER_KEY` above); `brand` is the verified
+    token's brand claim, and without one no brand's skills are read.
+
+    Reserved `__x__` rows share each partition (settings, prompts, policies) and
+    are not skills. They used to be loaded as skills named `__settings__` and the
+    like, which put an empty skill per reserved row into the model's catalogue.
     """
     table = _get_dynamodb().Table(SKILLS_TABLE_NAME)
     skills_by_name = {}
 
-    resp = table.query(KeyConditionExpression=Key("userId").eq("__global__"))
-    for item in resp.get("Items", []):
-        allowed_tools = item.get("allowedTools")
-        if isinstance(allowed_tools, set):
-            allowed_tools = list(allowed_tools)
-        skills_by_name[item["skillName"]] = Skill(
-            name=item["skillName"],
-            description=item.get("description", ""),
-            instructions=item.get("instructions", ""),
-            allowed_tools=allowed_tools,
-            license=item.get("license"),
-            compatibility=item.get("compatibility"),
-            metadata=item.get("metadata") or {},
-        )
-
-    if user_key and user_key not in _NOT_A_USER_KEY:
-        resp = table.query(KeyConditionExpression=Key("userId").eq(user_key))
+    for scope in config_layers.scopes(brand, user_key):
+        resp = table.query(KeyConditionExpression=Key("userId").eq(scope))
         for item in resp.get("Items", []):
+            name = item["skillName"]
+            if name.startswith("__") and name.endswith("__"):
+                continue
             allowed_tools = item.get("allowedTools")
             if isinstance(allowed_tools, set):
                 allowed_tools = list(allowed_tools)
-            skills_by_name[item["skillName"]] = Skill(
-                name=item["skillName"],
+            skills_by_name[name] = Skill(
+                name=name,
                 description=item.get("description", ""),
                 instructions=item.get("instructions", ""),
                 allowed_tools=allowed_tools,
@@ -146,30 +145,40 @@ def load_skills_from_dynamodb(user_key: str) -> list:
             )
 
     # The ONE subtraction in an additive model, applied after the merge: skills an
-    # admin has disabled for this user on the Skills page. See skill_policy.py.
+    # admin has disabled for this brand or this user on the Skills page. See
+    # skill_policy.py.
     return skill_policy.apply_disabled(
         list(skills_by_name.values()),
-        skill_policy.read_disabled(table, user_key))
+        skill_policy.read_disabled(table, user_key, brand=brand))
 
 
-def load_user_settings(user_key: str) -> dict:
-    """The `__settings__` model choice: the user's (by sub), else the global one."""
+def load_user_settings(user_key: str, brand: str = "") -> dict:
+    """The `__settings__` model choices: the user's (by sub), else the brand's, else
+    the platform's, for the text model and the vision model independently. A key
+    is absent when no layer sets it, and the agent uses its environment's.
+
+    Independently, because they are set independently: a row that sets only
+    `visionModelId` used to be skipped (the loop wanted `modelId`) and the vision
+    model was never returned at all, so every per-user and platform vision choice
+    silently fell back to VISION_MODEL_ID.
+    """
     table = _get_dynamodb().Table(SKILLS_TABLE_NAME)
-    for uid in [user_key, "__global__"]:
-        if not uid or uid == "default":
-            continue
-        resp = table.get_item(Key={"userId": uid, "skillName": "__settings__"})
-        item = resp.get("Item")
-        if item and item.get("modelId"):
+    out: dict = {}
+    for uid in reversed(config_layers.scopes(brand, user_key)):
+        item = table.get_item(
+            Key={"userId": uid, "skillName": "__settings__"}).get("Item") or {}
+        if "modelId" not in out and item.get("modelId"):
             # `modelEndpoint` rides along with the model it describes. It is a
             # HINT, not a requirement: an older row predating this field, or one a
             # deploy has rewritten, simply has no endpoint and model_provider
             # works it out instead.
-            return {
-                "modelId": item["modelId"],
-                "modelEndpoint": item.get("modelEndpoint", ""),
-            }
-    return {}
+            out["modelId"] = item["modelId"]
+            out["modelEndpoint"] = item.get("modelEndpoint", "")
+        if "visionModelId" not in out and item.get("visionModelId"):
+            out["visionModelId"] = item["visionModelId"]
+        if "modelId" in out and "visionModelId" in out:
+            break
+    return out
 
 
 
@@ -179,7 +188,8 @@ def load_user_settings(user_key: str) -> dict:
 
 
 def load_system_prompt(user_key: str, agent_type: str,
-                       headers: dict | None = None) -> str | None:
+                       headers: dict | None = None, brand: str = "",
+                       factory: str | None = None) -> str | None:
     """Resolve the active system prompt for this user/agent.
 
     Mode-aware. On the bundles runtime (ENABLE_BUNDLE_HOOK=1), this function
@@ -191,11 +201,18 @@ def load_system_prompt(user_key: str, agent_type: str,
     constant. Keeping the two paths in different functions makes each
     runtime's prompt-resolution behavior single-purpose.
 
-    On the default runtime, this is the §8.10 additive resolution:
-      1. Read (__global__, __prompt_{type}__) → returns "" if missing.
-      2. Read (user_key,    __prompt_{type}__) → returns "" if missing.
-         `user_key` is the caller's Cognito sub, never the email.
-      3. Concatenate non-empty parts with "\\n\\n". None when both empty.
+    On the default runtime, the three layers (config_layers.py):
+      1. platform  (__global__, __prompt_{type}__) — the console edits the WHOLE
+         prompt here, so when it is set it stands in for `factory`;
+      2. brand     (__brand_<id>__, ...) — the brand's persona, appended;
+      3. user      (user_key, ...) — the user's addendum, appended. `user_key` is
+         the caller's Cognito sub, never the email.
+    Joined with "\\n\\n". None when no layer has a row, so the caller keeps its
+    own default.
+
+    A brand or user layer is an ADDENDUM: it never replaces the factory prompt.
+    It used to — a user row with no platform row came back on its own, and the
+    agent ran with the addendum as its entire system prompt.
     """
     if os.environ.get("ENABLE_BUNDLE_HOOK") == "1":
         return None
@@ -213,11 +230,12 @@ def load_system_prompt(user_key: str, agent_type: str,
         body = item.get("promptBody") if item else None
         return body.strip() if isinstance(body, str) else ""
 
-    global_body = _read("__global__")
-    user_body = _read(user_key) if user_key != "__global__" else ""
-
-    parts = [p for p in (global_body, user_body) if p]
-    return "\n\n".join(parts) if parts else None
+    layers = config_layers.scopes(brand, user_key)
+    bodies = [_read(uid) for uid in layers]
+    if not any(bodies):
+        return None
+    base = bodies[0] or (SYSTEM_PROMPT if factory is None else factory)
+    return "\n\n".join(p for p in [base, *bodies[1:]] if p)
 
 
 _static_skills_plugin = AgentSkills(skills="./skills/")
@@ -583,13 +601,11 @@ def get_mcp_tools(mcp_client):
     return tools
 
 
-def _extract_sub_from_auth(auth_header: str | None) -> str | None:
-    """Decode the Cognito `sub` from the forwarded idToken. Used to scope
-    MCP tool calls (device control, device discovery) so the LLM cannot
-    forge another user's identity — the sub comes from a token the runtime
-    has already validated."""
+def _claims_from_auth(auth_header: str | None) -> dict:
+    """The claims of the forwarded idToken, unverified — the runtime and
+    `caller.verified_caller` have already verified it. `{}` when unreadable."""
     if not auth_header:
-        return None
+        return {}
     try:
         import base64 as _b64
         token = auth_header
@@ -597,17 +613,26 @@ def _extract_sub_from_auth(auth_header: str | None) -> str | None:
             token = token.split(" ", 1)[1]
         parts = token.split(".")
         if len(parts) < 2:
-            return None
+            return {}
         payload = parts[1] + "=" * (-len(parts[1]) % 4)
         claims = json.loads(_b64.urlsafe_b64decode(payload))
-        sub = claims.get("sub")
-        return sub if sub else None
+        return claims if isinstance(claims, dict) else {}
     except Exception:
-        return None
+        return {}
+
+
+def _extract_sub_from_auth(auth_header: str | None) -> str | None:
+    """Decode the Cognito `sub` from the forwarded idToken. Used to scope
+    MCP tool calls (device control, device discovery) so the LLM cannot
+    forge another user's identity — the sub comes from a token the runtime
+    has already validated."""
+    sub = _claims_from_auth(auth_header).get("sub")
+    return sub if sub else None
 
 
 def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=None,
-                 headers=None, on_event=None, json_output=False, user_key=None):
+                 headers=None, on_event=None, json_output=False, user_key=None,
+                 brand=None):
     """One agent turn.
 
     Two identities, deliberately separate. `actor_id` names the AgentCore Memory
@@ -616,9 +641,13 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
     code-interpreter session rows are keyed by. Omitted, it is taken from the sub
     of the token in `auth_header`; it NEVER falls back to `actor_id`, because
     reading per-user rows by email is the cross-brand leak this split closes.
+    `brand` picks the brand layer of every layered object; omitted, it is the
+    token's brand claim.
     """
     if user_key is None:
         user_key = _extract_sub_from_auth(auth_header) or ""
+    if brand is None:
+        brand = str(_claims_from_auth(auth_header).get("brand") or "")
     session_manager = get_memory_session_manager(session_id, actor_id)
 
     skills = None
@@ -627,11 +656,11 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
     user_system_prompt = None
     if SKILLS_TABLE_NAME:
         try:
-            skills = load_skills_from_dynamodb(user_key)
+            skills = load_skills_from_dynamodb(user_key, brand=brand)
         except Exception as e:
             logger.warning(f"DynamoDB skill load failed, using filesystem fallback: {e}")
         try:
-            settings = load_user_settings(user_key)
+            settings = load_user_settings(user_key, brand=brand)
             user_model_id = settings.get("modelId") or None
             user_model_endpoint = settings.get("modelEndpoint") or None
             if user_model_id:
@@ -639,7 +668,8 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
         except Exception as e:
             logger.warning(f"Failed to load user settings: {e}")
         try:
-            user_system_prompt = load_system_prompt(user_key, "text", headers=headers)
+            user_system_prompt = load_system_prompt(user_key, "text", headers=headers,
+                                                    brand=brand)
             if user_system_prompt:
                 logger.info(f"Using per-user/global text system prompt override for actor {actor_id}")
         except Exception as e:
@@ -1399,7 +1429,7 @@ def handle_invocation(payload, context):
         # used for the text agent's modelId.
         user_vision_model = None
         try:
-            settings = load_user_settings(user_key)
+            settings = load_user_settings(user_key, brand=who.brand)
             user_vision_model = settings.get("visionModelId") or None
             if user_vision_model:
                 logger.info(f"Using per-user vision model: {user_vision_model} for actor {actor_id}")
@@ -1445,7 +1475,7 @@ def handle_invocation(payload, context):
                 effect_response = invoke_agent(
                     effect_prompt, session_id=session_id, actor_id=actor_id,
                     auth_header=auth_header, headers=request_headers,
-                    user_key=user_key)
+                    user_key=user_key, brand=who.brand)
             except Exception:
                 # The caption is a real answer on its own, so a failure here
                 # degrades to it rather than losing the turn.
@@ -1477,11 +1507,12 @@ def handle_invocation(payload, context):
     if payload.get("stream"):
         return _stream_invocation(prompt, session_id, actor_id, auth_header,
                                   request_headers, json_output=json_output,
-                                  user_key=user_key)
+                                  user_key=user_key, brand=who.brand)
 
     response = invoke_agent(prompt, session_id=session_id, actor_id=actor_id,
                             auth_header=auth_header, headers=request_headers,
-                            json_output=json_output, user_key=user_key)
+                            json_output=json_output, user_key=user_key,
+                            brand=who.brand)
     return {"response": response, "status": "success",
             # Echoed so a caller can tell a JSON-mode reply from a prose one
             # without re-reading its own request — a script that fed a prose reply
@@ -1490,7 +1521,7 @@ def handle_invocation(payload, context):
 
 
 def _stream_invocation(prompt, session_id, actor_id, auth_header, request_headers,
-                       json_output=False, user_key=None):
+                       json_output=False, user_key=None, brand=None):
     """Yield SSE frames: `progress` per tool call, then one `answer`.
 
     A generator, so BedrockAgentCoreApp wraps it in a StreamingResponse. The agent
@@ -1515,7 +1546,7 @@ def _stream_invocation(prompt, session_id, actor_id, auth_header, request_header
                 prompt, session_id=session_id, actor_id=actor_id,
                 auth_header=auth_header, headers=request_headers,
                 on_event=lambda kind, detail: events.put((kind, detail)),
-                json_output=json_output, user_key=user_key,
+                json_output=json_output, user_key=user_key, brand=brand,
             )
             events.put(("answer", answer))
         except Exception as exc:  # noqa: BLE001

@@ -26,6 +26,11 @@ import runtime_inbound  # noqa: E402
 # Binds each per-user tool's `user_id` argument to the verified caller (Cedar).
 import tool_binding  # noqa: E402
 import admin_credentials  # noqa: E402
+# Tool grants per layer -> Cedar, the same module the admin API compiles with, so
+# the new-tool back-fill writes exactly the statements a permission save would.
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "shared"))
+import tool_grants  # noqa: E402
 
 STACK_NAME = "SmartHomeAssistantStack"
 REGION = os.environ.get("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-west-2"))
@@ -682,7 +687,7 @@ def _ensure_gateway_can_invoke(ac_control, gateway_id: str, lambda_arns: list) -
     CLI's CloudFormation stack and only lists the Lambdas that were attached via
     `agentcore add gateway-target` at project-creation time. Editing it would be
     overwritten on the next `agentcore deploy`, so this writes a SEPARATE inline
-    policy — the same approach `user-init`'s `PolicyEngineAccess` grant takes.
+    policy.
     Rewritten on every run so drift gets corrected.
     """
     gw = ac_control.get_gateway(gatewayIdentifier=gateway_id)
@@ -730,16 +735,17 @@ def ensure_device_read_and_nav_tools(gateway_id: str, query_lambda_arn: str,
        iot-query shipped with CDK wiring and tests but was never registered, so
        the agent could not see it and "what is the temperature now" had no data
        source at all.
-    2. Back-fill the new tools onto every existing `__permissions__` row and
-       rebuild the Cedar policies. `user-init` auto-provisions all gateway tools,
-       but only for users confirmed AFTER the tool existed; everyone who signed
-       up earlier keeps their old list, so a new tool is default-denied for all
-       of them.
+    2. Back-fill the new tools onto the brand and user layers that hold the
+       gateway's tools, and rebuild their Cedar policies (`_grant_new_tools`). A
+       layer's row lists tools by name, so a tool registered after the row was
+       written is default-denied for everyone the row covers.
 
     Returns the tool names that were registered. Idempotent: re-running updates
-    the schemas in place and skips users who already hold the tools.
+    the schemas in place and skips rows that already hold the tools.
     """
     new_tool_names = []
+    # tool -> the target it is registered on, which names its Cedar action.
+    new_tools = {}
     if not gateway_id or not (query_lambda_arn or nav_lambda_arn or control_lambda_arn):
         return new_tool_names
 
@@ -761,6 +767,8 @@ def ensure_device_read_and_nav_tools(gateway_id: str, query_lambda_arn: str,
                 ac_control, gateway_id, "SmartHomeDeviceQuery",
                 query_lambda_arn, _iot_query_tool_schema())
             new_tool_names += ["query_device_state", "query_sensor_history"]
+            new_tools.update(query_device_state="SmartHomeDeviceQuery",
+                             query_sensor_history="SmartHomeDeviceQuery")
         except Exception as e:
             print(f"  Warning: Failed to register device-query target: {e}")
     else:
@@ -773,6 +781,7 @@ def ensure_device_read_and_nav_tools(gateway_id: str, query_lambda_arn: str,
                 ac_control, gateway_id, "SmartHomeNavigation",
                 nav_lambda_arn, _nav_deeplink_tool_schema())
             new_tool_names.append("navigate_to_page")
+            new_tools["navigate_to_page"] = "SmartHomeNavigation"
         except Exception as e:
             print(f"  Warning: Failed to register navigation target: {e}")
     else:
@@ -800,176 +809,94 @@ def ensure_device_read_and_nav_tools(gateway_id: str, query_lambda_arn: str,
     if not new_tool_names:
         return new_tool_names
 
-    print("\nGranting the new tools to existing users and rebuilding Cedar "
+    print("\nGranting the new tools to existing layers and rebuilding Cedar "
           "policies...")
     try:
-        lambda_client = boto3.client("lambda", region_name=REGION)
         skills_table = boto3.resource(
             "dynamodb", region_name=REGION).Table(skills_table_name)
-
-        scan_kwargs = {
-            "FilterExpression": "skillName = :sk",
-            "ExpressionAttributeValues": {":sk": "__permissions__"},
-        }
-        perm_rows = []
-        while True:
-            resp = skills_table.scan(**scan_kwargs)
-            perm_rows.extend(resp.get("Items", []))
-            if "LastEvaluatedKey" not in resp:
-                break
-            scan_kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
-
-        # Write every user's row FIRST, then rebuild each tool's policy exactly
-        # once. Going through the admin Lambda's `PUT .../permissions` route per
-        # user would rebuild all three policies once per user (30 updates for 10
-        # users) — and because a Cedar policy rejects an update while the previous
-        # one is still settling, most of those fail. The policies are per-TOOL and
-        # rebuilt from a full table scan, so one rebuild after the last write
-        # covers everyone.
-        granted_users, grant_errors = 0, []
-        for row in perm_rows:
-            allowed = row.get("allowedTools", [])
-            if isinstance(allowed, set):
-                allowed = list(allowed)
-            missing = [t for t in new_tool_names if t not in allowed]
-            if not missing:
-                continue
-            try:
-                skills_table.update_item(
-                    Key={"userId": row["userId"], "skillName": "__permissions__"},
-                    UpdateExpression="SET allowedTools = :t, updatedAt = :u",
-                    ExpressionAttributeValues={
-                        ":t": list(allowed) + missing,
-                        ":u": datetime.now(timezone.utc).isoformat(
-                            timespec="milliseconds"),
-                    },
-                )
-                granted_users += 1
-            except Exception as e:
-                grant_errors.append(f"{row['userId']}: {e}")
-
-        print(f"  Granted {new_tool_names} to {granted_users} of "
-              f"{len(perm_rows)} existing user row(s)")
-        for err in grant_errors:
-            print(f"  Warning: row update failed for {err}")
-
-        # Rebuild through the admin Lambda rather than reimplementing Cedar
-        # statement construction here — a fourth copy of that builder would
-        # drift, and the Lambda already holds the IAM grants. The route needs a
-        # userId, so pass one whose row we just wrote and re-send its (already
-        # correct) tool list: rebuild_tool_policy scans the whole table, so the
-        # per-tool policy ends up covering every user regardless of which one the
-        # request names.
-        anchor = next((r for r in perm_rows if r.get("allowedTools")), None)
-        if anchor is None:
-            print("  Warning: no user has any tools — no Cedar policy to rebuild")
-        else:
-            anchor_tools = anchor.get("allowedTools", [])
-            if isinstance(anchor_tools, set):
-                anchor_tools = list(anchor_tools)
-            anchor_tools = sorted(set(list(anchor_tools) + new_tool_names))
-            payload = {
-                "resource": "/users/{userId}/permissions",
-                "httpMethod": "PUT",
-                "pathParameters": {"userId": anchor["userId"]},
-                "queryStringParameters": None,
-                "requestContext": {"authorizer": {"claims": {
-                    "cognito:groups": "admin",
-                    "email": "setup-agentcore-script",
-                }}},
-                "body": json.dumps({"allowedTools": anchor_tools}),
-            }
-            r = lambda_client.invoke(
-                FunctionName="smarthome-admin-api",
-                InvocationType="RequestResponse",
-                Payload=json.dumps(payload).encode(),
-            )
-            body = json.loads(r["Payload"].read() or b"{}")
-            if body.get("statusCode") != 200:
-                print(f"  Warning: policy rebuild returned {str(body)[:300]}")
-            else:
-                # The route answers 200 even when the Cedar half failed, listing
-                # the failures in `policyErrors` — so read that too.
-                inner = json.loads(body.get("body") or "{}")
-                if inner.get("policyErrors"):
-                    print(f"  Warning: policy rebuild errors: "
-                          f"{inner['policyErrors']}")
-                else:
-                    print(f"  Rebuilt Cedar policies for {new_tool_names}")
-
-        _verify_tool_policies(ac_control, skills_table, new_tool_names)
+        if not _grant_new_tools(ac_control, gateway_id, skills_table, new_tools):
+            print("  Warning: the new tools are not enforced as the rows say; see "
+                  "the VERIFY FAIL lines above")
     except Exception as e:
         print(f"  Warning: new-tool grant/policy step failed: {e}")
 
     return new_tool_names
 
 
-def _verify_tool_policies(ac_control, skills_table, tool_names: list) -> bool:
-    """Read each tool's Cedar policy back and report whether it can permit.
+def _grant_new_tools(ac_control, gateway_id: str, skills_table, new_tools: dict) -> bool:
+    """Give newly registered tools to the layers that hold the gateway's tools,
+    then rebuild and read back their Cedar policies.
 
-    The authorisation path answers 200 while leaving a policy ineffective, so a
-    successful call proves nothing. Four things have to hold, and each has been
-    seen to fail on its own:
-      - a policy is recorded for the tool at all
-      - the policy is ACTIVE (not CREATE_FAILED / UPDATE_FAILED)
-      - enforcementMode is ACTIVE rather than LOG_ONLY
-      - the action name carries the `{Target}___{tool}` prefix and the statement
-        names at least one principal — a bare tool name matches nothing the
-        Gateway emits, which denies every caller with no error anywhere
+    `new_tools` maps each tool to the target it is registered on, which names its
+    Cedar action (`{target}___{tool}`). Which rows gain a tool is
+    `tool_grants.backfill`: brand and user rows that already grant something and
+    do not deny it.
+
+    Every row is written FIRST and each tool's policies are rebuilt once
+    afterwards, from every layer, through tool_grants.rebuild: the code path the
+    admin API's permission save uses. This used to replay one user's save through
+    the admin Lambda instead. Once saves rebuilt only the tools whose membership
+    moved, that replay rebuilt nothing at all; and a rebuild from user rows alone
+    would have dropped every brand permit and every block on the next deploy.
+
+    Returns True when every policy reads back ACTIVE and saying what the rows say.
     """
-    engine_row = skills_table.get_item(
-        Key={"userId": "__system__", "skillName": "__policy_engine__"}
-    ).get("Item") or {}
-    engine_id = engine_row.get("policyEngineId", "")
-    if not engine_id:
-        print("  VERIFY FAIL: no policy engine recorded — Cedar is not enforcing "
-              "anything for the new tools")
-        return False
-
-    all_ok = True
-    for tool_name in tool_names:
-        row = skills_table.get_item(Key={
-            "userId": "__system__",
-            "skillName": f"__tool_policy_{tool_name}__",
-        }).get("Item")
-        if not row or not row.get("policyId"):
-            print(f"  VERIFY FAIL: no policy recorded for {tool_name} — the tool "
-                  f"will be denied for every user")
-            all_ok = False
+    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    granted, errors = [], []
+    for row in tool_grants.scan_rows(skills_table):
+        missing = tool_grants.backfill(row, new_tools)
+        if not missing:
             continue
-        # A policy read straight after an update reports UPDATING, which is
-        # transient rather than a failure — wait for it to settle before judging.
         try:
-            deadline = time.time() + 60
-            while True:
-                pol = ac_control.get_policy(
-                    policyEngineId=engine_id, policyId=row["policyId"])
-                if pol.get("status") not in ("CREATING", "UPDATING"):
-                    break
-                if time.time() >= deadline:
-                    break
-                time.sleep(3)
+            skills_table.update_item(
+                Key={"userId": row["userId"], "skillName": tool_grants.PERMISSIONS_SK},
+                UpdateExpression="SET allowedTools = :t, updatedAt = :u",
+                ExpressionAttributeValues={
+                    ":t": sorted(set(tool_grants.tool_names(row.get("allowedTools")))
+                                 | set(missing)),
+                    ":u": now,
+                },
+            )
+            granted.append(row["userId"])
         except Exception as e:
-            print(f"  VERIFY FAIL: could not read policy for {tool_name}: {e}")
-            all_ok = False
-            continue
+            errors.append(f"{row['userId']}: {e}")
+    brand_rows = sum(1 for key in granted if tool_grants.layer_of(key) == tool_grants.BRAND)
+    print(f"  Granted {sorted(new_tools)} to {len(granted)} row(s): {brand_rows} brand, "
+          f"{len(granted) - brand_rows} user")
+    for err in errors:
+        print(f"  Warning: row update failed for {err}")
 
-        stmt = pol.get("definition", {}).get("cedar", {}).get("statement", "")
-        status = pol.get("status", "")
-        mode = pol.get("enforcementMode", "")
-        action_prefixed = f'___{tool_name}"' in stmt
-        principals = stmt.count("principal.id")
-        print(f"  VERIFY {tool_name}: policy={row['policyId']} "
-              f"status={status or 'n/a'} mode={mode or 'n/a'} "
-              f"principals={principals} action_prefixed={action_prefixed}")
-        if status != "ACTIVE" or mode != "ACTIVE" or principals == 0 \
-                or not action_prefixed:
-            print(f"  VERIFY FAIL: {tool_name} policy exists but cannot permit "
-                  f"(status={status}, mode={mode}, principals={principals}, "
-                  f"action_prefixed={action_prefixed}). "
-                  f"Reasons: {pol.get('statusReasons')}")
-            all_ok = False
-    return all_ok
+    gw = ac_control.get_gateway(gatewayIdentifier=gateway_id)
+    engine_arn = (gw.get("policyEngineConfiguration") or {}).get("arn", "")
+    if not engine_arn:
+        print("  No policy engine is attached to the gateway, so nothing enforces "
+              "tool grants yet and there is no policy to rebuild (the admin API "
+              "attaches one on the first permission save)")
+        return not errors
+    targets = [
+        (tool_grants.Target(tool=tool, action_name=f"{target}___{tool}",
+                            gateway_arn=gw["gatewayArn"],
+                            engine_id=engine_arn.rsplit("/", 1)[-1],
+                            control=ac_control, region=REGION),
+         set(tool_grants.KINDS))
+        for tool, target in sorted(new_tools.items())
+    ]
+    rows = tool_grants.scan_rows(skills_table)
+    failures = tool_grants.rebuild(skills_table, targets, rows, now=now, timeout=180)
+    problems = tool_grants.verify(skills_table, targets, rows)
+    reported = set()
+    for f in failures + problems:
+        if (f["policy"], f["status"]) not in reported:
+            reported.add((f["policy"], f["status"]))
+            print(f"  VERIFY FAIL: {f['policy']} is {f['status']}: {f['reason']}")
+    if not (failures or problems):
+        for target, _ in targets:
+            layers = tool_grants.layers_for(target.tool, rows)
+            print(f"  VERIFY {target.tool}: ACTIVE, as the rows say (permit: "
+                  f"platform={layers.platform} brands={list(layers.brands)} "
+                  f"users={len(layers.users)}; forbid: brands="
+                  f"{list(layers.denied_brands)} users={len(layers.denied_users)})")
+    return not (errors or failures or problems)
 
 
 def _ensure_role(iam, name: str, trust_service: str, inline_policy: dict, description: str) -> str:
@@ -2730,24 +2657,9 @@ def main():
         except Exception as e:
             print(f"  Warning: Failed to patch admin Lambda: {e}")
 
-        # Patch user-init Lambda with GATEWAY_ID
-        try:
-            user_init_resp = lambda_client.get_function_configuration(
-                FunctionName="smarthome-user-init"
-            )
-            user_init_env = user_init_resp.get("Environment", {}).get("Variables", {})
-            user_init_env["GATEWAY_ID"] = gateway_id
-            if kb_docs_bucket:
-                user_init_env["KB_DOCS_BUCKET"] = kb_docs_bucket
-            lambda_client.update_function_configuration(
-                FunctionName="smarthome-user-init",
-                Environment={"Variables": user_init_env},
-            )
-            print(f"  Patched user-init Lambda with GATEWAY_ID={gateway_id}")
-            if kb_docs_bucket:
-                print(f"  Patched user-init Lambda with KB_DOCS_BUCKET={kb_docs_bucket}")
-        except Exception as e:
-            print(f"  Warning: Failed to patch user-init Lambda: {e}")
+        # user-init is no longer patched: it stopped granting tools at signup (the
+        # brand layer's permit covers new users), so it has no use for GATEWAY_ID,
+        # and KB_DOCS_BUCKET is declared on it in the CDK stack.
 
     # Patch KB Gateway target with inline tool schema.
     # agentcore deploy stores the schema in S3 which the Gateway may cache.
@@ -2798,16 +2710,17 @@ def main():
     )
 
     # Bind each per-user tool's `user_id` to the verified caller. Needs the policy
-    # engine on the gateway, which the first tool grant attaches (user-init /
-    # admin API); on a brand-new deployment with no users yet it is not there, and
-    # the binding must then be applied once a user exists — loudly, because a
-    # missing binding is a cross-user hole that nothing else reports.
+    # engine on the gateway, which the first saved tool grant attaches (the admin
+    # API, or scripts/migrate-tool-grants-to-layers.py for the brand layer); on a
+    # brand-new deployment with no grant yet it is not there, and the binding must
+    # then be applied once one exists — loudly, because a missing binding is a
+    # cross-user hole that nothing else reports.
     try:
         ensure_user_id_binding(gateway_id, outputs, mode="ACTIVE")
     except Exception as e:  # noqa: BLE001
         print("\n  !!! user_id binding NOT applied: "
               f"{e}\n  !!! Run `python scripts/setup-agentcore.py --only-tool-binding` "
-              "after the first user has signed up.\n")
+              "after the first tool grant is saved.\n")
 
     # --------------------------------------------------------
     # Create AgentCore Registry for Skill ERP + admin Import feature
