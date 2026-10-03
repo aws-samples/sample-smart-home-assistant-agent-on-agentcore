@@ -118,6 +118,9 @@ def restore_voice(ac_state: dict, cdk_out: dict, region: str) -> int:
     for k, v in (text.get("environmentVariables") or {}).items():
         if k.startswith("AGENTCORE_GATEWAY_") and (k.endswith("_URL") or k.endswith("_ARN")):
             env[k] = v
+    # And so is the memory it writes transcripts to and recalls from.
+    mem_env = runtime_inbound.memory_env(text.get("environmentVariables"))
+    env.update(mem_env)
     rt = runtime_inbound.wait_ready(ac, runtime_id)
     code = dict((text.get("agentRuntimeArtifact") or {}).get("codeConfiguration") or {})
     if not code:
@@ -131,6 +134,15 @@ def restore_voice(ac_state: dict, cdk_out: dict, region: str) -> int:
           f"with voice_agent.py, CUSTOM_JWT + env restored; waiting for READY...")
     runtime_inbound.verify_inbound(ac, runtime_id, authorizer, "voice runtime")
     print("  inbound auth read back: CUSTOM_JWT + Authorization allowlisted")
+    memory_id = mem_env.get("MEMORY_SMARTHOMEMEMORY_ID", "")
+    if memory_id:
+        account = boto3.client("sts", region_name=region).get_caller_identity()["Account"]
+        runtime_inbound.grant_voice_memory(
+            boto3.client("iam", region_name=region), rt["roleArn"].split("/")[-1],
+            f"arn:aws:bedrock-agentcore:{region}:{account}:memory/{memory_id}")
+        print(f"  memory {memory_id}: env + {runtime_inbound.VOICE_MEMORY_POLICY} on the voice role")
+    else:
+        print("  Warning: the text runtime has no MEMORY_SMARTHOMEMEMORY_ID; voice has no memory")
     return 0
 
 

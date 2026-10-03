@@ -333,6 +333,10 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <测试用户>  # Guardrail 拦截率、误报率与延迟
 ./venv/bin/python scripts/measure-sentiment.py          # 售后：Comprehend 情绪判定与三条转人工规则的命中
 ./venv/bin/python scripts/setup-contact-center.py --apply [--test-agents]  # 写 Connect 配置与各品牌队列；测试坐席口令只存 .e2e/（已 gitignore）
+./venv/bin/python scripts/measure-memory-recall.py      # 记忆：检索分数分布，阈值 vs 按排名截断
+./venv/bin/python scripts/measure-memory-use.py         # 记忆：模型拿到记忆后是否用上 / 是否声称"没有记忆"
+./venv/bin/python scripts/measure-memory-strategies.py  # 记忆：同样的对话，内置策略与家庭画像各存了什么（约 10 分钟）
+./venv/bin/python scripts/setup-memory-strategies.py --apply  # 记忆：收敛家庭画像自定义策略与它的执行角色
 ```
 
 已完成的优化：

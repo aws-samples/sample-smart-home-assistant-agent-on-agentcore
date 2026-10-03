@@ -177,3 +177,38 @@ def stop_session(bearer: str, runtime_arn: str, session_id: str, region: str,
             return False
         raise RuntimeError(f"stop {session_id}: HTTP {e.code} "
                            f"{e.read().decode('utf-8', 'replace')[:200]}") from e
+
+
+# ---------------------------------------------------------------------------
+# The voice runtime's memory
+# ---------------------------------------------------------------------------
+# The voice runtime writes each finalized transcript turn to the text runtime's
+# memory and, since 2026-10-03, recalls the user's household profile and
+# preferences into its system prompt (agent/voice_session.py). Both need the memory
+# id in its environment and the memory actions on its role. Neither was there: the
+# voice env was rebuilt from a fixed list that had no MEMORY_* key, so
+# persist_voice_transcript returned early on every turn, and its role had no
+# memory action, so it would have been denied anyway. Nothing failed loudly; voice
+# simply never wrote or read a memory. Both writers of the voice runtime
+# (setup-agentcore.py and restore-text-runtime-config.py --voice) call these.
+
+VOICE_MEMORY_POLICY = "VoiceMemoryAccess"
+VOICE_MEMORY_ACTIONS = [
+    "bedrock-agentcore:CreateEvent",
+    "bedrock-agentcore:ListMemoryRecords",
+    "bedrock-agentcore:RetrieveMemoryRecords",
+]
+
+
+def memory_env(text_env: dict) -> dict:
+    """The MEMORY_* variables the voice runtime copies from the text runtime."""
+    return {k: v for k, v in (text_env or {}).items() if k.startswith("MEMORY_") and v}
+
+
+def grant_voice_memory(iam, role_name: str, memory_arn: str) -> None:
+    """Put the voice role's memory policy: three actions on the one memory."""
+    import json
+    iam.put_role_policy(RoleName=role_name, PolicyName=VOICE_MEMORY_POLICY,
+                        PolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [{
+                            "Effect": "Allow", "Action": VOICE_MEMORY_ACTIONS,
+                            "Resource": memory_arn}]}))

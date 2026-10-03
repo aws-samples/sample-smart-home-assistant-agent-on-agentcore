@@ -33,13 +33,22 @@ not complete, it will take longer to generate because the system waits to see if
 the conversation is continued"). An empty episodic namespace mid-conversation is
 therefore expected, and is NOT evidence of a wiring bug — which is exactly why the
 wiring is asserted statically here instead of by querying the service.
+
+Since 2026-10-03 there is a fifth strategy, the custom household profile, which the
+agentcore CLI cannot express: `scripts/setup-memory-strategies.py` provisions it,
+and the namespaces read are built by `shared/memory_recall.py:namespaces`, which
+the voice runtime uses too.
 """
 import os
 import re
+import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SESSION = os.path.join(REPO, "agent", "memory", "session.py")
 SETUP = os.path.join(REPO, "scripts", "setup-agentcore.py")
+SETUP_CUSTOM = os.path.join(REPO, "scripts", "setup-memory-strategies.py")
+sys.path.insert(0, os.path.join(REPO, "shared"))
+import memory_recall  # noqa: E402
 
 # Every built-in strategy, and the namespace this deployment gives it. The
 # reflection-namespace constraint on EPISODIC is what forced the shape of that one:
@@ -55,6 +64,8 @@ STRATEGY_NAMESPACES = {
     # `/users/{actor}/episodes`, which the API ACCEPTS and then never populates —
     # so the wrong answer here is silent, which is why it is asserted.
     "EPISODIC": "/strategy/{strategyId}/actor/{actor}/",
+    # The custom strategy (scripts/setup-memory-strategies.py).
+    "HOUSEHOLD": "/users/{actor}/household",
 }
 
 
@@ -64,38 +75,28 @@ def _read(path):
 
 
 def _provisioned_strategies():
-    """The strategy list handed to `agentcore add memory`."""
+    """The strategy list handed to `agentcore add memory`, plus the custom one."""
     src = _read(SETUP)
     m = re.search(r"--strategies\s+([A-Z_,]+)", src)
     assert m, "could not find the --strategies flag in setup-agentcore.py"
-    return [s for s in m.group(1).split(",") if s]
+    builtin = [s for s in m.group(1).split(",") if s]
+    custom = _read(SETUP_CUSTOM)
+    assert 'NAMESPACE = "/users/{actorId}/household"' in custom, (
+        "setup-memory-strategies.py's namespace moved; update HOUSEHOLD here")
+    return builtin + ["HOUSEHOLD"]
 
 
 def _retrieved_namespaces():
-    """The namespace keys in session.py's retrieval_config, actor/session
-    placeholders normalised so they can be compared with the table above."""
-    src = _read(SESSION)
-    # From the dict literal to the end of the function. NOT sliced at the first `}`
-    # — that one belongs to an f-string placeholder (`{actor_id}`), and cutting
-    # there silently truncated this to two entries and reported a namespace missing
-    # that was present. Nor sliced at the dict's close: the EPISODIC entry is added
-    # after it, inside an `if EPISODIC_STRATEGY_ID:` guard, because its namespace
-    # needs an id that only exists at deploy time.
-    block = src[src.index("retrieval_config = {"):]
-    block = block[:block.index("return AgentCoreMemorySessionManager")]
-    out = []
-    for raw in re.findall(r'f"([^"]+)"', block):
-        out.append(raw.replace("{actor_id}", "{actor}")
-                      .replace("{session_id}", "{session}")
-                      .replace("{EPISODIC_STRATEGY_ID}", "{strategyId}"))
-    return out
+    """What the orchestrator and voice read, with placeholders for comparison."""
+    ns = memory_recall.namespaces("{actor}", "{session}", episodic_strategy_id="{strategyId}")
+    return list(ns.values())
 
 
 # ---------------------------------------------------------------------------
 # The correspondence
 # ---------------------------------------------------------------------------
 
-def test_all_four_builtin_strategies_are_provisioned():
+def test_all_four_builtin_strategies_and_the_household_one_are_provisioned():
     """The ask was "turn them all on", so a missing one is a regression."""
     got = set(_provisioned_strategies())
     assert got == set(STRATEGY_NAMESPACES), (
@@ -112,7 +113,7 @@ def test_every_provisioned_strategy_has_a_namespace_that_is_retrieved():
         assert ns in retrieved, (
             f"{strategy} is provisioned but nothing retrieves from {ns}. Its "
             f"records would be extracted, stored and billed, and never read — "
-            f"add it to retrieval_config in agent/memory/session.py")
+            f"add it to shared/memory_recall.py:namespaces")
 
 
 def test_every_retrieved_namespace_belongs_to_a_provisioned_strategy():
@@ -191,9 +192,9 @@ def test_the_episodic_strategy_id_is_patched_into_the_runtime():
         "runtime, or agent/memory/session.py cannot build the episodic namespace")
 
 
-def test_session_py_skips_episodic_rather_than_guessing_a_namespace():
+def test_episodic_is_skipped_rather_than_guessed_without_its_strategy_id():
     """A guessed namespace retrieves nothing forever and is indistinguishable from
     a strategy that simply has not produced records yet."""
+    assert "episodes" not in memory_recall.namespaces("a", "s", episodic_strategy_id="")
     src = _read(SESSION)
-    assert "if EPISODIC_STRATEGY_ID:" in src, (
-        "the episodic entry must be conditional on the strategy id being known")
+    assert "episodic_strategy_id=EPISODIC_STRATEGY_ID" in src

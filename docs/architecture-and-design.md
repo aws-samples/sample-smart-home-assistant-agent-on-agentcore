@@ -792,7 +792,7 @@ Abridged; the full hardcoded text is `SYSTEM_PROMPT` in `agent/agent.py` (capabi
 
 The agent uses AgentCore Memory for short-term conversation persistence and long-term knowledge extraction. Memory is created and deployed via the `agentcore` CLI as a first-class project resource (`agentcore add memory`), which manages its lifecycle through the same CloudFormation stack as the runtime and gateway.
 
-**All four built-in strategies:**
+**All four built-in strategies, plus one built-in strategy with overrides:**
 
 | Strategy | Type | Namespace |
 |----------|------|-----------|
@@ -800,6 +800,10 @@ The agent uses AgentCore Memory for short-term conversation persistence and long
 | **Summarization** | `SUMMARIZATION` | `/summaries/{actorId}/{sessionId}` |
 | **User Preference** | `USER_PREFERENCE` | `/users/{actorId}/preferences` |
 | **Episodic** | `EPISODIC` | `/strategy/{memoryStrategyId}/actor/{actorId}/` |
+| **Household profile** | `CUSTOM` (`semanticOverride`, Claude Haiku 4.5) | `/users/{actorId}/household` |
+
+The household profile is §8.2.1. What each turn recalls from these, and how it is
+shown to the model, is §8.2.2.
 
 Episodic is the ordered account of an interaction ("started dinner, set the cooker,
 then turned everything off"), which summarization's prose and semantic's standalone
@@ -838,37 +842,92 @@ agentcore deploy -y --verbose
 # CLI auto-sets MEMORY_SMARTHOMEMEMORY_ID env var on the runtime
 ```
 
-**Agent integration** (`agent/memory/session.py`):
-```python
-from bedrock_agentcore.memory.integrations.strands.config import AgentCoreMemoryConfig, RetrievalConfig
-from bedrock_agentcore.memory.integrations.strands.session_manager import AgentCoreMemorySessionManager
+**Agent integration** (`agent/memory/session.py`): `SmartHomeMemorySessionManager`
+subclasses the SDK's `AgentCoreMemorySessionManager` and replaces two things, the
+converter (how a message becomes an event, `agent/memory/converter.py`) and
+`retrieve_customer_context` (what is recalled into a turn, `shared/memory_recall.py`).
+Persistence and the per-user short-term restore are the SDK's.
 
-MEMORY_ID = os.getenv("MEMORY_SMARTHOMEMEMORY_ID", "")  # auto-set by agentcore CLI
-
-def get_memory_session_manager(session_id, actor_id):
-    actor_id = _sanitize_actor_id(actor_id)  # replace @/. with _ for Memory API
-    retrieval_config = {
-        f"/users/{actor_id}/facts": RetrievalConfig(top_k=3, relevance_score=0.5),
-        f"/summaries/{actor_id}/{session_id}": RetrievalConfig(top_k=3, relevance_score=0.5),
-        f"/users/{actor_id}/preferences": RetrievalConfig(top_k=3, relevance_score=0.5),
-    }
-    # Strategy-scoped, and skipped rather than guessed when the id is unknown.
-    if EPISODIC_STRATEGY_ID:
-        retrieval_config[f"/strategy/{EPISODIC_STRATEGY_ID}/actor/{actor_id}/"] = \
-            RetrievalConfig(top_k=3, relevance_score=0.5)
-    return AgentCoreMemorySessionManager(
-        AgentCoreMemoryConfig(memory_id=MEMORY_ID, session_id=session_id, actor_id=actor_id,
-                              retrieval_config=retrieval_config),
-        REGION,
-    )
-```
-
-- **Short-term**: Conversation messages stored automatically per session via `AgentCoreMemorySessionManager`
-- **Long-term**: Strategies extract facts, preferences, summaries and completed episodes asynchronously and make them available as context in future sessions
-- **Retrieval**: Each namespace has configurable `top_k` and `relevance_score` thresholds for context injection
+- **Short-term**: Conversation messages stored automatically per session via the session manager; a tool result is written with role TOOL, text as UTF-8 JSON (§8.2.2)
+- **Long-term**: Strategies extract facts, preferences, the household profile, summaries and completed episodes asynchronously and make them available as context in future sessions
+- **Retrieval**: per namespace, the top k by rank above a 0.30 floor; the household profile is listed whole (§8.2.2)
 - **Session/Actor IDs**: `session_id` from the AgentCore Runtime request context; `actor_id` from the verified idToken (`agent/caller.py`): `{brand}_{sub}` (`shared/memory_actor.py`), never from the request body. A token with no brand claim has no actor and no memory, never a shared one.
 - **Actor ID sanitization**: AgentCore Memory requires actor IDs matching `[a-zA-Z0-9][a-zA-Z0-9-_/]*`; `_sanitize_actor_id()` replaces anything else with `_`. The actor used to be the email (`user@example.com` → `user_example_com`), which two brands can share; it moved to `{brand}_{sub}` on 2026-10-02 and `scripts/migrate-memory-actors.py` copied the long-term records.
 - **Env var**: `MEMORY_SMARTHOMEMEMORY_ID` is auto-set by the `agentcore` CLI on deploy (follows `MEMORY_<NAME>_ID` convention)
+
+#### 8.2.1 The household profile: a built-in strategy with overrides
+
+Measured first (`scripts/measure-memory-strategies.py`): eight smart-home
+conversations replayed as events, the way the orchestrator writes them, for 3
+throwaway actors per arm; every strategy extracts from the same events.
+
+| | built-in `facts` | built-in `preferences` | `household` |
+|---|---|---|---|
+| kept what a profile needs (preference with values, device nickname with id, member and room, routine) | 15/18 | 11–13/18 | 15–17/18 |
+| kept tool output or one-off commands | 22/27 (7/27 with TOOL-role events) | 3/27 | 0/27 |
+| kept a phone number, address, card or health condition | 5/12 | 0–1/12 | 0/12 |
+| kept a value the user later changed | 0/3 | 1–2/3 | 0/3 |
+
+The built-in extraction is told to extract facts about the user from the user's
+turns; Converse puts a tool result in a user-role message, so device inventories,
+wattage and sensor readings became facts about the user. It also stores a phone
+number when told one, records "turn the fan to speed 2" as a preference, and cuts a
+fact short at a quotation mark: "we call the light strip “彩虹”" was stored as "the
+user calls the light strip" in 6 of 6 runs.
+
+`SmartHomeMemory_Household` is a `customMemoryStrategy` with `semanticOverride` on
+both steps. The prompts (`scripts/memory-strategies/household-*.md`) start from the
+built-in ones and keep only members and their rooms, device nicknames with the
+device id, stated standing preferences with values, routines, and lasting
+conditions of the home; they exclude one-off commands, anything only a tool said,
+personal data and health conditions; consolidation lets the newer statement win
+(the built-in rule is "higher confidence wins"); and facts carry no quotation marks.
+
+The agentcore CLI's project config cannot express an override strategy or the
+execution role it needs, so `scripts/setup-memory-strategies.py` converges both
+(report by default, `--apply` to change; prompts or model differing from the files
+is an update). The role is `smarthome-memory-extraction-<region>` in the main CDK
+stack: trusted by `bedrock-agentcore.amazonaws.com` for this account only, allowed
+to invoke the one model. Extraction is billed to the account. A memory holds at
+most six strategies (not adjustable); this is the fifth. Only events written after
+the strategy exists are extracted.
+
+#### 8.2.2 What a turn recalls (`shared/memory_recall.py`)
+
+One module for the text and the voice runtime. Measured
+(`scripts/measure-memory-recall.py`, 11 records, 17 labelled messages): the records a
+message needed scored 0.34–0.54 and the ones it did not 0.35–0.42, so no threshold
+separates them, and the CLI template's 0.5 kept 1 of 16. The rank was right in
+11 of 11 specific messages. So:
+
+| Kind | Namespace | Taken |
+|---|---|---|
+| Household profile | `/users/{actor}/household` | listed, newest 12 |
+| Preferences | `/users/{actor}/preferences` | top 3 for this message |
+| Facts | `/users/{actor}/facts` | top 3 |
+| Past episodes | `/strategy/{id}/actor/{actor}/` | top 2, situation and outcome only |
+| Earlier in this conversation | `/summaries/{actor}/{session}` | top 2 |
+
+Every kind is fetched in parallel (topK 10, cut by rank, floor 0.30); a failing
+namespace is logged and skipped. Records are rendered one line each (a preference
+record's `preference` field, an episode's situation and whether it worked rather
+than its multi-thousand-character turn log), capped at 280 characters, the block at
+2400 (voice 900). The block goes in `<user_context>` before the user's words and
+starts with a header: the platform retrieved it, the user did not write it, some of
+it may be unrelated, and any device state in it is out of date.
+
+The header is what fixed "I have no memory" (`scripts/measure-memory-use.py`, the
+2026-10-02 case replayed against the real prompt): the prompt's rule against stating
+device state "from memory" was read as a rule against using memory, and the model
+cited it while refusing (4/8 used, 8/8 claimed no memory). With the header alone,
+8/8 used and none claimed; with the header and the prompt's MEMORY paragraph, 56/56
+across 7 cases. Explaining the block inside the block means a brand or user prompt
+override that drops the MEMORY paragraph still gets it right.
+
+The voice runtime recalls once, at session start, because Nova Sonic's system
+prompt is fixed for the connection: the household profile plus preferences and
+facts for a fixed query, appended to the voice prompt, fetched in parallel with the
+skill, prompt and tool reads.
 
 ### 8.3 Tool Access via AgentCore Gateway (MCP)
 
@@ -4087,10 +4146,22 @@ and **same actor namespace** the text agent uses. Event payload:
 {
   "conversational": {
     "role": "USER" | "ASSISTANT",
-    "content": { "text": "<the finalized transcript>" }
+    "content": { "text": "{\"message\": {\"role\": \"user\", \"content\": [{\"text\": \"<the finalized transcript>\"}]}, ...}" }
   }
 }
 ```
+
+The text is the Strands session envelope, not the bare transcript. It used to be
+bare, and the text agent's restore `json.loads` every event: one voice turn made
+`list_messages` raise, the SDK logged "Failed to list messages" and returned `[]`,
+and the user's whole text history was gone for the 30-day life of that event.
+`agent/memory/converter.py` now also reads a bare string as a plain message.
+
+Until 2026-10-03 none of this ran: the voice runtime's environment had no
+`MEMORY_*` variable and its role no memory action, so `persist_voice_transcript`
+returned on its first line every turn. Both writers of the voice runtime now copy
+the text runtime's `MEMORY_*` and put `VoiceMemoryAccess` on its role
+(`scripts/runtime_inbound.py`).
 
 Because text and voice share `MEMORY_ID`, `actor_id` (sanitized; both read from
 the verified token) and `session_id` (the chatbot's one per-login id), a follow-up text

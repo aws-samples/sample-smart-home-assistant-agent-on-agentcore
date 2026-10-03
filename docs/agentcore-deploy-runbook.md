@@ -719,6 +719,33 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 
 ---
 
+## 记忆策略与语音记忆的部署(2026-10-03 新增)
+
+家庭画像是一个**带覆盖的内置策略**(自有抽取/合并提示词 + Claude Haiku 4.5),agentcore CLI 的
+项目配置写不了它,也写不了它需要的执行角色。顺序:
+
+1. `scripts/04-cdk-deploy.sh` —— 主栈新建 `smarthome-memory-extraction-<region>` 角色,输出
+   `MemoryExtractionRoleArn`。
+2. `./venv/bin/python scripts/setup-memory-strategies.py` 先看报告,再加 `--apply` —— 把角色设到
+   memory 上,添加或更新 `SmartHomeMemory_Household`(提示词以
+   `scripts/memory-strategies/household-*.md` 为准,文件改了重跑即更新)。只对之后写入的事件生效。
+3. 编排器:`sync-agent-code.py --voice` → `agentcore deploy` → `restore-text-runtime-config.py`
+   (默认、`--bundles`、`--voice`)。`--voice` 现在会从文字 runtime 复制 `MEMORY_*` 环境变量,
+   并给语音角色写 `VoiceMemoryAccess`(CreateEvent / ListMemoryRecords / RetrieveMemoryRecords)。
+   少了这一步语音既不写也不读记忆,而且不报错。
+
+核对:
+
+- `setup-memory-strategies.py`(不带 `--apply`)输出 `nothing to do`。
+- 语音 runtime 的 `environmentVariables` 里有 `MEMORY_SMARTHOMEMEMORY_ID`。
+- 文字 runtime 日志里每轮有 `Recalled memory: {...}`;语音日志里会话开始有
+  `Voice WS: recalled memory {...}`。日志里不应再出现 `Failed to list messages`。
+- 三个测量脚本可以随时复跑:`scripts/measure-memory-recall.py`(阈值)、
+  `scripts/measure-memory-use.py`(模型是否用上记忆)、`scripts/measure-memory-strategies.py`
+  (各策略存了什么,约 10 分钟,用完删除临时 actor)。
+
+---
+
 ## 排错表
 
 | 症状 | 原因 | 处理 |

@@ -132,6 +132,8 @@ cdk/lambda/*/memory_actor.py
 # copy of because it is built from agent/ alone while the A2A sub-agents get all
 # of shared/. Source of truth is shared/memory_actor.py.
 agent/memory_actor.py
+# Copied from shared/memory_recall.py by scripts/01-install-deps.sh, same reason.
+agent/memory_recall.py
 # Same for the device brief the orchestrator attaches to each delegation, and the
 # catalog it is generated from. Source of truth is shared/.
 agent/device_brief.py

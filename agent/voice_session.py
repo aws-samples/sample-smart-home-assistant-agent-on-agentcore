@@ -280,10 +280,46 @@ def _get_memory_client():
 # Import the same sanitizer text agent uses so both modalities land under
 # the same Memory actor namespace for the same Cognito identity.
 from memory.session import (  # noqa: E402
+    EPISODIC_STRATEGY_ID as _EPISODIC_STRATEGY_ID,
     MEMORY_ID as _TEXT_MEMORY_ID,
     memory_session_id as _memory_session_id,
+    _memory_recall,
     _sanitize_actor_id,
 )
+
+# What a voice session recalls at its start. Nova Sonic's system prompt is fixed
+# for the whole connection, so there is no per-turn query to search with; the
+# household profile is listed whole (memory_recall decision 2) and this query
+# stands in for "what is worth knowing about this user" against preferences and
+# facts. Kept short, and the block capped at VOICE_BLOCK_CHARS, because a long
+# prompt is what made Nova Sonic start hallucinating when all skills were inlined.
+VOICE_RECALL_QUERY = "用户的家庭成员、设备昵称、偏好和作息 household members, device nicknames, preferences, routines"
+VOICE_RECALL_KINDS = ("household", "preferences", "facts")
+
+
+def recall_for_voice(actor_id: str) -> str:
+    """The memory block appended to the voice system prompt, or "".
+
+    Runs in a worker thread alongside the other startup reads, so on a warm path it
+    costs the slowest of them rather than its own round trip. Never raises: a voice
+    session without memory is worse, a voice session that fails to start is broken.
+    """
+    if not (_TEXT_MEMORY_ID and (actor_id or "").strip()):
+        return ""
+    try:
+        ns = _memory_recall.namespaces(_sanitize_actor_id(actor_id), _memory_session_id(actor_id),
+                                       episodic_strategy_id=_EPISODIC_STRATEGY_ID)
+        by_kind = _memory_recall.recall(_get_memory_client(), _TEXT_MEMORY_ID, ns,
+                                        VOICE_RECALL_QUERY, kinds=VOICE_RECALL_KINDS,
+                                        logger=logger)
+        block = _memory_recall.render(by_kind, limit=_memory_recall.VOICE_BLOCK_CHARS)
+        if block:
+            logger.info("Voice WS: recalled memory %s", {k: len(v) for k, v in by_kind.items() if v})
+        # Plain text: the voice prompt has no Markdown and no tags.
+        return f"\n\nMEMORY. {block}\nNever say you have no memory of this user." if block else ""
+    except Exception as e:
+        logger.warning(f"Voice WS: memory recall failed (non-fatal): {e}")
+        return ""
 
 
 def persist_voice_transcript(
@@ -309,6 +345,14 @@ def persist_voice_transcript(
     if role not in ("user", "assistant"):
         return
     try:
+        # The Strands session envelope, not a bare string: the text agent's restore
+        # json.loads every event, and one bare string used to empty the user's whole
+        # text history (memory/converter.py, point 3).
+        now = datetime.now(timezone.utc).isoformat()
+        envelope = json.dumps({
+            "message": {"role": role, "content": [{"text": text.strip()}]},
+            "message_id": 0, "redact_message": None, "created_at": now, "updated_at": now,
+        }, ensure_ascii=False)
         _get_memory_client().create_event(
             memoryId=_TEXT_MEMORY_ID,
             actorId=_sanitize_actor_id(actor_id),
@@ -322,7 +366,7 @@ def persist_voice_transcript(
             payload=[{
                 "conversational": {
                     "role": role.upper(),
-                    "content": {"text": text.strip()},
+                    "content": {"text": envelope},
                 }
             }],
         )
@@ -783,6 +827,7 @@ async def handle_voice_session(
     # Kick off DDB reads in worker threads so they run in parallel with MCP.
     skill_task = asyncio.create_task(asyncio.to_thread(_load_skill_blocks))
     prompt_task = asyncio.create_task(asyncio.to_thread(_load_prompt_override))
+    memory_task = asyncio.create_task(asyncio.to_thread(recall_for_voice, actor_id))
 
     # Open MCP gateway and list tools. The tools list is what lets the BidiAgent
     # actually invoke `discover_devices`, `control_device`, etc — without this
@@ -831,8 +876,8 @@ async def handle_voice_session(
             # DDB reads we kicked off above.
             with mcp_client:
                 tools_task = asyncio.create_task(asyncio.to_thread(_load_tools_sync))
-                skills_result, prompt_result, tools = await asyncio.gather(
-                    skill_task, prompt_task, tools_task,
+                skills_result, prompt_result, tools, memory_block = await asyncio.gather(
+                    skill_task, prompt_task, tools_task, memory_task,
                 )
                 skill_blocks = skills_result
                 if prompt_result:
@@ -882,7 +927,7 @@ async def handle_voice_session(
                     tools_list.append(_build_turn_on_all_tool(mcp_client, user_sub_from_jwt))
                 tool_names = [getattr(t, "tool_name", "?") for t in tools_list]
                 logger.info(f"Voice WS: loaded {len(tools_list)} tools for BidiAgent: {tool_names}")
-                effective_prompt = base_voice_prompt + "".join(skill_blocks)
+                effective_prompt = base_voice_prompt + "".join(skill_blocks) + memory_block
                 agent = BidiAgent(
                     model=model,
                     tools=tools_list,
@@ -899,11 +944,12 @@ async def handle_voice_session(
         else:
             logger.warning("Voice WS: no GATEWAY_URL — running without MCP tools")
             # Still need to await the DDB tasks so their exceptions surface.
-            skills_result, prompt_result = await asyncio.gather(skill_task, prompt_task)
+            skills_result, prompt_result, memory_block = await asyncio.gather(
+                skill_task, prompt_task, memory_task)
             skill_blocks = skills_result
             if prompt_result:
                 base_voice_prompt = prompt_result
-            effective_prompt = base_voice_prompt + "".join(skill_blocks)
+            effective_prompt = base_voice_prompt + "".join(skill_blocks) + memory_block
             agent = BidiAgent(
                 model=model,
                 tools=[],

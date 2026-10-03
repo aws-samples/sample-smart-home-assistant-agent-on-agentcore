@@ -41,7 +41,7 @@ GENERATED = [
 ]
 
 # The same, for the orchestrator, whose container is built from agent/ alone.
-AGENT_GENERATED = ["device_brief.py", "device_catalog.py", "device-catalog.json"]
+AGENT_GENERATED = ["device_brief.py", "device_catalog.py", "device-catalog.json", "memory_recall.py"]
 
 CASES = [(module, d) for module, dirs in GENERATED for d in dirs]
 

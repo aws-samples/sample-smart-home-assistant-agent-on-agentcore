@@ -155,6 +155,15 @@ cp "$SCRIPT_DIR/shared/memory_actor.py" "$SCRIPT_DIR/agent/memory_actor.py"
 echo "    -> agent"
 
 # ------------------------------------------------------------------------------
+# What the orchestrator and the voice runtime recall from Memory, and how it is
+# shown to a model. One module for both, because they used to disagree: the text
+# agent recalled four namespaces and voice recalled none. See shared/memory_recall.py.
+# ------------------------------------------------------------------------------
+echo "==> Copying the memory recall rules into the agent..."
+cp "$SCRIPT_DIR/shared/memory_recall.py" "$SCRIPT_DIR/agent/memory_recall.py"
+echo "    -> agent"
+
+# ------------------------------------------------------------------------------
 # The device brief, for the orchestrator. It names the relevant devices in each
 # delegated request so the specialist skips its opening `discover_devices` cycle
 # — measured at ~1.2s of an LLM turn whose only output was that one call.

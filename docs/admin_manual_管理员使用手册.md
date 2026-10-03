@@ -31,7 +31,7 @@
 | **Runtime** | 承载 Agent 代码。共 **11 个 Runtime**:`smarthome`(文本主 Agent)、`smarthomevoice`(语音)、`smarthome_bundles`(**仅** `ab-bundles` 模式的提示词变体,见下方注意)、以及 8 个 A2A 专家子 Agent | **Agents** / Sessions / Remote Shell / Prompt |
 | **Runtime (A2A)** | 8 个独立子 Agent:设备控制、灯效、问答、任务管理(task-management)、实时场景联动(scene-sync)、安防、能耗、家电保养。走标准 A2A 协议(9000 端口、挂载 `/`),**携带调用者身份**访问同一个 Gateway;并**只读**共享同一份用户记忆(§9.6.9)| **Agents**(详情页可改各自 prompt) |
 | **Gateway** | MCP Server,聚合设备控制、发现、KB 检索等 Lambda 工具;执行 Cedar 策略 | Tool Policy / Integration Registry |
-| **Memory** | 短期会话 + 长期事实/偏好/摘要/情景 (**四种**内置策略全开) | Memories |
+| **Memory** | 短期会话 + 长期事实/偏好/摘要/情景 (**四种**内置策略全开) + **家庭画像**(自定义策略:成员与房间、设备昵称、明确说出的偏好和作息;不存个人信息和设备状态)。文字和语音按同一套规则召回(`shared/memory_recall.py`) | Memories(类型列 `household` 即家庭画像) |
 | **Registry** | Skill/A2A 描述符托管 + 审批工作流。**审批已搬进 Admin Console**(§8.6) | Skills → "Add approved skill from AWS Agent Registry" |
 | **Policy Engine** | Cedar 策略评估 (按平台 / 品牌 / 用户三层的 tool permit + 屏蔽用的 forbid + default-deny)。**定时场景也走这条链**。另有 Guardrail 策略在 Gateway 上筛查 KB、Web Search 和 A2A 委派的内容(§4.7) | Tool Policy / 品牌;Guardrail 由脚本施加,控制台不管理 |
 | **Identity** (Cognito) | 用户认证、`principal.id` 来源;`admin` 组 = 平台管理员,`brand-admin-<id>` 组 = 品牌管理员(§3.4) | Identity / Models / Tool Policy 的用户列表 |

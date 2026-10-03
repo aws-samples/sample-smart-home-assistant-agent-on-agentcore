@@ -2155,5 +2155,35 @@ export class SmartHomeStack extends cdk.Stack {
     new cdk.CfnOutput(this, "ScenarioSchedulerRoleArn", { value: schedulerRole.roleArn });
 
     new cdk.CfnOutput(this, "SkillErpApiUrl", { value: skillErpApi.url });
+
+    // ========================
+    // AgentCore Memory: the role the household-profile strategy runs as
+    // ========================
+    // A built-in strategy with overrides runs OUR extraction and consolidation
+    // prompts on a model we choose, billed to this account, so AgentCore needs a
+    // role that may invoke that model. The memory itself is created by the
+    // agentcore CLI, whose config has no field for an override strategy or its
+    // role; scripts/setup-memory-strategies.py sets this role on the memory and
+    // converges the strategy.
+    const memoryExtractionModel = "anthropic.claude-haiku-4-5-20251001-v1:0";
+    const memoryExtractionRole = new iam.Role(this, "MemoryExtractionRole", {
+      roleName: `smarthome-memory-extraction-${this.region}`,
+      assumedBy: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com", {
+        conditions: {
+          // Confused-deputy guard: only this account's memories may assume it.
+          StringEquals: { "aws:SourceAccount": this.account },
+        },
+      }),
+      description: "Lets AgentCore Memory run the household-profile extraction model",
+    });
+    memoryExtractionRole.addToPolicy(new iam.PolicyStatement({
+      actions: ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      resources: [
+        // The `us.` inference profile routes to any US region's foundation model.
+        `arn:aws:bedrock:*::foundation-model/${memoryExtractionModel}`,
+        `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/us.${memoryExtractionModel}`,
+      ],
+    }));
+    new cdk.CfnOutput(this, "MemoryExtractionRoleArn", { value: memoryExtractionRole.roleArn });
   }
 }

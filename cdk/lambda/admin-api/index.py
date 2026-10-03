@@ -3493,11 +3493,13 @@ def get_memory_records(event):
     if not actor_id:
         return response(400, {"error": "actorId is required"})
 
-    # facts / preferences are user-scoped; episodes are STRATEGY-scoped, so the
-    # third namespace cannot be built from the actor alone and is skipped when the
+    # facts / preferences / household are user-scoped (household is the custom
+    # strategy, scripts/setup-memory-strategies.py); episodes are STRATEGY-scoped,
+    # so that namespace cannot be built from the actor alone and is skipped when the
     # strategy id is unknown rather than guessed (a wrong namespace lists nothing,
     # forever, and looks the same as a strategy with no records yet).
-    namespaces = [("facts", f"/users/{actor_id}/facts"),
+    namespaces = [("household", f"/users/{actor_id}/household"),
+                  ("facts", f"/users/{actor_id}/facts"),
                   ("preferences", f"/users/{actor_id}/preferences")]
     if EPISODIC_STRATEGY_ID:
         namespaces.append(

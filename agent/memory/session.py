@@ -4,11 +4,12 @@ from typing import Optional
 
 from bedrock_agentcore.memory.integrations.strands.config import (
     AgentCoreMemoryConfig,
-    RetrievalConfig,
 )
 from bedrock_agentcore.memory.integrations.strands.session_manager import (
     AgentCoreMemorySessionManager,
 )
+
+from .converter import SmartHomeMemoryConverter
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,10 @@ EPISODIC_STRATEGY_ID = os.getenv("MEMORY_STRATEGY_EPISODIC_ID", "")
 #
 # The fallback is a real one, not defensive noise: this module is imported by unit
 # tests that run from the repo without the build step having happened.
+# memory_recall.py is copied the same way, for the same reason: the voice runtime
+# recalls through it too, and the two must agree on namespaces and the rank cut.
 try:
+    import memory_recall as _memory_recall  # noqa: F401
     from memory_actor import memory_session_id as _memory_session_id  # noqa: F401
     from memory_actor import sanitize_actor_id as _sanitize_actor_id  # noqa: F401
 except ImportError:  # pragma: no cover - pre-build / test path
@@ -39,6 +43,7 @@ except ImportError:  # pragma: no cover - pre-build / test path
     _shared = Path(__file__).resolve().parent.parent.parent / "shared"
     if _shared.is_dir() and str(_shared) not in sys.path:
         sys.path.insert(0, str(_shared))
+    import memory_recall as _memory_recall  # noqa: F401
     from memory_actor import memory_session_id as _memory_session_id  # noqa: F401
     from memory_actor import sanitize_actor_id as _sanitize_actor_id  # noqa: F401
 
@@ -82,6 +87,44 @@ def memory_session_id(actor_id: str) -> str:
     return _memory_session_id(actor_id)
 
 
+class SmartHomeMemorySessionManager(AgentCoreMemorySessionManager):
+    """The Strands session manager with our converter and our recall.
+
+    Persistence is the SDK's (one event per message, short-term history restored
+    per user). Two things are replaced, both measured, both explained where they
+    live: how a message becomes an event (`memory/converter.py`) and what is
+    recalled into a turn (`memory_recall.py`, shared with the voice runtime).
+    """
+
+    def __init__(self, config: AgentCoreMemoryConfig, region: str, *, namespaces: dict[str, str]):
+        super().__init__(config, region, converter=SmartHomeMemoryConverter)
+        self._namespaces = namespaces
+
+    def retrieve_customer_context(self, event) -> None:
+        """Recall into the user turn that was just added, as one labelled block.
+
+        Same placement as the SDK's (prepended to the last user message, so the
+        user's own words stay last), same tag (`<user_context>`, which the system
+        prompt's MEMORY rule names). What differs is what goes inside: rank-cut
+        records per namespace, rendered, under a header saying what they are.
+        """
+        messages = event.agent.messages
+        if not messages or messages[-1].get("role") != "user":
+            return
+        content = messages[-1].get("content") or []
+        # The user's own text, not a tool result: this hook fires for every message.
+        query = next((c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str)), "")
+        if not query.strip():
+            return
+        by_kind = _memory_recall.recall(
+            self.memory_client.gmdp_client, self.config.memory_id, self._namespaces, query,
+            logger=logger)
+        block = _memory_recall.render(by_kind)
+        if block:
+            content.insert(0, {"text": f"<{self.config.context_tag}>{block}</{self.config.context_tag}>"})
+            logger.info("Recalled memory: %s", {k: len(v) for k, v in by_kind.items() if v})
+
+
 def get_memory_session_manager(
     session_id: str, actor_id: str
 ) -> Optional[AgentCoreMemorySessionManager]:
@@ -103,13 +146,13 @@ def get_memory_session_manager(
     try:
         session_id = memory_session_id(actor_id)
         actor_id = _sanitize_actor_id(actor_id)
-        # One entry per built-in Memory strategy. All four are enabled on the memory
-        # resource (SEMANTIC / SUMMARIZATION / USER_PREFERENCE / EPISODIC), and each
-        # needs a line here: a strategy whose namespace nothing retrieves from still
-        # extracts and stores records, costs money, and contributes nothing to an
-        # answer. Nothing errors — the namespace is simply never queried.
-        # `agent/tests/test_memory_namespaces.py` pins these against what the setup
-        # script provisions.
+        # One namespace per strategy on the memory resource: the four built-in ones
+        # (SEMANTIC / SUMMARIZATION / USER_PREFERENCE / EPISODIC) and the household
+        # profile (scripts/setup-memory-strategies.py). A strategy whose namespace
+        # nothing retrieves from still extracts, stores and bills, and contributes
+        # nothing to an answer; `agent/tests/test_memory_namespaces.py` pins the two
+        # sides together. The namespace strings and the rank cut live in
+        # memory_recall.py, which the voice runtime reads too.
         #
         # EPISODIC is the ordered account ("turned the fan on, then said it got
         # cold"), which SUMMARIZATION's prose and SEMANTIC's standalone facts both
@@ -132,28 +175,24 @@ def get_memory_session_manager(
         # minted with the strategy. Without it the entry is omitted rather than
         # guessed: a wrong namespace retrieves nothing forever and looks identical
         # to a strategy that has not produced records yet.
-        retrieval_config = {
-            f"/users/{actor_id}/facts": RetrievalConfig(top_k=3, relevance_score=0.5),
-            f"/summaries/{actor_id}/{session_id}": RetrievalConfig(top_k=3, relevance_score=0.5),
-            f"/users/{actor_id}/preferences": RetrievalConfig(top_k=3, relevance_score=0.5),
-        }
-        if EPISODIC_STRATEGY_ID:
-            retrieval_config[
-                f"/strategy/{EPISODIC_STRATEGY_ID}/actor/{actor_id}/"
-            ] = RetrievalConfig(top_k=3, relevance_score=0.5)
-        else:
+        if not EPISODIC_STRATEGY_ID:
             logger.info(
                 "MEMORY_STRATEGY_EPISODIC_ID unset; episodic memory will not be "
                 "retrieved. Run scripts/setup-agentcore.py to patch it in."
             )
-        return AgentCoreMemorySessionManager(
+        namespaces = _memory_recall.namespaces(
+            actor_id, session_id, episodic_strategy_id=EPISODIC_STRATEGY_ID)
+        return SmartHomeMemorySessionManager(
             AgentCoreMemoryConfig(
                 memory_id=MEMORY_ID,
                 session_id=session_id,
                 actor_id=actor_id,
-                retrieval_config=retrieval_config,
+                # Not read: retrieval is SmartHomeMemorySessionManager's own. Empty
+                # so the SDK's hook, should it ever run, retrieves nothing twice.
+                retrieval_config={},
             ),
             REGION,
+            namespaces=namespaces,
         )
     except Exception as e:
         logger.warning(f"Failed to create memory session manager: {e}")

@@ -2370,6 +2370,9 @@ def main():
             for k, v in existing_env.items():
                 if k.startswith("AGENTCORE_GATEWAY_") and k.endswith("_URL"):
                     voice_env[k] = v
+            # The text runtime's memory: voice writes transcripts to it and recalls
+            # the household profile from it (runtime_inbound.memory_env).
+            voice_env.update(runtime_inbound.memory_env(existing_env))
 
             voice_env.update(runtime_identity_env)
             runtime_inbound.update_runtime(
@@ -2437,6 +2440,13 @@ def main():
                         PolicyDocument=v_policy_doc,
                     )
                     print(f"  Granted DynamoDB + Bedrock bidi to voice role {v_role_name}")
+                    voice_memory_id = runtime_inbound.memory_env(existing_env).get(
+                        "MEMORY_SMARTHOMEMEMORY_ID", "")
+                    if voice_memory_id:
+                        runtime_inbound.grant_voice_memory(
+                            iam_client, v_role_name,
+                            f"arn:aws:bedrock-agentcore:{REGION}:{account_id}:memory/{voice_memory_id}")
+                        print(f"  Granted memory {voice_memory_id} to voice role {v_role_name}")
                 except Exception as e:
                     print(f"  Warning: Failed to attach voice runtime policy: {e}")
 
