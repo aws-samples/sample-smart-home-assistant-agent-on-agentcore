@@ -2,7 +2,6 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
 import re
 import stat
 
@@ -169,7 +168,12 @@ def test_credentials_merge_atomically_and_privately(tmp_path):
     assert scc.read_credentials(tmp_path / "absent.json") == {}
 
 
-def test_the_credentials_file_is_outside_the_repo_and_survives_a_reboot():
-    assert scc.CREDENTIALS_PATH == Path.home() / ".e2e" / "users.json"
-    assert not str(scc.CREDENTIALS_PATH).startswith(str(scc.ROOT))
+def test_the_credentials_file_is_git_ignored_and_survives_a_reboot():
+    """In the project, never committed, and not under /tmp (a reboot wipes it)."""
+    import subprocess
+
+    assert scc.CREDENTIALS_PATH == scc.ROOT / ".e2e" / "users.json"
     assert not str(scc.CREDENTIALS_PATH).startswith("/tmp")
+    ignored = subprocess.run(["git", "check-ignore", "-q", str(scc.CREDENTIALS_PATH)],
+                             cwd=scc.ROOT, capture_output=True)
+    assert ignored.returncode == 0, ".e2e/users.json must be git-ignored"

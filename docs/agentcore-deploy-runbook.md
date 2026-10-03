@@ -693,7 +693,7 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
    栈,约 20 个脚本按 `outputs[next(iter(outputs))]` 读主栈。
 2. `./venv/bin/python scripts/setup-contact-center.py --apply --test-agents` —— 写
    `("__support__", "__connect__")` 配置行和各品牌 `supportQueueArn`;`--test-agents` 建
-   `agent-aws-a` / `agent-aws-b`,口令只写 `~/.e2e/users.json`(不放 `/tmp`:机器重启会清空)。
+   `agent-aws-a` / `agent-aws-b`,口令只写仓库内已 gitignore 的 `.e2e/users.json`(不放 `/tmp`:机器重启会清空)。
    坐席要在 CCP(`https://<alias>.my.connect.aws/ccp-v2/`)里设成 **Available** 才会收到聊天。
 3. `cd a2a-agent-registry && ../venv/bin/python deploy.py --agent customer-service --skip patch-text-agent`
    —— 新 Agent 要跑 registry 步骤(建记录)。

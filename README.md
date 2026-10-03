@@ -332,7 +332,7 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 ./venv/bin/python scripts/check-registry-wiring.py     # 四处 REGISTRY_ID 是否一致、registry 是否可用
 GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <测试用户>  # Guardrail 拦截率、误报率与延迟
 ./venv/bin/python scripts/measure-sentiment.py          # 售后：Comprehend 情绪判定与三条转人工规则的命中
-./venv/bin/python scripts/setup-contact-center.py --apply [--test-agents]  # 写 Connect 配置与各品牌队列；测试坐席口令只存 ~/.e2e
+./venv/bin/python scripts/setup-contact-center.py --apply [--test-agents]  # 写 Connect 配置与各品牌队列；测试坐席口令只存 .e2e/（已 gitignore）
 ```
 
 已完成的优化：

@@ -165,3 +165,8 @@ docs/measurements/
 # inlined in docs/architecture-and-design.md.
 vision-latency-test/
 voice-latency-test/
+
+# E2E test credentials and helpers (passwords for throwaway test users and Connect
+# test agents, written by scripts/setup-contact-center.py). Local only, mode 0600,
+# never committed. Inside the repo rather than /tmp, which a reboot wipes.
+/.e2e/

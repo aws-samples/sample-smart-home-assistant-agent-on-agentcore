@@ -563,7 +563,7 @@ CLI 管,改了会被覆盖。**永远先 LOG_ONLY**:内容路径在建策略时�
 - **坐席**:坐席在 Connect 的 CCP(`https://smarthome-<账号>-<区域>.my.connect.aws/ccp-v2/`)登录,
   **设成 Available** 才会收到聊天;每个坐席的 routing profile 只有本品牌的队列,AWS-A 坐席收不到 AWS-B 的聊天。
   测试坐席 `agent-aws-a` / `agent-aws-b` 由 `scripts/setup-contact-center.py --test-agents` 创建,口令在
-  `~/.e2e/users.json`。
+  仓库内的 `.e2e/users.json`(已 gitignore,不会提交)。
 - **Assess → Support Tickets**:只读的工单列表与详情 —— 每条描述及其情绪、转人工时间线(请求、接通、结束)和
   Connect contact id。平台管理员可按品牌筛选;品牌管理员锁定在本品牌(API 对其他品牌返回 403)。
 - **聊天结束**(坐席或用户任一方结束)后几秒内工单变为"Closed by agent"。Connect 的联系事件是 best-effort,

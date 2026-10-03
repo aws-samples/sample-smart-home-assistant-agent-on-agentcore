@@ -23,9 +23,10 @@ Reads SmartHomeContactCenterStack's outputs from cdk-outputs.json (written by
   3. agents   with --test-agents: one Connect user per brand, `agent-<brandId>`,
               with the instance's default "Agent" security profile and that brand's
               routing profile. Each password is generated here and written ONLY to
-              ~/.e2e/users.json under `connect:agent-<brandId>` (throwaway E2E
-              credentials, outside the repo; not /tmp, which a reboot wipes, and
-              with it every stored password); it is never printed. Connect has no
+              .e2e/users.json under `connect:agent-<brandId>` (throwaway E2E
+              credentials, in the repo but git-ignored, mode 0600; not /tmp, which
+              a reboot wipes, and with it every stored password); it is never
+              printed. Connect has no
               API that sets an existing user's password, so a user that exists
               without a stored password is deleted and created again.
 
@@ -54,7 +55,7 @@ CONFIG_FIELDS = ("instanceId", "instanceArn", "chatFlowId", "region", "ccpUrl")
 BRAND_REGISTRY_USER_ID = "__brand__"  # shared/brands.py REGISTRY_USER_ID
 QUEUE_FIELD = "supportQueueArn"
 
-CREDENTIALS_PATH = Path.home() / ".e2e" / "users.json"
+CREDENTIALS_PATH = ROOT / ".e2e" / "users.json"
 AGENT_SECURITY_PROFILE = "Agent"
 
 # CreateUser's Password constraint, from the Connect service model.
