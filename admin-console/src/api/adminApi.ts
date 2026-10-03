@@ -3,6 +3,9 @@ import { AdminRole, NO_ROLE, brandAdminRefusal } from '../auth/roles';
 import { getConfig } from '../config';
 import { translate } from '../i18n';
 import { brandScope, layerOf, Layer } from './configLayers';
+import {
+  SupportTicketList, parseTicketList, ticketQuery,
+} from '../components/SupportTickets/supportTickets';
 
 export interface SkillItem {
   userId: string;
@@ -2602,4 +2605,26 @@ export async function getDashboardSpans(
     throw new Error(body.error || `Failed to load token metrics (${res.status})`);
   }
   return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Support tickets — GET /support/tickets (spec 2026-10-02 customer-service §2.5)
+// ---------------------------------------------------------------------------
+
+/** One brand's tickets, or every brand's ('' — platform admins only), newest first.
+ *  A brand admin is served their own brand whatever is asked; another brand named
+ *  outright is a 403 (AdminForbiddenError). */
+export async function listSupportTickets(
+  brand = '',
+  status = '',
+  limit = 100,
+): Promise<SupportTicketList> {
+  const headers = await authHeaders();
+  const res = await apiFetch(`${getBaseUrl()}/support/tickets${ticketQuery(brand, status, limit)}`,
+                             { headers });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.message || body.error || `Failed to load support tickets (${res.status})`);
+  }
+  return parseTicketList(await res.json());
 }

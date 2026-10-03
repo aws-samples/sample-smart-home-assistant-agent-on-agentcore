@@ -62,6 +62,7 @@ from common.agents import (  # noqa: E402
     AGENT_SHORT_SLUG,
     REGISTRY_CLIENT,
     SCENARIO_AGENT,
+    SUPPORT_AGENT,
 )
 
 ALL_STEPS = ("render", "deploy", "workload", "registry", "persist", "patch-text-agent")
@@ -74,6 +75,10 @@ SKILLS_TABLE = "smarthome-skills"
 # write, which is why scenes did not go into the skills table: writing there would
 # let it edit the permission and prompt rows that govern it.
 SCENARIOS_TABLE = "smarthome-scenarios"
+# The customer-service agent's own table (tickets and purchase dates), declared in
+# the main CDK stack. Its own table for the same reason as scenes: the agent writes,
+# and writing to the skills table would let it edit the rows that govern it.
+SUPPORT_TABLE = "smarthome-support"
 # AgentCore Runtime platform. V2 restores each session from a snapshot taken once
 # per runtime version, so a cold start no longer re-runs the import; it also means
 # import-time state is shared by every session (docs/architecture-and-design.md,
@@ -561,6 +566,8 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
     # reason to touch it should not be able to name it.
     if (HERE / agent / "tools.py").exists() and agent == SCENARIO_AGENT:
         env["SCENARIOS_TABLE_NAME"] = SCENARIOS_TABLE
+    if (HERE / agent / "tools.py").exists() and agent == SUPPORT_AGENT:
+        env["SUPPORT_TABLE_NAME"] = SUPPORT_TABLE
     if not state.get("user_pool_client_id"):
         log(f"  [{agent}] WARNING: no UserPoolClientId in cdk-outputs.json — the "
             f"forwarded user token's audience will NOT be checked")
@@ -652,6 +659,8 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
     _grant_memory_read(agent, rt_info["roleArn"], memory_env, state)
     if agent == SCENARIO_AGENT:
         _grant_scenarios_table_access(agent, rt_info["roleArn"], state)
+    if agent == SUPPORT_AGENT:
+        _grant_support_access(agent, rt_info["roleArn"], state)
 
     return {
         "cfnStack": cfn_stack,
@@ -701,6 +710,70 @@ def _grant_scenarios_table_access(agent: str, role_arn: str,
     except Exception as exc:  # noqa: BLE001
         log(f"  [{agent}] WARNING: could not grant {SCENARIOS_TABLE} access — "
             f"{exc}. Every scene tool will fail at runtime.")
+
+
+def support_access_policy(region: str, account_id: str) -> dict:
+    """The customer-service runtime's grant, as a document (pure, for the test).
+
+    Two statements, each as narrow as the API allows:
+
+      - the support table and its indexes, read/write. The index ARNs are listed
+        for the same reason as the scenarios grant: a Query on an index is denied
+        by a policy naming only the table, and the failure reads as "no tickets".
+        No Scan: every read is the caller's own partition. No other table: the
+        brand row it reads lives in the skills table, where `A2APromptTableRead`
+        already grants GetItem, and that grant stays read-only.
+      - `comprehend:DetectSentiment`, which has no resource-level permissions, so
+        `*` is the only resource it accepts. DetectDominantLanguage is not granted
+        because nothing calls it — the language is chosen by a character rule
+        (shared/support_model.sentiment_language).
+    """
+    table_arn = f"arn:aws:dynamodb:{region}:{account_id}:table/{SUPPORT_TABLE}"
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "SupportTableReadWrite",
+                "Effect": "Allow",
+                "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"],
+                "Resource": [table_arn, f"{table_arn}/index/*"],
+            },
+            {
+                "Sid": "SentimentOfTheUsersOwnWords",
+                "Effect": "Allow",
+                "Action": ["comprehend:DetectSentiment"],
+                "Resource": "*",
+            },
+        ],
+    }
+
+
+def _grant_support_access(agent: str, role_arn: str, state: dict[str, Any]) -> None:
+    """Let the customer-service agent keep tickets and judge sentiment.
+
+    Its own inline policy name, like every grant here: `put_role_policy` REPLACES a
+    document, so sharing a name would silently drop whichever grant ran first.
+    The three actions its tools call and no more. No DeleteItem: a ticket is a
+    record a human agent and the console rely on, and nothing the agent does needs
+    to remove one. No UpdateItem: every write is a conditional PutItem
+    (customer-service/tools.py), so granting it would only widen what a bug could do.
+
+    Soft-failed but loud, matching `_grant_scenarios_table_access`: without it every
+    ticket tool fails at runtime, and sentiment silently records `unknown`.
+    """
+    role_name = role_arn.split("/")[-1]
+    account_id = role_arn.split(":")[4]
+    doc = support_access_policy(state["region"], account_id)
+    try:
+        boto3.client("iam").put_role_policy(
+            RoleName=role_name, PolicyName="A2ASupportAccess",
+            PolicyDocument=json.dumps(doc))
+        log(f"  [{agent}] granted read/write on {SUPPORT_TABLE} (+ its indexes) "
+            f"and comprehend:DetectSentiment")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  [{agent}] WARNING: could not grant {SUPPORT_TABLE} / Comprehend "
+            f"access — {exc}. Every ticket tool will fail at runtime, and every "
+            f"sentiment will read as unknown.")
 
 
 def _authorizer_config(agent: str, discovery_url: str,
@@ -947,6 +1020,9 @@ def ensure_registry_record(
                 registryId=registry_id,
                 recordId=record_id,
                 descriptors=update_descriptor_payload,
+                # The record's own description, which create sets from the card
+                # and update used to leave stale. Wrapped like `descriptors`.
+                description={"optionalValue": card_dict.get("description", "")},
             )
             log(f"  [{agent}] registry record updated ({record_id})")
         except Exception as e:
@@ -1013,6 +1089,9 @@ def ensure_registry_record(
                             registryId=registry_id,
                             recordId=record_id,
                             descriptors=update_descriptor_payload,
+                            # The record's own description, which create sets from the card
+                            # and update used to leave stale. Wrapped like `descriptors`.
+                            description={"optionalValue": card_dict.get("description", "")},
                         )
                         log(f"  [{agent}] updated existing record ({record_id})")
                         break

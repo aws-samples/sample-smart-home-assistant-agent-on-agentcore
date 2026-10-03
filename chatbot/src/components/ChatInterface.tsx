@@ -24,6 +24,11 @@ import { getTenantMode } from '../api/tenantEnv';
 import { submitFeedback } from '../api/feedback';
 import PromptExamples, { welcomeChips } from './PromptExamples';
 import { fetchChatHistory } from '../api/chatHistory';
+import HumanAgentPanel, { loadSavedAgentChat, saveAgentChat } from './HumanAgentPanel';
+import {
+  HandoffError, SupportHandoff, fetchSupportHandoffs, startSupportHandoff,
+} from '../api/supportHandoff';
+import { ChatDetails, pickHandoff } from '../support/agentChatModel';
 
 
 const IMAGE_MIME_ALLOWLIST = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
@@ -239,6 +244,14 @@ const ChatInterface: React.FC = () => {
   // panel doesn't render a dead session while waiting for the new
   // tool call to write its `running` row.
   const sendStartAtRef = useRef<number>(0);
+  // The hand-off to a human agent (spec 2026-10-02 customer-service §2.4). The
+  // sub-agent marks a ticket `awaiting_agent`; after every turn we ask whether the
+  // user has one and offer the banner; the click starts the Connect chat and the
+  // panel opens beside this one. A chat this tab already holds survives a reload.
+  const [handoffs, setHandoffs] = useState<SupportHandoff[]>([]);
+  const [agentChat, setAgentChat] = useState<ChatDetails | null>(() => loadSavedAgentChat());
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffError, setHandoffError] = useState('');
   const { t, language } = useI18n();
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -533,6 +546,40 @@ const ChatInterface: React.FC = () => {
     tick();
     return () => { cancelled = true; };
   }, [isTyping, browserUserId]);
+
+  const refreshHandoffs = useCallback(async () => {
+    try {
+      setHandoffs(await fetchSupportHandoffs());
+    } catch {
+      // Best-effort: no banner is the same as no hand-off waiting.
+    }
+  }, []);
+
+  // On load, and after every completed turn: the turn that just ended may be the
+  // one in which the user agreed to talk to a person.
+  useEffect(() => {
+    if (!isTyping) void refreshHandoffs();
+  }, [isTyping, refreshHandoffs]);
+
+  const connectToAgent = useCallback(async (ticketId: string) => {
+    setHandoffBusy(true);
+    setHandoffError('');
+    try {
+      const details = await startSupportHandoff(ticketId);
+      saveAgentChat(details);
+      setAgentChat(details);
+      void refreshHandoffs();
+    } catch (err: any) {
+      setHandoffError(err instanceof HandoffError && err.status === 503
+        ? `${t('handoff.unavailable')} (${err.message})`
+        : `${t('handoff.failed')}: ${err?.message || err}`);
+      void refreshHandoffs();
+    } finally {
+      setHandoffBusy(false);
+    }
+  }, [refreshHandoffs, t]);
+
+  const offeredHandoff = agentChat ? null : pickHandoff(handoffs, '');
 
   const addImages = useCallback((incoming: FileList | File[]) => {
     // Validate synchronously against the CURRENT state, then apply one
@@ -971,6 +1018,28 @@ const ChatInterface: React.FC = () => {
           <Alert type="info">🎤 {voiceStatus}</Alert>
         </Box>
       )}
+      {offeredHandoff && (
+        <Box padding="s">
+          <Alert
+            type="info"
+            header={t('handoff.ready')}
+            action={
+              <Button variant="primary" loading={handoffBusy}
+                      onClick={() => void connectToAgent(offeredHandoff.ticketId)}>
+                {t('handoff.connect')}
+              </Button>
+            }
+          >
+            {t('handoff.ticket').replace('{id}', offeredHandoff.ticketId)}
+            {offeredHandoff.summary ? ` · ${offeredHandoff.summary}` : ''}
+          </Alert>
+        </Box>
+      )}
+      {handoffError && (
+        <Box padding="s">
+          <Alert type="error" dismissible onDismiss={() => setHandoffError('')}>{handoffError}</Alert>
+        </Box>
+      )}
 
       <div className="messages-area">
         {messages.length === 0 && (
@@ -1241,6 +1310,14 @@ const ChatInterface: React.FC = () => {
           textarea element; Cloudscape's onKeyDown doesn't let us preventDefault. */}
       <InputKeyBindings textareaContainerSelector=".input-row-textarea textarea" onSubmit={sendMessage} disabled={voiceActive} />
     </div>
+      {agentChat && (
+        <HumanAgentPanel
+          key={agentChat.contactId}
+          details={agentChat}
+          onClose={() => { setAgentChat(null); void refreshHandoffs(); }}
+          onChanged={() => void refreshHandoffs()}
+        />
+      )}
       {examplesOpen && (
         <PromptExamples
           onPick={(prompt) => {

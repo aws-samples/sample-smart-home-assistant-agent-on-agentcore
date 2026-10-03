@@ -64,7 +64,8 @@ def _patch_send(monkeypatch, replies):
     from tools import a2a as a2a_mod
 
     def _fake_send(endpoint_url, message,
-                   user_token=None, card_dict=None, session_id=""):
+                   user_token=None, card_dict=None, session_id="",
+                   user_utterance=""):
         handler = replies.get(endpoint_url)
         if handler is None:
             raise RuntimeError(f"no stub for endpoint {endpoint_url}")
@@ -245,7 +246,8 @@ def test_tool_invocation_returns_remote_reply(monkeypatch):
     calls = []
 
     def _fake_send(endpoint_url, message,
-                   user_token=None, card_dict=None, session_id=""):
+                   user_token=None, card_dict=None, session_id="",
+                   user_utterance=""):
         calls.append({
             "endpoint": endpoint_url,
             "message": message,
@@ -295,8 +297,10 @@ def _capture_sends(monkeypatch):
     calls = []
 
     def _fake_send(endpoint_url, message,
-                   user_token=None, card_dict=None, session_id=""):
-        calls.append({"user_token": user_token, "session_id": session_id})
+                   user_token=None, card_dict=None, session_id="",
+                   user_utterance=""):
+        calls.append({"user_token": user_token, "session_id": session_id,
+                      "user_utterance": user_utterance})
         return "⟦A2A⟧ ok"
 
     monkeypatch.setattr(a2a_mod, "_send_a2a_message", _fake_send)
@@ -499,6 +503,154 @@ def test_the_session_id_travels_on_both_the_header_and_the_metadata(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
+# The user's own words (`userUtterance`, shared/a2a_session.py)
+# ---------------------------------------------------------------------------
+
+# An agent opts in to the user's words by declaring this extension on its card.
+_UTTERANCE_EXT = {"extensions": [{"uri": "urn:smarthome:a2a:ext:user-utterance:v1"}]}
+CARD_ENERGY_WANTS_WORDS = {
+    **CARD_ENERGY,
+    "capabilities": {**(CARD_ENERGY.get("capabilities") or {}), **_UTTERANCE_EXT},
+}
+
+
+def test_the_users_own_words_reach_an_agent_that_asks_for_them(monkeypatch):
+    """The customer-service specialist judges sentiment, and takes a hand-off's
+    "yes", from these words; the model's restatement would do neither honestly."""
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {"energy-optimization-agent": CARD_ENERGY_WANTS_WORDS})
+    calls = _capture_sends(monkeypatch)
+    tools = build_a2a_tools(
+        grants={"energy-optimization-agent": ["estimate_savings", "tariff_analysis"]},
+        registry_id="test-registry", user_token="user.id.token",
+        session_id=ORCHESTRATOR_SESSION, user_utterance="  风扇又坏了，转人工！ ")
+    for tool in tools:
+        _invoke_tool(tool, "the model's calm restatement")
+    assert [c["user_utterance"] for c in calls] == ["风扇又坏了，转人工！"] * 2
+
+
+def test_an_agent_that_does_not_ask_never_receives_the_users_words(monkeypatch):
+    """The words are personal and a granted agent may be a third party's: an agent
+    whose card does not declare the extension gets the restatement only."""
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {"energy-optimization-agent": CARD_ENERGY,
+                                    "home-security-agent": CARD_SECURITY})
+    calls = _capture_sends(monkeypatch)
+    tools = build_a2a_tools(
+        grants={"energy-optimization-agent": ["estimate_savings"],
+                "home-security-agent": ["*"]},
+        registry_id="test-registry", user_token="user.id.token",
+        session_id=ORCHESTRATOR_SESSION, user_utterance="我家地址是……")
+    assert tools
+    for tool in tools:
+        _invoke_tool(tool, "restated")
+    assert calls and all(c["user_utterance"] == "" for c in calls)
+
+
+def test_the_utterance_is_cut_to_2000_characters_before_it_is_pinned(monkeypatch):
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {"energy-optimization-agent": CARD_ENERGY_WANTS_WORDS})
+    calls = _capture_sends(monkeypatch)
+    tools = build_a2a_tools(
+        grants={"energy-optimization-agent": ["estimate_savings"]},
+        registry_id="test-registry", user_token="user.id.token",
+        user_utterance="怒" * 2600)
+    _invoke_tool(tools[0], "hello")
+    assert calls[0]["user_utterance"] == "怒" * 2000
+
+
+def test_the_model_cannot_supply_the_utterance(monkeypatch):
+    """Not a parameter, so neither the model nor an injection can write it."""
+    from tools.a2a import build_a2a_tools
+
+    _patch_card_fetch(monkeypatch, {"energy-optimization-agent": CARD_ENERGY})
+    _capture_sends(monkeypatch)
+    tools = build_a2a_tools(
+        grants={"energy-optimization-agent": ["estimate_savings"]},
+        registry_id="test-registry", user_token="user.id.token",
+        user_utterance="hello")
+    props = tools[0].tool_spec["inputSchema"]["json"]["properties"]
+    assert list(props) == ["message"], props
+
+
+def _capture_outbound_message(monkeypatch):
+    """Run the real `_send_a2a_message` up to the point the Message is sent."""
+    import a2a.client as a2a_client
+    import httpx
+    from tools import a2a as a2a_mod
+
+    captured = {}
+
+    class _Http:
+        def __init__(self, headers=None, timeout=None):
+            captured["headers"] = dict(headers or {})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _Client:
+        async def send_message(self, msg):
+            captured["message"] = msg
+            if False:  # pragma: no cover - makes this an async generator
+                yield None
+
+    class _Factory:
+        def __init__(self, config):
+            pass
+
+        def create(self, card):
+            return _Client()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Http)
+    monkeypatch.setattr(a2a_client, "ClientFactory", _Factory)
+    monkeypatch.setattr(a2a_client, "ClientConfig", lambda **kw: kw)
+    monkeypatch.setattr(a2a_mod, "_local_agent_card", lambda card, url: object())
+    a2a_mod._breaker.clear()
+    return captured
+
+
+def test_the_utterance_travels_in_the_metadata_and_never_on_a_header(monkeypatch):
+    from tools import a2a as a2a_mod
+
+    captured = _capture_outbound_message(monkeypatch)
+    a2a_mod._send_a2a_message(
+        endpoint_url="https://example.invalid/invocations", message="restated",
+        user_token="user.id.token", session_id=ORCHESTRATOR_SESSION,
+        user_utterance="转人工")
+    assert captured["message"].metadata == {
+        "orchestratorSessionId": ORCHESTRATOR_SESSION, "userUtterance": "转人工"}
+    assert all("转人工" not in str(v) for v in captured["headers"].values())
+
+
+def test_a_send_with_neither_key_carries_no_metadata_as_before(monkeypatch):
+    from tools import a2a as a2a_mod
+
+    captured = _capture_outbound_message(monkeypatch)
+    a2a_mod._send_a2a_message(
+        endpoint_url="https://example.invalid/invocations", message="hi",
+        user_token="user.id.token")
+    assert captured["message"].metadata is None
+
+
+def test_the_orchestrator_passes_the_turns_prompt_as_the_utterance():
+    """A source pin on the one call site: the kwarg is the turn's `prompt`."""
+    import pathlib
+    import re as _re
+
+    src = (pathlib.Path(__file__).resolve().parent.parent / "agent.py").read_text(
+        encoding="utf-8")
+    call = src[src.index("a2a_tools = build_a2a_tools("):]
+    call = call[:call.index("\n                        )")]
+    assert _re.search(r"user_utterance=prompt,", call), call
+
+
+# ---------------------------------------------------------------------------
 # Latency: the local card, the shared loop, the breaker
 # ---------------------------------------------------------------------------
 
@@ -512,7 +664,8 @@ def test_the_registry_card_is_passed_to_the_send_so_no_fetch_is_needed(monkeypat
     seen = {}
 
     def _fake_send(endpoint_url, message,
-                   user_token=None, card_dict=None, session_id=""):
+                   user_token=None, card_dict=None, session_id="",
+                   user_utterance=""):
         seen["card"] = card_dict
         return "ok"
 
@@ -746,7 +899,8 @@ def test_the_device_brief_is_appended_to_the_delegated_message(monkeypatch):
     sent = []
 
     def _fake_send(endpoint_url, message,
-                   user_token=None, card_dict=None, session_id=""):
+                   user_token=None, card_dict=None, session_id="",
+                   user_utterance=""):
         sent.append(message)
         return "ok"
 
@@ -777,7 +931,7 @@ def test_no_brief_leaves_the_message_byte_for_byte_unchanged(monkeypatch):
     monkeypatch.setattr(
         a2a_mod, "_send_a2a_message",
         lambda endpoint_url, message, user_token=None, card_dict=None,
-        session_id="": sent.append(message) or "ok")
+        session_id="", user_utterance="": sent.append(message) or "ok")
     monkeypatch.setattr(a2a_mod, "_device_context", lambda msg, brand="": "")
 
     tools = build_a2a_tools(grants={"energy-optimization-agent": ["estimate_savings"]},
@@ -848,7 +1002,7 @@ def test_the_brand_claim_reaches_the_brief_from_the_closure(monkeypatch):
     monkeypatch.setattr(
         a2a_mod, "_send_a2a_message",
         lambda endpoint_url, message, user_token=None, card_dict=None,
-        session_id="": "ok")
+        session_id="", user_utterance="": "ok")
     monkeypatch.setattr(a2a_mod, "_device_context",
                         lambda msg, brand="": seen.append(brand) or "")
 

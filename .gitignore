@@ -119,6 +119,10 @@ cdk/lambda/*/scenarios.py
 cdk/lambda/*/solar.py
 cdk/lambda/*/scenario_schedules_shared.py
 cdk/lambda/*/user_settings.py
+# And for the after-sales model (ticket statuses, warranty, escalation), which the
+# admin API's hand-off and console routes share with the customer-service agent.
+# Source of truth is shared/support_model.py.
+cdk/lambda/*/support_model.py
 # The Memory actor-id rule also reaches the admin API, which reads a user's
 # short-term transcript back for the chatbot's login history and therefore has
 # to name the actor the exact same way the agent wrote it under. Source of truth

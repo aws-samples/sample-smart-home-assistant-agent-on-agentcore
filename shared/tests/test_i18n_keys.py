@@ -32,6 +32,13 @@ KEY_DEF = re.compile(r"""^\s*['"]([A-Za-z0-9_.\-]+)['"]\s*:""", re.M)
 # kind is added to the backend's KIND_* constants this list is what fails.
 DYNAMIC = [
     ("agents.kind.", ["orchestrator", "specialist", "voice", "variant", "tool"]),
+    # Support Tickets page: the ticket vocabulary of shared/support_model.py, and
+    # the page's own trend and timeline steps (SupportTickets/supportTickets.ts).
+    ("support.status.", ["open", "in_progress", "awaiting_agent", "with_agent",
+                         "agent_closed", "resolved"]),
+    ("support.category.", ["fault", "complaint", "consultation", "return"]),
+    ("support.trend.", ["worsening", "improving", "steady", "unknown"]),
+    ("support.timeline.", ["created", "requested", "connected", "ended"]),
 ]
 
 
@@ -107,3 +114,15 @@ def test_the_agent_kind_list_matches_the_backend():
               for s in suffixes}
     assert backend == listed, (
         f"backend kinds {sorted(backend)} != translated kinds {sorted(listed)}")
+
+
+def test_the_support_vocabulary_matches_the_ticket_model():
+    """The Support Tickets page translates every status and category the sub-agent
+    can write; a status added to shared/support_model.py without a label fails here."""
+    import sys
+    sys.path.insert(0, os.path.join(ROOT, "shared"))
+    import support_model
+
+    listed = dict(DYNAMIC)
+    assert set(listed["support.status."]) == set(support_model.STATUSES)
+    assert set(listed["support.category."]) == set(support_model.CATEGORIES)

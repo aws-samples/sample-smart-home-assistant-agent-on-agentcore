@@ -306,6 +306,9 @@ const App: React.FC = () => {
       text: t('nav.assess'),
       defaultExpanded: true,
       items: [
+        // After-sales tickets and their hand-offs to human agents. The one Assess
+        // page a brand admin also sees (roles.ts), for their own brand.
+        { type: 'link' as const, text: t('nav.supportTickets'), href: '#/supportTickets' },
         { type: 'link' as const, text: t('nav.agentGuardrails'), href: '#/guardrails' },
         // Under Assess rather than Build: a scene is created by an agent at
         // runtime, so this page is where an operator checks what exists and

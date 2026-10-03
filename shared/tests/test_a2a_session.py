@@ -99,3 +99,82 @@ def test_a_malformed_source_is_treated_as_absent():
     """No propagation must degrade, never raise: every sub-agent worked without it."""
     assert a2a_session.session_id_from("not-a-mapping", None) == ""
     assert a2a_session.session_id_from(None, [("tuples", "not a dict")]) == ""
+
+
+# ---------------------------------------------------------------------------
+# The user's own words (`userUtterance`)
+# ---------------------------------------------------------------------------
+
+def test_the_utterance_key_is_named_like_its_neighbour():
+    """Two keys in one metadata object, one naming convention. A consumer that
+    learned one can guess the other; a snake_case outlier would be read as absent."""
+    assert a2a_session.USER_UTTERANCE_METADATA_KEY == "userUtterance"
+    assert a2a_session.SESSION_ID_METADATA_KEY == "orchestratorSessionId"
+
+
+def test_an_utterance_is_cut_to_2000_characters_on_both_sides():
+    """Characters, not bytes: 2000 CJK characters survive whole."""
+    long_zh = "风" * 2500
+    assert a2a_session.usable_user_utterance(long_zh) == "风" * 2000
+    assert len(a2a_session.user_utterance_from(
+        {a2a_session.USER_UTTERANCE_METADATA_KEY: "x" * 5000})) == 2000
+
+
+def test_an_utterance_is_trimmed_but_otherwise_untouched():
+    said = "  我的风扇又坏了！！\n还没人回电话  "
+    assert a2a_session.usable_user_utterance(said) == "我的风扇又坏了！！\n还没人回电话"
+
+
+def test_a_non_string_utterance_is_absent_rather_than_stringified():
+    for value in (None, 42, ["转人工"], {"text": "hi"}):
+        assert a2a_session.usable_user_utterance(value) == ""
+    assert a2a_session.user_utterance_from({"userUtterance": ["转人工"]}) == ""
+    assert a2a_session.user_utterance_from(None) == ""
+    assert a2a_session.user_utterance_from("not a mapping") == ""
+
+
+def test_outbound_metadata_carries_both_keys_when_both_are_usable():
+    meta = a2a_session.outbound_metadata(ORCHESTRATOR_ID, "转人工")
+    assert meta == {"orchestratorSessionId": ORCHESTRATOR_ID, "userUtterance": "转人工"}
+
+
+def test_outbound_metadata_drops_what_is_unusable_and_is_none_when_empty():
+    """None, not {}, so a hop with nothing to say is byte-for-byte what it was."""
+    assert a2a_session.outbound_metadata("default", "") is None
+    assert a2a_session.outbound_metadata("", "hello") == {"userUtterance": "hello"}
+    assert a2a_session.outbound_metadata(ORCHESTRATOR_ID, "   ") == {
+        "orchestratorSessionId": ORCHESTRATOR_ID}
+
+
+def test_what_the_client_sends_is_what_the_server_reads():
+    """One bounding function for both directions, so they cannot disagree."""
+    sent = a2a_session.outbound_metadata(ORCHESTRATOR_ID, "  " + "好" * 3000)
+    assert a2a_session.user_utterance_from(sent) == sent["userUtterance"]
+    assert a2a_session.session_id_from({}, sent) == ORCHESTRATOR_ID
+
+
+# ---------------------------------------------------------------------------
+# The opt-in: only an agent whose card declares the extension gets the words
+# ---------------------------------------------------------------------------
+
+def test_a_card_that_declares_the_extension_asks_for_the_users_words():
+    card = {"capabilities": {"streaming": False, "extensions": [
+        {"uri": "urn:other:ext"},
+        {"uri": a2a_session.USER_UTTERANCE_EXTENSION_URI, "required": False}]}}
+    assert a2a_session.card_requests_user_utterance(card)
+
+
+def test_a_card_that_declares_nothing_or_something_else_does_not():
+    for card in (None, {}, {"capabilities": None},
+                 {"capabilities": {"streaming": False}},
+                 {"capabilities": {"extensions": [{"uri": "urn:other:ext"}]}},
+                 # the URI in the wrong place is not a declaration
+                 {"extensions": [{"uri": a2a_session.USER_UTTERANCE_EXTENSION_URI}]}):
+        assert not a2a_session.card_requests_user_utterance(card), card
+
+
+def test_a_malformed_card_asks_for_nothing():
+    for card in ({"capabilities": {"extensions": "urn"}},
+                 {"capabilities": {"extensions": [a2a_session.USER_UTTERANCE_EXTENSION_URI]}},
+                 {"capabilities": "yes"}):
+        assert not a2a_session.card_requests_user_utterance(card), card

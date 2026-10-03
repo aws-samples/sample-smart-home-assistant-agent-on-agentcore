@@ -272,6 +272,13 @@ for f in a2a_manifest.py a2a_session.py; do
     echo "    -> admin-api/$f"
 done
 
+# The support ticket rules, for the admin API's hand-off route and ticket list: the
+# same statuses, keys and `awaiting_agent -> with_agent` step the customer-service
+# sub-agent writes with. shared/tests/test_support_model_parity.py holds them equal.
+echo "==> Copying the support ticket model into the admin API..."
+cp "$SCRIPT_DIR/shared/support_model.py" "$SCRIPT_DIR/cdk/lambda/admin-api/support_model.py"
+echo "    -> admin-api/support_model.py"
+
 # ------------------------------------------------------------------------------
 # Fetch the Amazon DCV Web Client SDK into chatbot/public/dcvjs/.
 # Required for the BrowserPanel live-view feature: the chatbot's DcvViewer

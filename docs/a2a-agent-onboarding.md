@@ -183,6 +183,13 @@ agent,原有授权不会跟过去。
   `delete_registry_record`。恢复只能重建,而重建会得到新的 recordId,原有授权全部失效。想临时停用请用 `reject`(可以再批准),**不要用 `deprecate`**。
 - **改卡名 = 发一个新 agent。** 工具名、group 名、按 recordId 存的授权会同时变或失配。
   这条工具兜不住,需要你自己有版本纪律。
+- **默认拿不到用户原话。** 编排器委派时发给你的是它**转述**后的请求,不是用户输入的原文。
+  如果你的 agent 必须判断用户自己的话(情绪、明确的同意),在卡的
+  `capabilities.extensions` 里声明 manifest 的 `invocation.userUtteranceExtension`
+  (`urn:smarthome:a2a:ext:user-utterance:v1`),编排器才会把本轮原话(截断到 2000 字符)
+  放进 `Message.metadata.userUtterance`。这个声明在管理员审批的那条记录上,所以谁能拿到
+  用户原话是审批时决定的。原话**没有经过验证**:它是调用方的输入,只能用来处理调用方本人
+  的事。目前只有平台自己的 `customer-service-agent` 声明了它。
 
 ---
 

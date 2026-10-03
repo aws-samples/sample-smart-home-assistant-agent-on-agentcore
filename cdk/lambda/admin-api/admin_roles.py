@@ -434,6 +434,22 @@ def _dashboard_brand(event, role: Role) -> dict:
     return {**event, "queryStringParameters": qs}
 
 
+def _support_brand(event, role: Role) -> dict:
+    """The ticket list is always one of the caller's brands: the one asked for (the
+    entry's Brand check has refused any other), else their first. Never every brand."""
+    qs = dict(event.get("queryStringParameters") or {})
+    asked = str(qs.get("brand") or "").strip()
+    qs["brand"] = asked if asked in role.brands else role.brands[0]
+    return {**event, "queryStringParameters": qs}
+
+
+def _tickets_of_brands(body: dict, role: Role, _ctx) -> dict:
+    # Each ticket carries the brand it was opened under (the sub-agent's verified claim).
+    body["tickets"] = [t for t in body.get("tickets") or [] if t.get("brand") in role.brands]
+    body["brands"] = [b for b in body.get("brands") or [] if b in role.brands]
+    return body
+
+
 def _own_brands(body: dict, role: Role, _ctx) -> dict:
     body["brands"] = [b for b in body.get("brands") or [] if b.get("id") in role.brands]
     if body.get("defaultBrand") not in role.brands:
@@ -550,7 +566,15 @@ BRAND_ADMIN_ROUTES: dict[str, Rule] = {
     "GET /sessions query.action=code-active": self_route("handle_code_sessions_active"),
     "GET /sessions query.action=history": self_route("handle_chat_history"),
     "GET /sessions query.action=tenant-env": self_route("tenant_env.get_own_tenant_env"),
+    "GET /sessions query.action=support-handoffs": self_route("handle_support_handoffs"),
     "POST /sessions query.action=feedback": self_route("handle_submit_feedback"),
+    "POST /sessions query.action=support-handoff-start": self_route(
+        "handle_support_handoff_start"),
+
+    # -- Support tickets: one of the caller's brands. Another brand named is a 403;
+    #    none named is their first, like the dashboard.
+    "GET /support/tickets": read("list_support_tickets", Brand("query.brand", optional=True),
+                                 prepare=_support_brand, listing=_tickets_of_brands),
 
     # -- Overview dashboard: one of the caller's brands, all-brands panels omitted
     "GET /dashboard": read("dashboard.get_dashboard",

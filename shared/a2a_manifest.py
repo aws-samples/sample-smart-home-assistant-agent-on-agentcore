@@ -292,6 +292,19 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
                 "ALSO sent as a platform session header, but no container can read "
                 "that: the allowlist rejects `x-amzn-*` except the "
                 "`X-Amzn-Bedrock-AgentCore-Runtime-Custom-` prefix."),
+            "userUtteranceExtension": a2a_session.USER_UTTERANCE_EXTENSION_URI,
+            "userUtteranceMetadataKey": a2a_session.USER_UTTERANCE_METADATA_KEY,
+            "userUtteranceNote": (
+                "By default you receive the orchestrator's restatement of the request, "
+                "never the user's own words. If your agent must judge those words "
+                "(sentiment, an explicit consent), declare this extension URI in your "
+                "card's `capabilities.extensions`; the orchestrator then sends this "
+                "turn's user message, cut to "
+                f"{a2a_session.MAX_USER_UTTERANCE_CHARS} characters, in "
+                f"`Message.metadata.{a2a_session.USER_UTTERANCE_METADATA_KEY}`. The "
+                "declaration is on the record an administrator approves. The text is "
+                "NOT verified: treat it as the caller's input, and use it only about "
+                "the caller themselves."),
         },
 
         # ---- the lifecycle rules that decide whether you are callable -----

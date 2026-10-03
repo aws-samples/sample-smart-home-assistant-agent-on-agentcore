@@ -10,14 +10,16 @@ Four steps, in the order that keeps every existing user signed in:
                 client with platform accounts, AWS-B on its own app client with
                 its federated IdP. AWS-B sells a subset of the device catalog
                 (`deviceIds`, seeded once; see AWS_B_DEVICE_IDS); AWS-A has the
-                whole catalog. An UPDATE, not a put: the row also carries fields the
-                admin console owns (deviceIds after seeding, quota,
-                tokenBudgetMonthly), and a re-run must not reset them.
+                whole catalog. Each brand's warranty term (`warrantyMonths`, seeded
+                once; see WARRANTY_MONTHS). An UPDATE, not a put: the row also
+                carries fields the admin console owns (deviceIds and warrantyMonths
+                after seeding, quota, tokenBudgetMonthly), and a re-run must not
+                reset them.
   2. audiences  add every brand's app client to `allowedAudience` on every
                 authorizer that checks a user's idToken — the three gateways in
                 this region, the web-search gateway in us-east-1, the A/B gateway
-                and the eight A2A sub-agent runtimes (plus their in-container
-                COGNITO_APP_CLIENT_IDS). An idToken names the client that issued it
+                and every A2A sub-agent runtime in deployed-state.json (plus
+                their in-container COGNITO_APP_CLIENT_IDS). An idToken names the client that issued it
                 in `aud`, so a brand missing here has every user refused. Done
                 BEFORE any AWS-B user can sign in, so the first one is not turned
                 away. (The text/bundles/voice runtimes get theirs from
@@ -65,10 +67,18 @@ AWS_B_DEVICE_IDS = device_catalog.normalise_device_ids([
     "living-sensor-1", "living-led-1", "bedroom-humidifier-1", "living-purifier-1",
 ])
 
+# Each brand's warranty, in whole months from the purchase date, which the
+# customer-service agent's check_warranty reads (shared/support_model.py). The two
+# demo brands differ on purpose: a warranty answer that came out the same for both
+# would not show it was read from the brand at all.
+WARRANTY_MONTHS = {"aws-a": 24, "aws-b": 36}
+
 # Fields this script owns and overwrites on every run, vs fields it only seeds
-# when the row has none: once seeded, the admin console owns them.
+# when the row has none: once seeded, the admin console owns them. A brand's
+# warranty term is a commercial decision, so a re-run of a setup script must not
+# quietly put an edited one back.
 _OWNED_FIELDS = ("displayName", "appClientIds", "login", "idpName", "color", "status")
-_SEEDED_FIELDS = ("deviceIds",)
+_SEEDED_FIELDS = ("deviceIds", "warrantyMonths")
 
 
 def log(msg: str) -> None:
@@ -85,11 +95,13 @@ def brand_rows(out: dict) -> dict[str, dict]:
         "aws-a": {
             "displayName": "AWS-A", "appClientIds": [out["UserPoolClientId"]],
             "login": "password", "color": "#FF9900", "status": "active",
+            "warrantyMonths": WARRANTY_MONTHS["aws-a"],
         },
         "aws-b": {
             "displayName": "AWS-B", "appClientIds": [out["BrandAppClientIdAwsB"]],
             "login": "oidc", "idpName": "AWS-B", "color": "#2563EB", "status": "active",
             "deviceIds": AWS_B_DEVICE_IDS,
+            "warrantyMonths": WARRANTY_MONTHS["aws-b"],
         },
     }
 
@@ -138,6 +150,18 @@ def _describe_devices(planned: dict, live: dict | None) -> str:
     return "deviceIds: none (the whole catalog)"
 
 
+def _describe_warranty(planned: dict, live: dict | None) -> str:
+    live = live or {}
+    if "warrantyMonths" in live:
+        note = "" if live["warrantyMonths"] == planned.get("warrantyMonths") else (
+            f"; differs from the demo seed ({planned.get('warrantyMonths')}), kept")
+        return f"warrantyMonths: {live['warrantyMonths']}, live value kept{note}"
+    if "warrantyMonths" in planned:
+        verb = "seeded" if APPLY else "would seed"
+        return f"warrantyMonths: {verb} {planned['warrantyMonths']}"
+    return "warrantyMonths: none (no warranty terms)"
+
+
 def step_registry(table, out: dict) -> dict[str, dict]:
     """Write the brand rows. Returns {brandId: row as it stands after this run}."""
     log("[1] brand registry")
@@ -148,6 +172,7 @@ def step_registry(table, out: dict) -> dict[str, dict]:
         log(f"    {brand_id}: {row['displayName']} clients={row['appClientIds']} "
             f"login={row['login']} ({'new row' if live is None else 'existing row'})")
         log(f"      {_describe_devices(row, live)}")
+        log(f"      {_describe_warranty(row, live)}")
         if APPLY:
             got = table.update_item(Key=key, ReturnValues="ALL_NEW",
                                     **registry_update(row))["Attributes"]
@@ -200,7 +225,7 @@ def step_audiences(out: dict) -> None:
 
     a2a = json.loads((ROOT / "a2a-agent-registry" / "deployed-state.json").read_text())
     agents = [a for a in a2a.get("agents", []) if a.get("runtimeId")]
-    # In parallel: a platform-V2 runtime update takes minutes, and eight in a row
+    # In parallel: a platform-V2 runtime update takes minutes, and nine in a row
     # would hold the AWS-B rollout for most of an hour.
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=8) as pool:

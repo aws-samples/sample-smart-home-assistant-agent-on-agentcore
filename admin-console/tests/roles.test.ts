@@ -68,7 +68,7 @@ test('a group name round-trips through its brand id', () => {
 
 test('a brand admin is shown only the allowlisted pages; a platform admin every page', () => {
   for (const tab of ['brands', 'identity', 'users', 'subAgentPolicy', 'skills', 'agentPrompts',
-    'models', 'memories', 'knowledgeBase', 'overview', 'sessions']) {
+    'models', 'memories', 'knowledgeBase', 'overview', 'sessions', 'supportTickets']) {
     assert.equal(tabAllowed(brandA, tab), true, tab);
   }
   for (const tab of ['agents', 'integrations', 'instanceType', 'guardrails', 'scenarios',

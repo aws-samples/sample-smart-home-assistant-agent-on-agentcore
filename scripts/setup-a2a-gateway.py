@@ -219,7 +219,7 @@ def ensure_policy_engine(ac, gateway_arn: str, agents: list[dict],
         time.sleep(2)
     engine_arn = eng.get("policyEngineArn") or eng.get("arn")
 
-    existing = {p.get("name") for p in
+    existing = {p.get("name"): p for p in
                 ac.list_policies(policyEngineId=engine_id).get("policies", [])}
     actions = " || ".join(
         f'action == AgentCore::Action::"{target_name(a["agent"])}___POST:/"'
@@ -234,7 +234,24 @@ def ensure_policy_engine(ac, gateway_arn: str, agents: list[dict],
     )
     name = "A2ADelegationPermit"
     if name in existing:
-        log(f"policy {name} already present")
+        # Converge, don't just check presence: the permit lists every target's
+        # action, so a sub-agent added after it was created would otherwise be
+        # default-denied at this gateway while its card already points here.
+        pid = existing[name]["policyId"]
+        current = (((ac.get_policy(policyEngineId=engine_id, policyId=pid)
+                     .get("definition") or {}).get("cedar") or {}).get("statement") or "")
+        if current.strip() == statement.strip():
+            log(f"policy {name} already present and current")
+        else:
+            ac.update_policy(
+                policyEngineId=engine_id, policyId=pid,
+                definition={"cedar": {"statement": statement}},
+                # UpdatePolicy wraps the description; CreatePolicy does not.
+                description={"optionalValue":
+                             "Delegation to any A2A sub-agent target on this gateway"},
+                validationMode="IGNORE_ALL_FINDINGS",
+            )
+            log(f"updated policy {name} to {len(agents)} target action(s)")
     else:
         ac.create_policy(
             policyEngineId=engine_id, name=name,
@@ -277,6 +294,12 @@ def ensure_policy_engine(ac, gateway_arn: str, agents: list[dict],
     # Attaching is an UpdateGateway, which is a full PUT of the fields it carries;
     # the authorizer config has to be passed back or the gateway loses it.
     gw = ac.get_gateway(gatewayIdentifier=gateway_arn.split("/")[-1])
+    attached = gw.get("policyEngineConfiguration") or {}
+    if attached.get("arn") == engine_arn and attached.get("mode") == mode:
+        # Nothing to change, and UpdateGateway is a full PUT: skipping it keeps
+        # whatever this script does not know to pass back.
+        log(f"policy engine already attached in {mode} mode")
+        return engine_id
     ac.update_gateway(
         gatewayIdentifier=gw["gatewayId"],
         name=gw["name"],

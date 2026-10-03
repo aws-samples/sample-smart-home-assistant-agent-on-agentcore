@@ -148,6 +148,7 @@ import { EntryEnvironmentTable } from './Optimization/EntryEnvironmentTable';
 import { DashboardSection } from './Dashboard/DashboardSection';
 import { RegistryActivityPanel } from './RegistryActivity/RegistryActivityPanel';
 import { AgentsPage } from './AgentsPage';
+import SupportTicketsPage from './SupportTickets/SupportTicketsPage';
 import architectureDiagram from '../assets/architecture.drawio.png';
 import {
   useResizableTables, WrapCell, TEXT_COL_MAX, LONG_TEXT_COL_MAX,
@@ -182,6 +183,7 @@ export const ACTIVE_TABS = [
   'evaluations',
   'optimization',
   'knowledgeBase',
+  'supportTickets',
 ] as const;
 
 export type ActiveTab = (typeof ACTIVE_TABS)[number];
@@ -4689,6 +4691,7 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
       {/* Brands: the brand layer of every configurable object, per brand. Its own
           folder for the same reason as SubAgent Policy below. */}
       {activeTab === 'brands' && <BrandsPage />}
+      {activeTab === 'supportTickets' && <SupportTicketsPage />}
 
       {/* SubAgent Policy Tab — its own component; AdminConsole.tsx was already
           4700+ lines and an A2A grant is a different object from a gateway tool. */}

@@ -545,6 +545,30 @@ CLI 管,改了会被覆盖。**永远先 LOG_ONLY**:内容路径在建策略时�
 
 ---
 
+### 4.8 售后与转人工:Support Tickets 页与 Amazon Connect(2026-10-03 起)
+
+售后子 Agent(`customer-service-agent`)负责报修工单、质保查询,用户不满并同意后转给**本品牌**的人工客服
+(Amazon Connect 聊天)。管理员要知道的几件事:
+
+- **授权**:和其他子 Agent 一样,在 **Build → SubAgent Policy** 勾选它的三个 skill(`support_ticket`、
+  `warranty_check`、`human_handoff`);用户重新登录后生效。
+- **质保条款**按品牌:品牌注册表的 `warrantyMonths`(AWS-A 24 个月、AWS-B 36 个月)。用户第一次问质保时 Agent
+  会请他登记购买日期;**登记后 Agent 不能再改**(否则用户能自己延长质保)。
+- **什么时候建议转人工**:用户本轮原话情绪 NEGATIVE ≥ 0.75 **且**有不满的措辞("受够""第三次""又坏了"等);
+  或连续两次追加描述都是负面;或用户明确要求人工。平静的报修不会触发 —— Comprehend 对"风扇有异响"这类故障描述
+  本身就打很高的负面分,只看分数会对几乎每张工单都建议转人工(实测数据见 `scripts/measure-sentiment.py`)。
+  建议之后必须用户同意,Agent 不能自己转。
+- **转人工的过程**:Agent 只把工单排进队列(`awaiting_agent`),chatbot 出现"接通人工客服"按钮,用户点了才由
+  后端调用 Connect 建聊天,令牌直接给用户浏览器,不经过任何模型。
+- **坐席**:坐席在 Connect 的 CCP(`https://smarthome-<账号>-<区域>.my.connect.aws/ccp-v2/`)登录,
+  **设成 Available** 才会收到聊天;每个坐席的 routing profile 只有本品牌的队列,AWS-A 坐席收不到 AWS-B 的聊天。
+  测试坐席 `agent-aws-a` / `agent-aws-b` 由 `scripts/setup-contact-center.py --test-agents` 创建,口令在
+  `~/.e2e/users.json`。
+- **Assess → Support Tickets**:只读的工单列表与详情 —— 每条描述及其情绪、转人工时间线(请求、接通、结束)和
+  Connect contact id。平台管理员可按品牌筛选;品牌管理员锁定在本品牌(API 对其他品牌返回 403)。
+- **聊天结束**(坐席或用户任一方结束)后几秒内工单变为"Closed by agent"。Connect 的联系事件是 best-effort,
+  偶尔漏一条会让工单停在 `with_agent`。
+
 ## 5. Agent 质量评估 (Evaluation)
 
 > 参考官方文档: [AgentCore Evaluations 概览](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/evaluations.html) / [Evaluators](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/evaluators.html) / [Dataset Evaluations](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/dataset-evaluations.html)

@@ -122,3 +122,42 @@ def test_a_malformed_live_list_fails_loudly_rather_than_publishing_a_guess():
     row = {**sb.brand_rows(OUT)["aws-b"], "deviceIds": "living-fan-1"}
     with pytest.raises(dc.BrandScopeError):
         sb.published_brand("aws-b", row)
+
+
+# ---------------------------------------------------------------------------
+# warrantyMonths: seeded once, then the console's
+# ---------------------------------------------------------------------------
+
+def test_the_demo_brands_carry_different_warranty_terms():
+    """24 and 36 months. Different on purpose: the same answer for both brands
+    would not show that check_warranty read the brand at all."""
+    rows = sb.brand_rows(OUT)
+    assert rows["aws-a"]["warrantyMonths"] == 24
+    assert rows["aws-b"]["warrantyMonths"] == 36
+
+
+def test_warranty_months_is_seeded_only_if_absent():
+    for brand in ("aws-a", "aws-b"):
+        args = sb.registry_update(sb.brand_rows(OUT)[brand])
+        names = {v: k for k, v in args["ExpressionAttributeNames"].items()}
+        alias = names["warrantyMonths"]
+        assert f"{alias} = if_not_exists({alias}," in args["UpdateExpression"]
+
+
+def test_a_rerun_keeps_a_warranty_term_the_console_edited(monkeypatch):
+    monkeypatch.setattr(sb, "APPLY", True)
+    table = _Table(live={"aws-b": {"userId": "__brand__", "skillName": "aws-b",
+                                   "warrantyMonths": 48}})
+    rows = sb.step_registry(table, OUT)
+    assert table.live["aws-b"]["warrantyMonths"] == 48
+    assert rows["aws-b"]["warrantyMonths"] == 48
+    assert table.live["aws-a"]["warrantyMonths"] == 24, "a new row is seeded"
+
+
+def test_the_seeded_terms_are_what_the_support_model_reads():
+    """The field name and type are the contract with shared/support_model.py."""
+    import support_model as sm
+
+    rows = sb.brand_rows(OUT)
+    assert sm.warranty_months_of(rows["aws-a"]) == 24
+    assert sm.warranty_months_of(rows["aws-b"]) == 36

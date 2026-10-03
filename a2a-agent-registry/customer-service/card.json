@@ -1,0 +1,71 @@
+{
+  "name": "customer-service-agent",
+  "description": "A specialist after-sales agent for the user's own appliances: it opens and tracks support tickets, checks warranty against the brand's terms and the user's registered purchase date, and reads the user's own words for frustration so it can offer a human agent. It never connects a human itself: it marks the ticket as waiting for one, and the user starts the chat from the app.",
+  "version": "1.0.0",
+  "provider": {
+    "organization": "smarthome-agent-harness",
+    "url": "https://example.com/a2a/customer-service-agent"
+  },
+  "defaultModelId": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "extensions": [
+    {
+      "uri": "urn:smarthome:a2a:ext:user-utterance:v1",
+      "description": "Send the user's own words for this turn in Message.metadata.userUtterance. Sentiment is judged on them, and a hand-off to a human needs the user's own agreement, not the orchestrator's restatement.",
+      "required": false
+    }
+  ],
+  "skills": [
+    {
+      "id": "support_ticket",
+      "name": "Support tickets",
+      "description": "Open an after-sales ticket for a faulty device, a complaint, a question or a return, look up the user's own tickets, and add to a ticket's description, including when the user comes back about a fault already reported. 报修、投诉、咨询、退货：开工单、查询本人工单、补充描述（包括用户再次反映已报修的故障）。",
+      "tags": [
+        "support",
+        "ticket",
+        "after-sales",
+        "write"
+      ],
+      "examples": [
+        "My fan makes a rattling noise, I want to report it",
+        "What happened to the ticket I opened yesterday?",
+        "客厅的风扇坏了，帮我报修",
+        "我上次的工单处理得怎么样了？"
+      ]
+    },
+    {
+      "id": "warranty_check",
+      "name": "Warranty check",
+      "description": "Say whether a device is still under warranty, from the brand's warranty terms and the date the user bought it, and register that date when none is on record. 查询质保是否在期；没有购买记录时登记购买日期。",
+      "tags": [
+        "support",
+        "warranty",
+        "after-sales"
+      ],
+      "examples": [
+        "Is my air purifier still under warranty?",
+        "I bought the fan on 15 March 2025",
+        "我的空气净化器还在保修期内吗？",
+        "风扇是 2025 年 3 月 15 日买的"
+      ]
+    },
+    {
+      "id": "human_handoff",
+      "name": "Human hand-off",
+      "description": "Gauge how frustrated the user is from their own words and, with their agreement, queue their ticket for a human customer-service agent of their brand. Delegate here whenever the user is upset about a product or the service, or asks for a person: only this skill can bring in a human, so never offer or promise one yourself. It QUEUES the ticket; the user then connects from a button in the app, so never say they have already been transferred. 用户对产品或服务不满、或要求人工时交给这里：根据用户原话判断情绪，经用户同意后把工单排入本品牌人工客服队列（只是排队，用户在应用里点按钮接通，不要说已经转接）。",
+      "tags": [
+        "support",
+        "sentiment",
+        "escalation",
+        "human"
+      ],
+      "examples": [
+        "It broke again and I'm fed up with this",
+        "这风扇又坏了，已经第三次了！我真的受够了",
+        "This is the third time it broke, I want to talk to a human",
+        "Yes, put me through to someone",
+        "我要转人工",
+        "好的，帮我转人工客服"
+      ]
+    }
+  ]
+}

@@ -66,6 +66,36 @@ the value is caller-controlled input. Cross-user reads are already impossible �
 the namespace's actor segment comes from the VERIFIED token, not from the request,
 so a forged session id can only address the caller's own actor — but a charset
 check keeps a hand-crafted value from forming a namespace nobody intended.
+
+The user's own words ride the same channel
+------------------------------------------
+A specialist receives the orchestrator's RESTATEMENT of the request, not what the
+user typed. For most specialists that is the point. For the customer-service
+specialist it is the problem: its sentiment rule has to judge the user's words
+("my fan died AGAIN and nobody calls back!!"), not the orchestrator's calm summary
+of them ("user reports a recurring fan fault"), and its hand-off rule needs the
+user's own "yes" before a person is called in.
+
+So the orchestrator copies this turn's prompt into `USER_UTTERANCE_METADATA_KEY`,
+next to the session id and for the same reasons: the body is the only channel a
+container can read, and the value is pinned in the tool closure, so the model can
+neither write it nor rewrite it. The specialist reads it from the request context
+and never from a tool parameter.
+
+It is bounded on both sides (`MAX_USER_UTTERANCE_CHARS`): the client so a pasted
+essay does not ride every delegation, the server because the value is
+caller-controlled input. It is NOT verified like the token's claims — any holder of
+the user's token could send any text — which is acceptable only because the one
+consumer uses it to judge the caller's OWN tickets, never anyone else's.
+
+It is sent only to an agent that asks for it. The words are the user's, often
+personal, and a granted agent may be a third party's Registry record; a
+restatement is all most specialists need. So an agent opts in by declaring
+`USER_UTTERANCE_EXTENSION_URI` in its card's `capabilities.extensions` (A2A's own
+mechanism for optional protocol additions), and the orchestrator checks the card
+it resolved from the Registry (`card_requests_user_utterance`). The declaration is
+on the record an administrator approves, so who receives the user's words is
+decided at approval, not by a flag the agent could flip later.
 """
 
 from __future__ import annotations
@@ -138,3 +168,72 @@ def session_id_from(headers: dict | None, metadata: dict | None) -> str:
         if found:
             return found
     return ""
+
+
+# The user's own message for this turn, in the same metadata. camelCase like its
+# neighbour. See "The user's own words ride the same channel" above.
+USER_UTTERANCE_METADATA_KEY = "userUtterance"
+
+# Characters, not bytes: it bounds what the user typed, and a consumer with a byte
+# limit of its own (Comprehend: 5000 bytes) cuts again for itself.
+MAX_USER_UTTERANCE_CHARS = 2000
+
+
+def usable_user_utterance(value: object) -> str:
+    """`value` as an utterance safe to send and to read, or "".
+
+    Trimmed and cut to `MAX_USER_UTTERANCE_CHARS`. One function for both directions,
+    like `usable_session_id`, so the client never sends what the server would cut
+    differently. Not a string is "": a malformed value means "no utterance", which
+    every consumer already handles.
+    """
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:MAX_USER_UTTERANCE_CHARS].strip()
+
+
+def user_utterance_from(metadata: dict | None) -> str:
+    """The user's own words out of one inbound request's metadata, or ""."""
+    if not metadata:
+        return ""
+    try:
+        return usable_user_utterance(dict(metadata).get(USER_UTTERANCE_METADATA_KEY))
+    except Exception:  # noqa: BLE001 - a malformed mapping is "not present"
+        return ""
+
+
+def outbound_metadata(session_id: str = "", user_utterance: str = "") -> dict | None:
+    """The A2A `Message.metadata` the orchestrator sends, or None if it has neither.
+
+    Built here so the two keys are written by the module that defines them; None
+    rather than {} keeps a hop with nothing to say byte-for-byte what it was.
+    """
+    out: dict = {}
+    session = usable_session_id(session_id)
+    if session:
+        out[SESSION_ID_METADATA_KEY] = session
+    utterance = usable_user_utterance(user_utterance)
+    if utterance:
+        out[USER_UTTERANCE_METADATA_KEY] = utterance
+    return out or None
+
+
+# The A2A extension an agent declares to receive the user's own words. A URN, not a
+# URL: nothing dereferences it, and a URL would suggest a document that does not
+# exist. Versioned so a change of meaning can be told apart.
+USER_UTTERANCE_EXTENSION_URI = "urn:smarthome:a2a:ext:user-utterance:v1"
+
+
+def card_requests_user_utterance(card: dict | None) -> bool:
+    """Whether an AgentCard (as JSON) declares `USER_UTTERANCE_EXTENSION_URI`.
+
+    Reads `capabilities.extensions[*].uri`, the A2A field. Anything malformed is
+    False: the failure mode of a wrong answer here is sending the user's words to an
+    agent that did not ask, so doubt means no.
+    """
+    try:
+        extensions = ((card or {}).get("capabilities") or {}).get("extensions") or []
+        return any(isinstance(e, dict) and e.get("uri") == USER_UTTERANCE_EXTENSION_URI
+                   for e in extensions)
+    except Exception:  # noqa: BLE001 - a malformed card asks for nothing
+        return False

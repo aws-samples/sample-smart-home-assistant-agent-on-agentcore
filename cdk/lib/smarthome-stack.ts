@@ -662,6 +662,46 @@ export class SmartHomeStack extends cdk.Stack {
     });
 
     // ========================
+    // DynamoDB - Support Table
+    // After-sales tickets and purchase dates (shared/support_model.py). The
+    // customer-service sub-agent writes them, the admin API starts the hand-off
+    // to Amazon Connect and lists them for the console, and the Connect event
+    // Lambda closes a ticket when the agent's chat ends.
+    //
+    // Its own table for the reason scenarios have one: the agent WRITES, and
+    // write access to skillsTable would let it edit the permission and prompt
+    // rows that govern it. Keyed by the Cognito sub, so "only your own tickets"
+    // is the partition key rather than a filter. SK is `ticket#<id>` or
+    // `purchase#<deviceId>`.
+    //
+    // Both indexes are sparse by design: a purchase row has no `updatedAt`, so
+    // it never lists among a brand's tickets; `brand` is omitted for a caller
+    // with none (an empty string is not a valid index key); `contactId` exists
+    // only once a hand-off has started. The sub-agent's IAM grant is applied by
+    // a2a-agent-registry/deploy.py, not here, like the scenarios table's.
+    // ========================
+    const supportTable = new dynamodb.Table(this, "SupportTable", {
+      tableName: "smarthome-support",
+      partitionKey: { name: "userId", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    // The console's Support Tickets page: one brand's tickets, newest first.
+    supportTable.addGlobalSecondaryIndex({
+      indexName: "brand-updatedAt",
+      partitionKey: { name: "brand", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "updatedAt", type: dynamodb.AttributeType.STRING },
+    });
+    // A Connect contact event names only the contact, so this is how it finds
+    // the ticket it belongs to.
+    supportTable.addGlobalSecondaryIndex({
+      indexName: "contactId",
+      partitionKey: { name: "contactId", type: dynamodb.AttributeType.STRING },
+    });
+    new cdk.CfnOutput(this, "SupportTableName", { value: supportTable.tableName });
+
+    // ========================
     // S3 - Skill Files (scripts, references, assets)
     // ========================
     const skillFilesBucket = new s3.Bucket(this, "SkillFilesBucket", {
@@ -996,6 +1036,53 @@ export class SmartHomeStack extends cdk.Stack {
     // change also applies the gateways' rate limits (IAM below). No new Lambda
     // permission: the `*/*/brands` source ARN above already names every method.
     brandsResource.addMethod("PUT", dashboardIntegration, authMethodOptions);
+
+    // After-sales support (spec 2026-10-02-customer-service-agent-design.md §2.5).
+    // GET /support/tickets is the console's Support Tickets page. Same plain-
+    // Integration trick and ONE wildcard permission (`*/*/support/*`), so a later
+    // /support/* method costs the 20 KB resource policy nothing more. The user's
+    // own hand-off routes ride on /sessions (?action=support-handoffs,
+    // ?action=support-handoff-start) and need no method here.
+    adminLambda.addPermission("AdminApiSupportInvoke", {
+      principal: new iam.ServicePrincipal("apigateway.amazonaws.com"),
+      sourceArn: `arn:aws:execute-api:${this.region}:${this.account}:${adminApi.restApiId}/*/*/support/*`,
+    });
+    adminApi.root
+      .addResource("support")
+      .addResource("tickets")
+      .addMethod("GET", dashboardIntegration, authMethodOptions);
+
+    // The ticket table, by name rather than through its construct, so this grant
+    // does not depend on where the table is declared. Exactly what
+    // support_tickets.py calls: GetItem and Query for the hand-off and the
+    // console list, UpdateItem for `awaiting_agent -> with_agent`. No Put, Delete
+    // or Scan: the admin API never creates, removes or sweeps tickets.
+    adminLambda.addToRolePolicy(new iam.PolicyStatement({
+      actions: [
+        "dynamodb:GetItem",
+        "dynamodb:Query",
+        "dynamodb:UpdateItem",
+      ],
+      resources: [
+        `arn:aws:dynamodb:${this.region}:${this.account}:table/smarthome-support`,
+        `arn:aws:dynamodb:${this.region}:${this.account}:table/smarthome-support/index/*`,
+      ],
+    }));
+
+    // StartChatContact for the hand-off. The instance lives in
+    // SmartHomeContactCenterStack and its ids reach this Lambda through a
+    // DynamoDB row, not this stack, so the grant is every instance and contact
+    // flow of this account and region. contact-flow is the resource the call is
+    // made against; the instance pattern is listed too in case it is authorized
+    // at that level as well (it also covers the flow ARN, so this is the
+    // effective scope). Nothing else in Connect is granted.
+    adminLambda.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["connect:StartChatContact"],
+      resources: [
+        `arn:aws:connect:${this.region}:${this.account}:instance/*`,
+        `arn:aws:connect:${this.region}:${this.account}:instance/*/contact-flow/*`,
+      ],
+    }));
 
     // The brand quota is enforced as AgentCore Gateway customer rate limits on the
     // tool gateway and the A2A gateway (shared/brand_quotas.py). Create/Get/Update/

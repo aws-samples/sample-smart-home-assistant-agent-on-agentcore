@@ -107,6 +107,25 @@ def card_security_for(card_name: str, discovery_url: str = "") -> tuple[dict, li
     )
 
 
+def capabilities_for(card_json: dict[str, Any]) -> dict[str, Any]:
+    """The card's A2A `capabilities`, with any `extensions` card.json declares.
+
+    `extensions` is omitted, not `[]`, when there are none, so the cards of agents
+    that declare nothing render byte-for-byte as they did. Each entry keeps only the
+    A2A AgentExtension fields, so a typo in card.json cannot smuggle a field the
+    Registry's schema check would reject.
+    """
+    caps: dict[str, Any] = {"streaming": False, "pushNotifications": False}
+    extensions = [
+        {k: e[k] for k in ("uri", "description", "required", "params") if k in e}
+        for e in (card_json.get("extensions") or [])
+        if isinstance(e, dict) and e.get("uri")
+    ]
+    if extensions:
+        caps["extensions"] = extensions
+    return caps
+
+
 def render_card_for_registry(
     card_json: dict[str, Any],
     runtime_url: str,
@@ -137,7 +156,7 @@ def render_card_for_registry(
             ),
             "url": (card_json.get("provider") or {}).get("url", runtime_url),
         },
-        "capabilities": {"streaming": False, "pushNotifications": False},
+        "capabilities": capabilities_for(card_json),
         "defaultInputModes": ["text"],
         "defaultOutputModes": ["text"],
         "skills": [

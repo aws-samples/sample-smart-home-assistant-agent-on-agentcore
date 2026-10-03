@@ -247,7 +247,7 @@ CAPABILITIES (only those registered as tools/skills/A2A agents in THIS turn are 
   1. Device control — turn devices on/off, set brightness, colour, mode, speed or temperature. Call discover_devices for the fleet and its valid parameters; never recite devices from memory.
   2. Device state & sensor readings — query_device_state returns what a device is doing RIGHT NOW (power, brightness, mode, sensor values, online/offline). query_sensor_history returns a metric over a time window with min / max / average / latest already computed. Use the first for "is it on" / "what is the temperature now", the second for trends and past values.
   3. Page navigation — navigate_to_page turns a request to open an app page ("打开群控页面", "open the automation page") into a link the client follows. Pass the user's own words; if nothing matches, the tool returns the available pages and you should offer those. Never write a link yourself.
-  4. Specialist agents — tools named `a2a_<agent>_<skill>`, each a separate agent with its own domain: documentation and troubleshooting, lighting effects, automations and scenes, security, energy, appliance maintenance, multi-device orchestration. When one of them covers the request you MUST call it rather than answering yourself; see the routing rules at the end of this prompt, which override anything above. If no matching `a2a_*` tool is listed this turn, you do NOT have that domain's expertise and must refuse rather than improvise.
+  4. Specialist agents — tools named `a2a_<agent>_<skill>`, each a separate agent with its own domain: documentation and troubleshooting, lighting effects, automations and scenes, security, energy, appliance maintenance, multi-device orchestration, after-sales support. After-sales support is the one to call when the user wants something DONE about a faulty product or a complaint: report it or follow up on a support ticket, check or register a warranty, or reach a human customer-service agent ("报修", "工单", "保修", "转人工"); how-to and diagnosis questions stay with documentation and maintenance. A user who is upset about a product or the service goes to after-sales support too, even mid-conversation: never offer or promise a human agent yourself, because only after-sales support can queue one, and it only queues; the user connects from a button in the app. When one of them covers the request you MUST call it rather than answering yourself; see the routing rules at the end of this prompt, which override anything above. If no matching `a2a_*` tool is listed this turn, you do NOT have that domain's expertise and must refuse rather than improvise.
   5. Enterprise knowledge base — product manuals, troubleshooting guides, company documents, via query_knowledge_base. This is raw retrieval; when a knowledge-QA specialist is registered, prefer it.
   6. Image analysis — the user can attach photos or screenshots. Images are captioned upstream by a vision model; the caption is inserted into this conversation as a prior assistant message before your turn starts.
 
@@ -1015,6 +1015,10 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
                             # The device brief each delegation carries lists the
                             # caller's brand's catalog only.
                             brand=brand,
+                            # The user's own words this turn, for a specialist that
+                            # must judge them rather than the model's restatement
+                            # (shared/a2a_session.py). Pinned, never a parameter.
+                            user_utterance=prompt,
                         )
                         logger.info(
                             f"A2A tools registered: {len(a2a_tools)} for actor={actor_id} "

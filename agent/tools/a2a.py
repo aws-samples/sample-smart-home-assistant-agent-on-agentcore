@@ -1,8 +1,8 @@
 """A2A client tools for the smarthome text agent.
 
-``build_a2a_tools(grants, registry_id, user_token, session_id, brand)`` resolves each granted agent's
-AgentCard from AgentCore Registry, then returns one Strands tool per
-(agentCardName, grantedSkillId) pair.
+``build_a2a_tools(grants, registry_id, user_token, session_id, brand, user_utterance)``
+resolves each granted agent's AgentCard from AgentCore Registry, then returns one
+Strands tool per (agentCardName, grantedSkillId) pair.
 
 ``grants`` is keyed on the AgentCard **name**, not a Registry recordId, because a
 grant is a Cognito group named ``a2a-<agent>.<skill>`` and the name is what the
@@ -18,7 +18,7 @@ Each tool:
       Authorization: Bearer <the end user's own idToken>
     plus this turn's runtime session id, which is not a credential — see
     shared/a2a_session.py for why it travels on a header AND in the message
-    metadata.
+    metadata — and, in the metadata only, the user's own words for this turn.
 
 One token, because the authorization now lives in that token's claims. Each
 sub-agent Runtime's ``customJWTAuthorizer.customClaims`` matches ``cognito:groups``
@@ -288,6 +288,7 @@ def build_a2a_tools(
     user_token: str | None = None,
     session_id: str | None = None,
     brand: str = "",
+    user_utterance: str | None = None,
 ) -> list[Any]:
     """Return a list of Strands tools — one per granted (agent, skill) pair.
 
@@ -311,6 +312,12 @@ def build_a2a_tools(
     appended to each delegation to that brand's devices (see `_device_context`);
     "" (no brand) briefs from the whole catalog, as the device Lambdas serve it.
 
+    ``user_utterance`` is what the user typed this turn. The specialist otherwise
+    sees only the model's restatement, and the customer-service specialist judges
+    the user's sentiment, and takes their "yes" to a hand-off, from the user's own
+    words (shared/a2a_session.py). Pinned in the closure like the token, so the
+    model can neither invent nor soften it; cut to 2000 characters here, once.
+
     Soft-fails per agent: logs a warning and skips one whose card cannot be
     resolved. Returns an empty list if ``grants`` is empty.
     """
@@ -326,6 +333,8 @@ def build_a2a_tools(
             "session id %r cannot be forwarded (AgentCore requires >=%d safe "
             "characters); this turn's delegations carry none",
             session_id, a2a_session.MIN_SESSION_ID_LEN)
+
+    utterance = a2a_session.usable_user_utterance(user_utterance)
 
     # Import lazily so test code that patches strands works consistently.
     from strands import tool as strands_tool
@@ -376,6 +385,7 @@ def build_a2a_tools(
                 # overwritten on the next line anyway.
                 card_dict=card,
                 brand=brand,
+                user_utterance=utterance,
             )
             if tool is not None:
                 tools.append(tool)
@@ -391,6 +401,7 @@ def _make_skill_tool(
     card_dict: dict | None = None,
     session_id: str = "",
     brand: str = "",
+    user_utterance: str = "",
 ):
     tool_name = a2a_prompt.tool_name(agent_name, skill.get("id", "x"))
     desc_parts = [skill.get("description", "").strip() or skill.get("name", "")]
@@ -412,6 +423,12 @@ def _make_skill_tool(
     # The token's brand claim, pinned like the token: it decides which devices the
     # brief may name, so a model must not be able to choose it.
     _brand = brand or ""
+    # The user's own words, pinned for the same reason: a model that could write
+    # them could manufacture the "yes" a hand-off needs, or calm a furious message
+    # down before its sentiment is judged. Only for an agent whose approved card
+    # asks for them (shared/a2a_session.py); every other agent gets the restatement.
+    _utterance = ((user_utterance or "")
+                  if a2a_session.card_requests_user_utterance(card_dict) else "")
 
     @strands_tool(name=tool_name, description=doc)
     def _invoke(message: str) -> str:
@@ -426,6 +443,7 @@ def _make_skill_tool(
                 user_token=_user_token,
                 card_dict=_card,
                 session_id=_session_id,
+                user_utterance=_utterance,
             )
         except A2AUnavailable as e:
             # Distinguished from a failure: the call was never attempted, so the
@@ -651,6 +669,7 @@ def _send_a2a_message(
     user_token: str | None = None,
     card_dict: dict | None = None,
     session_id: str = "",
+    user_utterance: str = "",
 ) -> str:
     """Send one A2A ``message/send`` and collect the reply text.
 
@@ -713,9 +732,11 @@ def _send_a2a_message(
                 # cannot admit an `x-amzn-` header, so the one set above reaches the
                 # platform (which adopts the session) but never the container. The
                 # memory namespace needs it in the container, hence both.
-                # See shared/a2a_session.py.
-                metadata=({a2a_session.SESSION_ID_METADATA_KEY: session_id}
-                          if session_id else None),
+                # The user's own words travel here too, and only here. Both keys
+                # are written by shared/a2a_session.py, which defines them; None
+                # when there is neither, as before.
+                metadata=a2a_session.outbound_metadata(
+                    session_id=session_id, user_utterance=user_utterance),
             )
             reply_text: str | None = None
             async for event in client.send_message(msg):

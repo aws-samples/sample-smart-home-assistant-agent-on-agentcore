@@ -2660,6 +2660,86 @@ grants, a write to the AWS-A brand layer, a write to the platform layer, a `PUT 
 of its own quota and the registry were all 403; and the dashboard asked for `aws-a`
 answered for `aws-b`, with the platform panels omitted.
 
+### 9.4.5 After-Sales Support and Human Handoff (Amazon Connect)
+
+A ninth A2A specialist, `customer-service-agent` (`a2a-agent-registry/customer-service/`),
+handles after-sales support: repair tickets, warranty, and, when the user is upset and
+agrees, a live chat with a human agent of the user's own brand in Amazon Connect. The
+ticket rules live in one standard-library module, `shared/support_model.py`, which the
+admin API copies.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Sub-agent | `customer-service/tools.py` | `open_ticket`, `list_my_tickets`, `get_ticket`, `add_ticket_note`, `check_warranty`, `register_purchase`, `assess_sentiment`, `escalate_to_human`. `sub` and `brand` come from the verified token and are closed over, never tool parameters |
+| Table | `smarthome-support` (main stack) | PK `userId` = sub, SK `ticket#<id>` / `purchase#<deviceId>`. GSIs `brand-updatedAt` (console list) and `contactId` (Connect events). Statuses `open → in_progress → awaiting_agent → with_agent → agent_closed / resolved` |
+| Brand terms | registry row `("__brand__", <id>)` | `warrantyMonths` (AWS-A 24, AWS-B 36; `setup-brands.py`), `supportQueueArn` (`setup-contact-center.py`) |
+| Contact center | `SmartHomeContactCenterStack` (`cdk/lib/contact-center-stack.ts`) | one Connect instance, chat only; one queue and one routing profile per brand; ONE chat flow that queues on `$.Attributes.queueArn`; EventBridge `DISCONNECTED` → `smarthome-support-events` Lambda → ticket `agent_closed` |
+| Admin API | `support_tickets.py` | self routes `GET /sessions?action=support-handoffs`, `POST ?action=support-handoff-start`; admin route `GET /support/tickets` (in `BRAND_ADMIN_ROUTES`) |
+| Chatbot | `HumanAgentPanel.tsx`, `support/` | hand-off banner, then a ChatJS panel labelled as a real person |
+| Console | Support Tickets page | read-only list and detail: each description with its sentiment, and the hand-off timeline with the Connect contact id |
+
+**The handoff token never passes through a model.** The sub-agent only sets the ticket
+to `awaiting_agent`. After each turn the chatbot asks for the user's waiting tickets and
+shows a button. A click calls the self route, which checks the ticket is the caller's,
+is `awaiting_agent` and is the caller's brand, then calls `StartChatContact` with the
+brand's queue ARN as a contact attribute. It writes `with_agent` and the `contactId`
+conditionally, and returns the participant token to that browser only. The Connect
+config sits in DynamoDB `("__support__", "__connect__")`, not in Lambda environment
+variables, because CDK resets the admin Lambda's environment (§11.8 of the admin
+manual).
+
+**Sentiment is judged on the user's own words, and only an agent that asks for them
+gets them.** A specialist normally sees the orchestrator's restatement. The orchestrator
+copies the turn's prompt, cut to 2000 characters, into A2A `Message.metadata.userUtterance`.
+It is pinned in the tool closure, so the model can neither write it nor soften it.
+It is sent ONLY to an agent whose approved Registry card declares the A2A extension
+`urn:smarthome:a2a:ext:user-utterance:v1` in `capabilities.extensions`
+(`shared/a2a_session.card_requests_user_utterance`). Today that is this agent alone;
+a test fails if another card declares it. The platform manifest publishes the extension
+to third parties.
+
+**Escalation rules** (`support_model.escalation_advice`; advice only, since escalating
+needs the user's own yes, which `escalate_to_human` checks against `userUtterance`):
+
+1. `strong_negative`: Comprehend NEGATIVE ≥ 0.75 **and** a frustration cue in the
+   user's words (`frustration_cues`: 受够, 气死, 第三次, 又坏, !!, "fed up", "again"…);
+2. `repeated_negative`: the user's last two **follow-up** descriptions are NEGATIVE.
+   The opening note is not counted, and one message that reached two skills counts
+   once (notes carry `said`, a one-way digest of the words);
+3. `asked_for_human`: the user asked for a person in so many words (zh/en, negation-aware).
+
+Why rule 1 needs words as well as a score (`scripts/measure-sentiment.py`, 2026-10-03):
+Comprehend scores what a message is about, not how its writer feels. 9 of 12 calm fault
+reports scored NEGATIVE ≥ 0.75, most of them 0.95–1.00, like the furious ones, so no
+threshold separates them. With the cue condition, a human is offered on 11 of 13 upset
+or asking messages and on 0 of 19 calm ones; the 2 misses are sarcasm, which Comprehend
+calls MIXED. `asked_for_human` matched its label on 20 of 20. DetectSentiment p50 is
+about 120 ms.
+
+**Brand isolation** has three independent layers:
+- Connect routing: an agent's routing profile lists only their brand's queue.
+- The admin API: the queue comes from the caller's `brand` claim, never from the request.
+- `/support/tickets`: a brand admin naming another brand, or `all`, gets 403, and the
+  listing is filtered to their brands.
+
+**Verified live 2026-10-03** (Playwright, AWS-B user, `agent-aws-b` in the CCP):
+
+1. A ticket is opened, the purchase date registered, and the 36-month warranty applied.
+2. A calm report gets no offer of a human; an angry follow-up is delegated, scored
+   NEGATIVE 0.9996 and trips `strong_negative`.
+3. "好的" queues the ticket and the banner appears.
+4. The chat lands on the AWS-B queue and messages flow both ways.
+5. Both agent-ended and customer-ended chats close the ticket within 3 s.
+6. The AWS-B brand admin sees only AWS-B tickets, and the API refuses `brand=aws-a`.
+
+**Known gaps.**
+- Connect delivers contact events on a best-effort basis, so a missed `DISCONNECTED`
+  leaves a ticket in `with_agent`.
+- The admin API's gateway-target reconcile (`reconcile_a2a_gateway_targets`) creates
+  targets without extending the A2A gateway's `A2ADelegationPermit`. An agent fronted
+  that way is default-denied until `scripts/setup-a2a-gateway.py --policy ENFORCE`
+  converges the permit.
+
 ### 9.5 Per-User Tool Permission Management
 
 Administrators control which gateway tools a caller may invoke at three layers (§9.4.2): the platform and each user on the Admin Console's **Tool Policy** tab (previously labelled "Tool Access"; same page, renamed in the side-nav), and each brand on **Brands → Tools**. The click-path, the demo links and the post-save status check an operator runs are in the admin manual, [§4.2](admin_manual_管理员使用手册.md#42-c-端用户权限配置运维管理员操作路径) and [§4.5](admin_manual_管理员使用手册.md#45-三层授权与收回平台--品牌--用户); this section is the model behind them and the canonical account of the silent `UPDATE_FAILED` pitfall.

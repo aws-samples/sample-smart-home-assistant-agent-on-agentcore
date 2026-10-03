@@ -158,15 +158,19 @@ def test_every_sub_agent_now_claims_at_least_one_tool():
     that claims no tool is back to answering from the model alone, which is the
     thing a skill document does better.
     """
-    from common.agents import AGENT_SHORT_SLUG, SCENARIO_AGENT
+    from common.agents import AGENT_SHORT_SLUG, SCENARIO_AGENT, SUPPORT_AGENT
 
     listed = {a for agents in tool_consumers.TOOL_CONSUMERS.values() for a in agents}
-    # task-management is the one documented exception, and it is not a gap: it owns
+    # task-management is a documented exception, and it is not a gap: it owns
     # a DynamoDB table of scenes and returns device ACTIONS for the orchestrator to
     # execute, holding no device path of its own. That split is what keeps every
     # scene-driven command inside Cedar's reach (shared/scenarios.py), so it has a
     # tools.py and no Gateway tool by design.
-    expected_absent = {AGENT_SHORT_SLUG[SCENARIO_AGENT]}
+    #
+    # customer-service is the other, for a similar reason: it reads and writes its
+    # own tickets (smarthome-support) and the caller's brand row, and does not
+    # command or read devices — so it, too, answers from data, just not the fleet's.
+    expected_absent = {AGENT_SHORT_SLUG[SCENARIO_AGENT], AGENT_SHORT_SLUG[SUPPORT_AGENT]}
     missing = sorted(set(AGENT_SHORT_SLUG.values()) - listed - expected_absent)
     assert not missing, (
         f"these sub-agents declare no Gateway tool, so they answer without reading "

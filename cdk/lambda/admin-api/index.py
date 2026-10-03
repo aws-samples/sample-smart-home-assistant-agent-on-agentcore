@@ -55,6 +55,10 @@ import brand_quotas
 # Platform admin, brand admin or neither, and the one table of what a brand admin
 # may reach. `_dispatch` consults it for every non-platform admin; see that module.
 import admin_roles
+# After-sales: the user's hand-off to a human agent (Amazon Connect) and the console's
+# ticket list. The rules are in that module and its copy of shared/support_model.py.
+import support_model
+import support_tickets
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -6058,6 +6062,74 @@ def handle_code_sessions_active(event):
 
 
 # ---------------------------------------------------------------------------
+# After-sales support (spec 2026-10-02-customer-service-agent-design.md §2.5)
+# ---------------------------------------------------------------------------
+
+# The table by its fixed name, not an env var: adding one to the CDK-declared
+# environment would reset this Lambda's script-patched variables on the next deploy.
+_support_table_handle = None
+_connect_clients: dict = {}
+
+
+def _support_table():
+    global _support_table_handle
+    if _support_table_handle is None:
+        _support_table_handle = dynamodb.Table(support_model.DEFAULT_TABLE)
+    return _support_table_handle
+
+
+def _connect_client(region: str):
+    """A Connect client for the region the contact center lives in (its config row)."""
+    if region not in _connect_clients:
+        _connect_clients[region] = boto3.client("connect", region_name=region)
+    return _connect_clients[region]
+
+
+def handle_support_handoffs(event):
+    """GET /sessions?action=support-handoffs — the CALLER's tickets waiting for a human.
+
+    Before the admin gate: the people waiting are ordinary users. Keyed by the
+    verified `sub` claim; any user id in the request is ignored.
+    """
+    status, body = support_tickets.own_handoffs(_support_table(), _claims(event))
+    return response(status, body)
+
+
+def handle_support_handoff_start(event):
+    """POST /sessions?action=support-handoff-start {ticketId} — start the Connect chat.
+
+    Before the admin gate, claims only: the ticket is read under the caller's own sub
+    and the queue is the caller's own `brand` claim. Answers the participant token to
+    the caller's browser and nowhere else (see support_tickets.py).
+    """
+    try:
+        body = json.loads(event.get("body") or "{}")
+    except (TypeError, ValueError):
+        return response(400, {"error": "InvalidBody", "message": "body must be JSON"})
+    status, out = support_tickets.start_handoff(
+        support_table=_support_table(), config_table=table,
+        registry=lambda: brands.registry(table), connect_for=_connect_client,
+        claims=_claims(event), body=body if isinstance(body, dict) else {},
+        # The support table's own format, not now_iso(): the sub-agent and the
+        # Connect event Lambda write `updatedAt` the same way (support_model).
+        now=support_tickets.sm.utc_stamp(), default_region=REGION)
+    return response(status, out)
+
+
+def list_support_tickets(event):
+    """GET /support/tickets?brand=&status=&limit= — the console's Support Tickets page.
+
+    A platform admin sees any brand or all of them; a brand admin reaches this only
+    through admin_roles, which forces `brand` to one of theirs.
+    """
+    status, body = support_tickets.list_tickets(
+        support_table=_support_table(), registry=lambda: brands.registry(table),
+        email_for=lambda sub: user_keys.email_for_sub(cognito_client, COGNITO_USER_POOL_ID, sub),
+        params=event.get("queryStringParameters") or {})
+    return response(status, body)
+
+
+# ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
 
@@ -6131,6 +6203,10 @@ def _dispatch(event, context):
         if action == "tenant-env":
             import tenant_env
             return tenant_env.get_own_tenant_env(event)
+        # The caller's own tickets waiting for a human agent, which the chatbot
+        # polls after every turn to offer the hand-off. Claims only, like the above.
+        if action == "support-handoffs":
+            return handle_support_handoffs(event)
         # Fall through to the admin-gated list_sessions below if no action=.
 
     # User feedback (thumbs up/down). Also before the gate, and for the same
@@ -6140,6 +6216,10 @@ def _dispatch(event, context):
         action = (event.get("queryStringParameters") or {}).get("action", "")
         if action == "feedback":
             return handle_submit_feedback(event)
+        # The user pressed "connect to a human agent": start the Connect chat for one
+        # of their own awaiting_agent tickets. A POST because it creates a contact.
+        if action == "support-handoff-start":
+            return handle_support_handoff_start(event)
         return response(400, {"error": f"Unknown sessions action: {action}"})
 
     if not check_admin(event):
@@ -6225,6 +6305,11 @@ def _dispatch_admin(event, context):
         return list_brands(event)
     if resource == "/brands" and method == "PUT":
         return update_brand(event)
+
+    # Support Tickets page. A brand admin arrives here through admin_roles with
+    # `brand` forced to one of theirs.
+    if resource == "/support/tickets" and method == "GET":
+        return list_support_tickets(event)
 
     # User & tool permission routes
     if resource == "/users" and method == "GET":

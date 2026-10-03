@@ -79,6 +79,13 @@ PROMPTS = {
         "I'm watching a film in the living room — make the lights follow the TV.",
         "⟦A2A:scene-sync⟧",
     ),
+    # A read: listing tickets touches the support table and nothing else, so the
+    # smoke test leaves no ticket behind for the console and no hand-off queued
+    # for a human agent who would then wait on nobody.
+    "customer-service-agent": (
+        "Which support tickets do I have, and what state are they in?",
+        "⟦A2A:customer-service⟧",
+    ),
 }
 
 # Roster: see common/agents.py. A stale copy here makes the smoke test skip an

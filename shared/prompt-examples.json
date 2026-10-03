@@ -503,6 +503,41 @@
       "usesSkills": []
     },
     {
+      "id": "support",
+      "titleZh": "售后客服",
+      "titleEn": "After-sales support",
+      "covers": [
+        "customer-service.support_ticket",
+        "customer-service.warranty_check",
+        "customer-service.human_handoff"
+      ],
+      "examples": [
+        {
+          "zh": "客厅风扇有异响，帮我报修。",
+          "en": "The living room fan is rattling, I want to report it.",
+          "tier": "light",
+          "noteZh": "开工单：设备按本品牌目录校验，情绪取自用户原话",
+          "noteEn": "Opens a ticket: the device is checked against the brand's catalog, the mood read from the user's own words"
+        },
+        {
+          "zh": "我的空气净化器还在保修期内吗？",
+          "en": "Is my air purifier still under warranty?",
+          "tier": "light",
+          "noteZh": "品牌质保条款 + 本人购买日期；没有记录时会先问购买日期",
+          "noteEn": "The brand's warranty terms plus the user's purchase date; asks for the date when none is on record"
+        },
+        {
+          "zh": "风扇又坏了，太气人了，我要转人工！",
+          "en": "The fan broke again, this is infuriating, I want to talk to a human!",
+          "tier": "light",
+          "noteZh": "情绪 NEGATIVE + 明确要求人工；用户同意后出现「接通人工客服」",
+          "noteEn": "NEGATIVE sentiment plus an explicit request; once the user agrees, a connect-to-a-human button appears"
+        }
+      ],
+      "usesTools": [],
+      "usesSkills": []
+    },
+    {
       "id": "multidomain",
       "titleZh": "多域并发",
       "titleEn": "Concurrent specialists",

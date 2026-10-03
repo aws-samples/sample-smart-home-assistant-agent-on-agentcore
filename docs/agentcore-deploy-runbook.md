@@ -681,6 +681,44 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 `aws lambda get-function-configuration --function-name smarthome-admin-api --query Environment.Variables > /tmp/admin-env-before.json`,
 部署后按名字合并回去, 再跑 `scripts/check-registry-wiring.py`。
 
+## 售后 / Amazon Connect 的部署(2026-10-03 新增)
+
+售后子 Agent `customer-service-agent` 和转人工用的 Amazon Connect。顺序不能乱,**一次只跑一个部署**
+(这台 7.7 GB 的机器同时跑 CDK、编排器和子 Agent 三个 synth 会内存不足,进程被直接杀掉)。
+
+1. `scripts/04-cdk-deploy.sh` —— `cdk deploy --all` 先部署主栈(建 `smarthome-support` 表、
+   管理 API 路由和 IAM),再部署 `SmartHomeContactCenterStack`(Connect 实例、每品牌一个队列和
+   routing profile、聊天联系流、`smarthome-support-events` Lambda)。不要单独
+   `--exclusively --outputs-file cdk-outputs.json`:那会把 `cdk-outputs.json` 改成只有 Connect
+   栈,约 20 个脚本按 `outputs[next(iter(outputs))]` 读主栈。
+2. `./venv/bin/python scripts/setup-contact-center.py --apply --test-agents` —— 写
+   `("__support__", "__connect__")` 配置行和各品牌 `supportQueueArn`;`--test-agents` 建
+   `agent-aws-a` / `agent-aws-b`,口令只写 `~/.e2e/users.json`(不放 `/tmp`:机器重启会清空)。
+   坐席要在 CCP(`https://<alias>.my.connect.aws/ccp-v2/`)里设成 **Available** 才会收到聊天。
+3. `cd a2a-agent-registry && ../venv/bin/python deploy.py --agent customer-service --skip patch-text-agent`
+   —— 新 Agent 要跑 registry 步骤(建记录)。
+4. `./venv/bin/python scripts/setup-brands.py --apply` —— **在第 3 步之后**:它把 AWS-B 的
+   app client 加进每个子 Agent 的 authorizer,并补 `warrantyMonths`。
+5. `./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE` —— 建 A2A 网关 target,
+   并把 `A2ADelegationPermit` 收敛到包含新 target(Cedar 默认拒绝 A2A,没进许可就是 403)。
+6. `./venv/bin/python scripts/apply-guardrails.py --apply --only A2A_In_customer_service`
+7. `./venv/bin/python scripts/cutover-a2a-cards.py --to gateway --agent customer-service` ——
+   卡指向网关并重新审批到 APPROVED。
+8. 控制台 SubAgent Policy 授权(Global 或品牌层),用户重新登录拿到新 group。
+9. 编排器:`sync-agent-code.py --voice` → `agentcore deploy` → `restore-text-runtime-config.py`
+   (默认、`--bundles`、`--voice`)。
+
+**部署被打断后先查 runtime。** `deploy.py`(和 `setup-agentcore.py`)在 `agentcore deploy`
+**之后**才补 env、CUSTOM_JWT 和 header allowlist。中途被杀,CloudFormation 仍会
+`UPDATE_COMPLETE`,runtime 却没有 authorizer、没有 env —— 回落成 IAM 认证(关着,不是开着),
+但所有 JWT 委派都失败。`GetAgentRuntime` 看 `authorizerConfiguration` / `environmentVariables`,
+空了就把同一条 `deploy.py` 命令再跑一遍(CFN 无变更,补丁重新执行)。
+
+**刚更新完的子 Agent 会短暂 403。** V2 平台准备快照要几分钟,这期间经网关的委派可能直接 403,
+等 `GetAgentRuntime` 回到 `READY` 再测。
+
+---
+
 ## 排错表
 
 | 症状 | 原因 | 处理 |

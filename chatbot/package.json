@@ -20,6 +20,7 @@
     "@cloudscape-design/design-tokens": "^3.0.0",
     "@cloudscape-design/global-styles": "^1.0.0",
     "amazon-cognito-identity-js": "^6.3.12",
+    "amazon-connect-chatjs": "^5.2.0",
     "jwt-decode": "^4.0.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",

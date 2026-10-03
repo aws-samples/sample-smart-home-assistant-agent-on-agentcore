@@ -175,6 +175,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 | **Deploy** | **Instance Type** | 计算实例类型（当前 MicroVM，EC2 规划中） |
 | Deploy | **Sessions** | 每次登录的运行时会话列表（用户 / 类型 / 会话 ID / 最近活跃 / 近 7 天 Token，**并标出 token 归属的 agent**）、一键 Stop，以及 **Remote Shell**（在 Runtime 容器里执行 shell 命令，stdout/stderr 流式回传） |
 | **Assess** | **Agent Guardrails** | 跳转 AgentCore Evaluator + Bedrock Guardrails 控制台。Gateway 上的内容护栏（KB、Web Search 与 A2A 委派的提示词攻击和密钥筛查）由 `scripts/apply-guardrails.py` 施加，不在此页管理，见[管理员手册 §4.7](docs/admin_manual_管理员使用手册.md#47-内容护栏gateway-上的-guardrail-策略2026-10-02-起) |
+| Assess | **Support Tickets** | 售后工单（只读）：每条描述的情绪、转人工时间线和 Amazon Connect contact id。品牌管理员只看到本品牌的工单。见[管理员手册 §4.8](docs/admin_manual_管理员使用手册.md#48-售后与转人工support-tickets-页与-amazon-connect2026-10-03-起) |
 | Assess | **Scenarios** | 所有用户的自动化场景：触发条件、真实 cron + 时区、最近一次是否执行成功。「同步定时任务」按钮对账 EventBridge Scheduler；**「场景即代码」**导出/导入 JSON |
 | Assess | **Observability** | 跳转 CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | 跳转 AgentCore Evaluations 控制台 |
@@ -330,6 +331,8 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 ./venv/bin/python scripts/probe-routing.py             # 实际路由到哪（读 span）；--as <邮箱> 以测试用户探测（密码放 PROBE_USER_PASSWORD）
 ./venv/bin/python scripts/check-registry-wiring.py     # 四处 REGISTRY_ID 是否一致、registry 是否可用
 GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --email <测试用户>  # Guardrail 拦截率、误报率与延迟
+./venv/bin/python scripts/measure-sentiment.py          # 售后：Comprehend 情绪判定与三条转人工规则的命中
+./venv/bin/python scripts/setup-contact-center.py --apply [--test-agents]  # 写 Connect 配置与各品牌队列；测试坐席口令只存 ~/.e2e
 ```
 
 已完成的优化：
@@ -740,7 +743,7 @@ python scripts/measure-baseline.py             # 换模型后的延迟基线
 |------|------|
 | 本 README | 部署、使用、本地开发、成本估算、故障排除 |
 | [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | 架构图、组件设计、认证模型、语音模式实现细节、**A2A 专家 Agent 的身份透传与 skill 强制**、**SubAgent Policy 与 Cognito 组授权（§9.5.1，含 Cedar 为何不可用的实测）**、**双 endpoint 模型通路与 Bedrock Mantle（§8.8）**、**场景编排与定时执行**、**Agents 机队页**、AgentCore CLI 坑、运维大屏与测试数据设计、API 参考、MQTT 命令、技术选型 |
-| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | 管理员运维手册:部署闭环、身份接入、**品牌管理员(分级管理)**、权限管控(含授权复核与工具影响面)、**Gateway 内容护栏(Guardrail 策略)**、质量评估、提示词优化、Skill 审批流水线、**Agents 机队与逐个 Agent prompt**、**场景联动与定时自动化**、Session 调试、运维大屏、`cdk deploy` 环境变量陷阱 |
+| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | 管理员运维手册:部署闭环、身份接入、**品牌管理员(分级管理)**、权限管控(含授权复核与工具影响面)、**Gateway 内容护栏(Guardrail 策略)**、**售后与转人工(Amazon Connect)**、质量评估、提示词优化、Skill 审批流水线、**Agents 机队与逐个 Agent prompt**、**场景联动与定时自动化**、Session 调试、运维大屏、`cdk deploy` 环境变量陷阱 |
 | [`docs/agent-design-principles-zh.md`](docs/agent-design-principles-zh.md) | **Agent 设计理念(中文)**:Harness 设计、Context 工程、Prompt 设计三章。每条都配本仓 file:line 与实测数字;与预期相反的结论会写明预期本身 |
 | [`docs/agent-design-principles.md`](docs/agent-design-principles.md) | 同上,英文版 |
 | [`scripts/sim/README.md`](scripts/sim/README.md) | 模拟用户脚本:persona 配置、覆盖范围、安全边界与已知坑位 |
@@ -943,6 +946,7 @@ The side navigation groups 18 pages by agent lifecycle stage:
 | **Deploy** | **Instance Type** | Compute class configuration (MicroVM today, EC2 planned) |
 | Deploy | **Sessions** | Per-login runtime sessions (user / kind / session ID / last active / 7-day tokens, **labelled with the owning agent**); Stop with one click; **Remote Shell** streams shell commands inside the runtime container — admin-only SSH-style debug console |
 | **Assess** | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles. The content guardrails on the gateways (prompt-attack and secrets screening of KB, web search and A2A delegations) are applied by `scripts/apply-guardrails.py`, not from this page; see [architecture §9.5.2](docs/architecture-and-design.md#952-guardrails-in-agentcore-policy) |
+| Assess | **Support Tickets** | After-sales tickets (read-only): the sentiment of each description, the hand-off timeline and the Amazon Connect contact id. A brand admin sees their brand's tickets only. See [architecture §9.4.5](docs/architecture-and-design.md#945-after-sales-support-and-human-handoff-amazon-connect) |
 | Assess | **Scenarios** | Every user's automations: trigger, live cron + timezone, and whether the last run worked. **Reconcile Schedules** reconciles EventBridge Scheduler; **Scenes as Code** exports/imports them as JSON |
 | Assess | **Observability** | Link to CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | Link to the AgentCore Evaluations console |
@@ -1339,8 +1343,8 @@ The teardown script only deletes resources tracked in `agentcore-state.json`.
 | Document | Covers |
 |----------|--------|
 | This README | Deployment, usage, local dev, cost estimation, troubleshooting |
-| [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | Architecture diagrams, component design, authentication model, voice-mode implementation details, **A2A identity forwarding and server-side skill enforcement**, **scene orchestration and scheduled execution**, **the Agents fleet page**, AgentCore CLI quirks, ops-dashboard and test-data design, API reference, MQTT schemas, technology choices |
-| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | Administrator runbook (Chinese): deploy loop, identity, **brand admins (tiered administration)**, permission management incl. grant verification and tool blast radius, **gateway content guardrails**, quality evaluation, prompt optimization, skill approval pipeline, **the Agents fleet and per-agent prompts**, **scenes and scheduled automations**, session debugging, ops dashboard, the `cdk deploy` env-var trap |
+| [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | Architecture diagrams, component design, authentication model, voice-mode implementation details, **A2A identity forwarding and server-side skill enforcement**, **after-sales support and human handoff (Amazon Connect)**, **scene orchestration and scheduled execution**, **the Agents fleet page**, AgentCore CLI quirks, ops-dashboard and test-data design, API reference, MQTT schemas, technology choices |
+| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | Administrator runbook (Chinese): deploy loop, identity, **brand admins (tiered administration)**, permission management incl. grant verification and tool blast radius, **gateway content guardrails**, **after-sales support and the Amazon Connect hand-off**, quality evaluation, prompt optimization, skill approval pipeline, **the Agents fleet and per-agent prompts**, **scenes and scheduled automations**, session debugging, ops dashboard, the `cdk deploy` env-var trap |
 | [`docs/agent-design-principles.md`](docs/agent-design-principles.md) | **Agent design principles** — Harness design, context engineering, prompt design. Every entry cites the code (`file:line`) and the number or bug that produced it; where a measurement contradicted the expectation, the expectation is named |
 | [`scripts/sim/README.md`](scripts/sim/README.md) | Simulated-users script: persona configuration, coverage, safety boundary, known gotchas |
 

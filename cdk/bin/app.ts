@@ -2,6 +2,7 @@
 import "source-map-support/register";
 import * as cdk from "aws-cdk-lib";
 import { SmartHomeStack } from "../lib/smarthome-stack";
+import { SmartHomeContactCenterStack } from "../lib/contact-center-stack";
 
 const app = new cdk.App();
 
@@ -15,10 +16,24 @@ const app = new cdk.App();
 const region =
   process.env.AWS_DEFAULT_REGION || process.env.AWS_REGION || "us-west-2";
 
-new SmartHomeStack(app, "SmartHomeAssistantStack", {
+const mainStack = new SmartHomeStack(app, "SmartHomeAssistantStack", {
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
     region,
   },
   description: "Smart Home Assistant - IoT Device Simulator with AI Agent",
 });
+
+// Amazon Connect for the customer-service human handoff. A dependency, not a
+// cross-stack reference (the support table is referenced by name): it orders
+// `cdk deploy --all` so the main stack, which creates the `smarthome-support`
+// table, deploys first, and so stays the FIRST key in cdk-outputs.json, which
+// most scripts read as `outputs[next(iter(outputs))]`.
+const contactCenterStack = new SmartHomeContactCenterStack(app, "SmartHomeContactCenterStack", {
+  env: {
+    account: process.env.CDK_DEFAULT_ACCOUNT,
+    region,
+  },
+  description: "Smart Home Assistant - Amazon Connect chat contact center for human handoff",
+});
+contactCenterStack.addDependency(mainStack, "support-events Lambda writes the smarthome-support table");

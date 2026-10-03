@@ -66,12 +66,22 @@ AGENTS: dict[str, tuple[str, str]] = {
     # device path of its own, which is the one thing shared/scenarios.py exists to
     # prevent.
     "scene-sync": ("scene-sync-agent", "sha2async"),
+    # After-sales: tickets, warranty, sentiment, and queuing a ticket for a human
+    # agent. Like task-management it owns a table (smarthome-support) and holds no
+    # Gateway device tools; it also calls Comprehend, and it never calls Amazon
+    # Connect — the user starts the human chat from the app, so a participant token
+    # never passes through a model. See customer-service/tools.py.
+    "customer-service": ("customer-service-agent", "sha2asupport"),
 }
 
-# The one agent that owns a DynamoDB table of its own. deploy.py gives only this
-# agent the table name and the IAM grant, so a new sub-agent does not silently
-# inherit write access to someone else's data.
+# The agents that own a DynamoDB table of their own. deploy.py gives only each of
+# them its table name and IAM grant, so a new sub-agent does not silently inherit
+# write access to someone else's data.
 SCENARIO_AGENT = "task-management"
+# The other one, for the same reason: only this agent learns the support table's
+# name and gets read/write on it (plus Comprehend), and no other agent inherits
+# either by being added to the roster.
+SUPPORT_AGENT = "customer-service"
 
 AGENT_NAMES: tuple[str, ...] = tuple(AGENTS)
 AGENT_LONG_NAMES: dict[str, str] = {k: v[0] for k, v in AGENTS.items()}

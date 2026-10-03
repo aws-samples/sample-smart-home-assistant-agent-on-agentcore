@@ -96,18 +96,28 @@ class CallerIdentity:
     Deliberately not a dataclass with a generated repr: ``raw_token`` is a live
     user credential, and a default repr would put it into any log line that
     formats the object.
+
+    ``user_utterance`` is the one field that is NOT proved: it is what the
+    orchestrator says the user typed this turn (``common/a2a_session.py``), set per
+    request by the executor. Carried here because this object is the only thing a
+    tools factory receives, and so that a tool reads it from the request rather than
+    from a parameter the model fills in. Left out of the repr like the token — it is
+    the user's own words, which have no place in a log line either.
     """
 
-    __slots__ = ("sub", "email", "raw_token", "allowed_skills", "brand")
+    __slots__ = ("sub", "email", "raw_token", "allowed_skills", "brand",
+                 "user_utterance")
 
     def __init__(self, sub: str, email: str, raw_token: str,
-                 allowed_skills: frozenset[str], brand: str = ""):
+                 allowed_skills: frozenset[str], brand: str = "",
+                 user_utterance: str = ""):
         self.sub = sub
         self.email = email
         self.raw_token = raw_token
         self.allowed_skills = allowed_skills
         # The brand claim on the verified token; scopes this user's Memory actor.
         self.brand = brand
+        self.user_utterance = user_utterance
 
     @property
     def memory_actor(self) -> str:
@@ -182,6 +192,17 @@ def _orchestrator_session_id(a2a_context, headers: dict[str, str]) -> str:
     answered without this.
     """
     return a2a_session.session_id_from(headers, _message_metadata(a2a_context))
+
+
+def _user_utterance(a2a_context) -> str:
+    """The user's own words for this turn, from the message metadata, or "".
+
+    Not the request text: that is the orchestrator's restatement. Bounded and
+    type-checked by the shared module, because it is caller-controlled input. ""
+    is a supported state — every specialist but customer-service ignores it, and
+    that one degrades rather than refuses without it.
+    """
+    return a2a_session.user_utterance_from(_message_metadata(a2a_context))
 
 
 def _request_text(a2a_context) -> str:
@@ -387,16 +408,30 @@ def _declaring_security(base):
     agent at all, and the enforcement of who may call is the Runtime authorizer's —
     unaffected either way.
     """
-    from common.card import card_security_for
+    from common.card import capabilities_for, card_security_for
 
     class _WithSecurity(base):  # type: ignore[misc, valid-type]
-        def __init__(self, *args, card_name: str = "", **kwargs):
+        def __init__(self, *args, card_name: str = "", card_json: dict | None = None,
+                     **kwargs):
             super().__init__(*args, **kwargs)
             self._card_name = card_name
+            self._card_json = card_json or {}
 
         @property
         def public_agent_card(self):
             card = super().public_agent_card
+            # The extensions card.json declares (the user-utterance opt-in), as the
+            # Registry record renders them (`card.capabilities_for`), so the served
+            # card and the approved one agree.
+            try:
+                extensions = capabilities_for(self._card_json).get("extensions")
+                if extensions:
+                    from a2a.types import AgentExtension
+
+                    card.capabilities.extensions = [
+                        AgentExtension.model_validate(e) for e in extensions]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("could not declare card extensions: %s", exc)
             try:
                 schemes, security = card_security_for(self._card_name)
                 if not schemes[next(iter(schemes))]["openIdConnectUrl"]:
@@ -522,6 +557,10 @@ def _make_per_request_executor(base_executor_cls, agent_kwargs: dict,
             # so a specialist's spans group by brand like the orchestrator's do.
             # Only after verification, so a refused caller is never attributed.
             _tag_request_span(caller)
+
+            # The user's own words, attached only after the caller is verified, so a
+            # refused request never hands them to anything.
+            caller.user_utterance = _user_utterance(context)
 
             try:
                 tools = list(tools_factory(caller) or []) if tools_factory else []
@@ -691,6 +730,7 @@ def run_agent(system_prompt_path: str, card_json_path: str, port: int = 9000,
         skills=_build_skills(card_dict),
         version=card_dict.get("version", "1.0.0"),
         card_name=card_dict["name"],
+        card_json=card_dict,
     )
 
     # Wrap the executor for every agent, tools or not: skill enforcement has to

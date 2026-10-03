@@ -111,6 +111,7 @@ export const BRAND_ADMIN_TABS: readonly string[] = [
   'knowledgeBase',
   'identity',
   'sessions',
+  'supportTickets',
 ];
 
 export function tabAllowed(role: AdminRole, tab: string): boolean {
