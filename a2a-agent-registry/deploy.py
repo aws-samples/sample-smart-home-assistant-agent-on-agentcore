@@ -61,6 +61,7 @@ from common.agents import (  # noqa: E402
     AGENT_NAMES,
     AGENT_SHORT_SLUG,
     REGISTRY_CLIENT,
+    FILES_AGENT,
     SCENARIO_AGENT,
     SUPPORT_AGENT,
 )
@@ -79,6 +80,11 @@ SCENARIOS_TABLE = "smarthome-scenarios"
 # the main CDK stack. Its own table for the same reason as scenes: the agent writes,
 # and writing to the skills table would let it edit the rows that govern it.
 SUPPORT_TABLE = "smarthome-support"
+# The user-files stack (cdk/lib/user-files-stack.ts): the VPC, the S3 Files access
+# point and the bucket the file agent mounts. Read from cdk-outputs.json by name,
+# because the scripts' `next(iter(outputs))` convention is the MAIN stack.
+USER_FILES_STACK = "SmartHomeUserFilesStack"
+USER_FILES_MOUNT = "/mnt/userfiles"  # shared/user_files.py DEFAULT_MOUNT
 # AgentCore Runtime platform. V2 restores each session from a snapshot taken once
 # per runtime version, so a cold start no longer re-runs the import; it also means
 # import-time state is shared by every session (docs/architecture-and-design.md,
@@ -568,6 +574,14 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         env["SCENARIOS_TABLE_NAME"] = SCENARIOS_TABLE
     if (HERE / agent / "tools.py").exists() and agent == SUPPORT_AGENT:
         env["SUPPORT_TABLE_NAME"] = SUPPORT_TABLE
+    files_cfg = None
+    if agent == FILES_AGENT:
+        files_out = user_files_outputs()
+        files_cfg = user_files_runtime_config(files_out)
+        env["USER_FILES_ROOT"] = USER_FILES_MOUNT
+        # The grant first: UpdateAgentRuntime validates the access point with the
+        # role's s3files:GetAccessPoint, and the first invocation mounts with it.
+        _grant_user_files_access(agent, rt_info["roleArn"], files_out)
     if not state.get("user_pool_client_id"):
         log(f"  [{agent}] WARNING: no UserPoolClientId in cdk-outputs.json — the "
             f"forwarded user token's audience will NOT be checked")
@@ -650,7 +664,10 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         # scripts/set-platform-version.py --to V1 and leave this run out.
         platformVersion=PLATFORM_VERSION,
     )
-    ac.update_agent_runtime(**update_kwargs)
+    if files_cfg:
+        update_kwargs.update(files_cfg)
+        log(f"  [{agent}] VPC mode + S3 Files access point at {USER_FILES_MOUNT}")
+    _update_runtime_waiting_for_iam(ac, update_kwargs, agent)
     log(f"  [{agent}] patched env + CUSTOM_JWT auth (discovery={discovery_url}), "
         f"platform {PLATFORM_VERSION}")
     log(f"  [{agent}] header allowlist: Authorization")
@@ -710,6 +727,109 @@ def _grant_scenarios_table_access(agent: str, role_arn: str,
     except Exception as exc:  # noqa: BLE001
         log(f"  [{agent}] WARNING: could not grant {SCENARIOS_TABLE} access — "
             f"{exc}. Every scene tool will fail at runtime.")
+
+
+def user_files_outputs() -> dict[str, str]:
+    """The user-files stack's outputs, or {} when it has not been deployed."""
+    try:
+        return json.loads(CDK_OUTPUTS.read_text()).get(USER_FILES_STACK) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def user_files_runtime_config(outputs: dict[str, str]) -> dict[str, Any]:
+    """networkConfiguration + filesystemConfigurations for the file agent (pure).
+
+    VPC mode in the stack's private subnets with its runtime security group (the
+    mount targets accept NFS from that group only), and the access point mounted at
+    USER_FILES_MOUNT. AgentCore mounts it before the agent's first line runs; a
+    failed mount fails the invocation with HTTP 424.
+    """
+    subnets = [s for s in (outputs.get("UserFilesSubnetIds") or "").split(",") if s]
+    sg = outputs.get("UserFilesRuntimeSecurityGroupId", "")
+    ap = outputs.get("UserFilesAccessPointArn", "")
+    if not (subnets and sg and ap):
+        raise RuntimeError(f"{USER_FILES_STACK} outputs incomplete; deploy it first "
+                           f"(scripts/04-cdk-deploy.sh)")
+    return {
+        "networkConfiguration": {
+            "networkMode": "VPC",
+            "networkModeConfig": {"subnets": subnets, "securityGroups": [sg]},
+        },
+        "filesystemConfigurations": [
+            {"s3FilesAccessPoint": {"accessPointArn": ap, "mountPath": USER_FILES_MOUNT}},
+        ],
+    }
+
+
+def user_files_access_policy(outputs: dict[str, str]) -> dict:
+    """The file agent's grant on the file system and its bucket (pure, for the test).
+
+    The three S3 Files client actions AgentCore needs to mount, conditioned on the
+    one access point; and object reads on the bucket, which S3 Files uses for
+    direct reads of large files. No bucket write: writes go through the mount.
+    """
+    fs_arn = outputs["UserFilesFileSystemArn"]
+    bucket = outputs["UserFilesBucketName"]
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "MountTheUserFilesAccessPoint",
+                "Effect": "Allow",
+                "Action": ["s3files:ClientMount", "s3files:ClientWrite"],
+                "Resource": fs_arn,
+                "Condition": {"ArnEquals": {"s3files:AccessPointArn": outputs["UserFilesAccessPointArn"]}},
+            },
+            {
+                # UpdateAgentRuntime validates the mount with the ROLE's permissions
+                # before it accepts it, and needs more than the AgentCore guide
+                # lists (ClientMount, ClientWrite, GetAccessPoint). Measured
+                # 2026-10-03, one refusal at a time: GetAccessPoint against the
+                # access point itself (the condition-scoped form above was refused),
+                # then ListMountTargets. Read-only metadata on this one file system.
+                "Sid": "ValidateTheUserFilesMount",
+                "Effect": "Allow",
+                "Action": ["s3files:Get*", "s3files:List*"],
+                "Resource": [outputs["UserFilesAccessPointArn"], fs_arn],
+            },
+            {
+                "Sid": "DirectReadsOfUserFiles",
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+                "Resource": f"arn:aws:s3:::{bucket}/users/*",
+            },
+        ],
+    }
+
+
+def _update_runtime_waiting_for_iam(ac, update_kwargs: dict, agent: str) -> None:
+    """UpdateAgentRuntime, retried while a just-written role policy propagates.
+
+    The runtime validates its execution role's grants (the S3 Files access point,
+    for the file agent) at update time, and an inline policy put a second earlier
+    is not yet visible to it. Only that ValidationException is retried.
+    """
+    for attempt in range(8):
+        try:
+            ac.update_agent_runtime(**update_kwargs)
+            return
+        except ac.exceptions.ValidationException as exc:
+            if "missing required permissions" not in str(exc) or attempt == 7:
+                raise
+            log(f"  [{agent}] runtime refused the role ({str(exc).split('Ensure the role has')[-1].strip()}); "
+                f"retrying in 15 s in case the policy has not propagated")
+            time.sleep(15)
+
+
+def _grant_user_files_access(agent: str, role_arn: str, outputs: dict[str, str]) -> None:
+    """Put the file agent's mount grant. NOT soft-failed: without it every
+    invocation of this runtime fails at mount time, which is worse than no deploy."""
+    role_name = role_arn.split("/")[-1]
+    boto3.client("iam").put_role_policy(
+        RoleName=role_name, PolicyName="A2AUserFilesAccess",
+        PolicyDocument=json.dumps(user_files_access_policy(outputs)))
+    log(f"  [{agent}] granted the S3 Files mount and reads under users/")
 
 
 def support_access_policy(region: str, account_id: str) -> dict:

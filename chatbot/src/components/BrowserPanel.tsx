@@ -22,6 +22,7 @@ import { listWorkspace, fetchWorkspaceFile, WorkspaceEntry } from '../api/worksp
 import { takeControl, releaseControl } from '../api/browserControl';
 import { CodeSessionInfo } from '../api/codeSessions';
 import CodeInterpreterTab from './CodeInterpreterTab';
+import MyFiles from './MyFiles';
 
 export type PanelTab = 'live' | 'files' | 'code';
 
@@ -413,8 +414,14 @@ const BrowserPanel: React.FC<Props> = ({ session, codeSession, agentSessionId, e
     </SpaceBetween>
   );
 
+  // Two kinds of files, kept apart on purpose: the user's own long-lived space
+  // (Amazon S3 Files, kept across logins), and this session's scratch workspace
+  // (session storage, gone after 14 idle days or a runtime update).
   const filesTab = (
-    <SpaceBetween size="s">
+    <SpaceBetween size="l">
+      <MyFiles />
+      <SpaceBetween size="s">
+      <Box variant="h4">{t('myFiles.sessionWorkspace')}</Box>
       <SpaceBetween direction="horizontal" size="xs">
         <Button iconName="angle-up" onClick={onUp} disabled={path === WORKSPACE_ROOT}>
           {t('browserPanel.parent')}
@@ -441,6 +448,7 @@ const BrowserPanel: React.FC<Props> = ({ session, codeSession, agentSessionId, e
           </li>
         ))}
       </ul>
+      </SpaceBetween>
     </SpaceBetween>
   );
 

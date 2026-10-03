@@ -2799,6 +2799,80 @@ about 120 ms.
   that way is default-denied until `scripts/setup-a2a-gateway.py --policy ENFORCE`
   converges the permit.
 
+### 9.4.6 Each User's File Space (Amazon S3 Files)
+
+Session storage (`/mnt/workspace`, §9.10) is a scratch workspace: one per login,
+deleted after 14 idle days and on every runtime version update. Files a user wants
+to keep (a report the assistant wrote, an uploaded bill) live in **one S3 bucket
+behind an Amazon S3 Files file system** (`SmartHomeUserFilesStack`,
+cdk/lib/user-files-stack.ts), reached two ways:
+
+| Who | How | Code |
+|---|---|---|
+| The `user-files` A2A sub-agent | the S3 Files access point mounted at `/mnt/userfiles` (NFS over TLS, IAM-authenticated) | a2a-agent-registry/user-files/tools.py |
+| The browser ("My files" in the chatbot's Files panel) | the S3 API: a listing and five-minute presigned GET/POST URLs from the admin API | cdk/lambda/admin-api/my_files.py |
+
+Both sides see the same objects: the file system syncs to the bucket and back.
+
+**Why a sub-agent, and only one runtime in a VPC.** A runtime mounts S3 Files only
+in VPC mode, and a failed mount fails the whole invocation (HTTP 424). The
+orchestrator reaches the internet, two gateways, Memory, the browser tool and the
+code interpreter, so moving it into a VPC would put every chat turn behind the NAT
+and the mount. Instead the file agent is the only VPC runtime (private subnets in
+usw2-az1/az2, one NAT for Bedrock, Cognito's JWKS, DynamoDB, Memory and logs), and
+the orchestrator stays PUBLIC: a broken mount breaks file operations, not chat.
+
+**Isolation is ours, not the platform's.** `filesystemConfigurations` is per
+runtime, so every session of the file agent mounts the same access point, and the
+admin API's S3 grant covers every user's prefix. `shared/file_space.py` is the
+boundary on both sides:
+
+- the directory is `users/<brand>/<sub>/` (bucket) and `<mount>/<brand>/<sub>/`
+  (agent), built from the verified token's `brand` and `sub`; no tool and no route
+  takes a user, a brand or a root;
+- a name is relative and plain, and is refused rather than repaired: `..`, an
+  absolute path, a backslash, a control character, a hidden segment;
+- the agent also checks the REAL path, so a symlink in the space cannot lead out;
+- a key the browser sends back for download must be the caller's own by
+  recomputation, not just by prefix (`users/aws-b/<sub>/../<other>/x` is refused);
+- uploads land in the caller's `uploads/` with a `content-length-range` condition
+  that S3 enforces;
+- the access point's root is `/users`, so the mount shows nothing outside it.
+
+A token with no brand gets no file space, for the same reason it gets no memory.
+
+**Wiring.** `deploy.py` patches the file agent into VPC mode with the mount after
+`agentcore deploy`, like the JWT and env patch. The role needs more than the
+AgentCore guide lists (ClientMount, ClientWrite, GetAccessPoint): UpdateAgentRuntime
+validates the mount with the role and refused it, one action at a time, for
+`s3files:GetAccessPoint` on the access point itself and then
+`s3files:ListMountTargets`; the grant now carries read-only `s3files:Get*`/`List*`
+on the one file system. The bucket name is derived from account and region, so the
+admin Lambda needs no new environment variable (its environment is reset whenever
+CDK's declaration of it changes).
+
+**Measured live (2026-10-03, AWS-B test user, Playwright).**
+
+| What | Result |
+|---|---|
+| Agent saves a note, then it appears in the bucket (file system → S3) | ~60 s (written 10:12:10, object 10:13:12): a file the agent just saved shows in "My files" about a minute later |
+| Browser uploads a CSV, then the agent reads it from the mount (S3 → file system) | under 20 s; the agent answered from the file's numbers on the first try |
+| Download from "My files" | presigned GET, byte-identical to what the agent wrote |
+| A delegation asking to read `../../aws-a/<other sub>/diary.md` | refused at the A2A gateway (403) by the inbound PromptAttack guardrail, before the agent ran; the tool's path rule is the second layer (unit-tested) |
+| The admin API, from the user's real session: another user's key, a `..` key under the user's own prefix, and `userId`/`brand` query parameters | 403, 403, ignored (the listing is still the caller's own) |
+| Another user's "My files" | empty |
+| A new login, then "what files do I have?" | both files listed: the space outlives the session, unlike session storage |
+| Turn time through the VPC agent | 56 s for the first call after a deploy (new session, cold VPC microVM, mount), 36 s on a new login, 12-16 s warm |
+
+Two things bit the first live call, both now guarded. The agent is packaged as the
+Python package `user_files/`, which shadowed a shared module of the same name, so
+every tool build failed (`module 'user_files' has no attribute 'owner'`); the
+module is `shared/file_space.py` and a test refuses any shared module named like an
+agent package. And a specialist's runtime session is the orchestrator's session,
+so after a redeploy the user's existing session kept running the OLD version of
+the file agent until they signed in again (platform V2 pins a session to the
+version it started on).
+
 ### 9.5 Per-User Tool Permission Management
 
 Administrators control which gateway tools a caller may invoke at three layers (§9.4.2): the platform and each user on the Admin Console's **Tool Policy** tab (previously labelled "Tool Access"; same page, renamed in the side-nav), and each brand on **Brands → Tools**. The click-path, the demo links and the post-save status check an operator runs are in the admin manual, [§4.2](admin_manual_管理员使用手册.md#42-c-端用户权限配置运维管理员操作路径) and [§4.5](admin_manual_管理员使用手册.md#45-三层授权与收回平台--品牌--用户); this section is the model behind them and the canonical account of the silent `UPDATE_FAILED` pitfall.

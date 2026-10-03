@@ -570,6 +570,9 @@ BRAND_ADMIN_ROUTES: dict[str, Rule] = {
     "POST /sessions query.action=feedback": self_route("handle_submit_feedback"),
     "POST /sessions query.action=support-handoff-start": self_route(
         "handle_support_handoff_start"),
+    "GET /sessions query.action=my-files": self_route("handle_my_files"),
+    "GET /sessions query.action=my-file-url": self_route("handle_my_files"),
+    "POST /sessions query.action=my-file-upload": self_route("handle_my_files"),
 
     # -- Support tickets: one of the caller's brands. Another brand named is a 403;
     #    none named is their first, like the dashboard.

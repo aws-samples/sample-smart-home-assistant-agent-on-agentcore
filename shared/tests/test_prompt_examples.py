@@ -95,7 +95,7 @@ def test_covers_names_only_skills_that_exist():
     )
 
 
-def test_all_twenty_four_skills_are_accounted_for():
+def test_all_twenty_five_skills_are_accounted_for():
     """Guards the count itself, so a card that stops loading is noticed.
 
     If a card.json became unreadable, `_deployed_skills` would quietly return
@@ -104,9 +104,10 @@ def test_all_twenty_four_skills_are_accounted_for():
     Was 18 until 2026-08-12, when the three prompt-only advisors each gained a
     skill that needs their new tools: `usage_audit`, `advisory_review`,
     `service_forecast`. 21 until 2026-10-02, when the customer-service agent
-    arrived with `support_ticket`, `warranty_check` and `human_handoff`.
+    arrived with `support_ticket`, `warranty_check` and `human_handoff`; 24 until
+    2026-10-03, when the user-files agent arrived with `my_files`.
     """
-    assert len(_deployed_skills()) == 24, sorted(_deployed_skills())
+    assert len(_deployed_skills()) == 25, sorted(_deployed_skills())
 
 
 # ---------------------------------------------------------------------------

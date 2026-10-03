@@ -746,6 +746,41 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 
 ---
 
+## 用户文件空间(S3 Files)的部署(2026-10-03 新增)
+
+`user-files` 子 Agent 是唯一跑在 VPC 里的 runtime,挂载 S3 Files access point 到 `/mnt/userfiles`;
+浏览器经管理 API 的预签名 URL 访问同一个 bucket。顺序(一次只跑一个部署):
+
+1. **先核对 AZ。** AgentCore 的 VPC 模式只支持部分 AZ ID(us-west-2 是 usw2-az1/2/3),而 AZ 名字到 ID 的
+   映射每个账号不同。`aws ec2 describe-availability-zones` 看一下前两个名字是否落在支持列表里,不是的话部署时加
+   `-c userFilesAzs=us-west-2b,us-west-2c`(本账号 2a/2b 即 az1/az2)。
+   `scripts/04-cdk-deploy.sh` —— 新栈 `SmartHomeUserFilesStack`:VPC(2 AZ + 1 NAT)、版本化 bucket
+   `smarthome-user-files-<account>-<region>`、S3 Files 文件系统、两个 mount target、根目录 `/users` 的
+   access point;主栈给 admin Lambda 加 `users/*` 前缀内的 S3 权限。首次约 10 分钟。
+2. `cd a2a-agent-registry && ../venv/bin/python deploy.py --agent user-files --skip patch-text-agent`
+   —— 部署后打补丁:VPC 模式 + 挂载 + `USER_FILES_ROOT`,角色上写 `A2AUserFilesAccess`。
+   UpdateAgentRuntime 会**用角色的权限校验挂载**,缺权限报
+   `Execution role is missing required permissions. Ensure the role has s3files:…`;脚本会重试几次
+   (刚写入的策略要传播),同一个 action 一直被拒才是真缺。
+3. `./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE` —— 建 target 并把许可收敛到新 target。
+4. `./venv/bin/python scripts/apply-guardrails.py --apply --only A2A_In_user_files`
+5. `./venv/bin/python scripts/cutover-a2a-cards.py --to gateway --agent user-files`
+6. chatbot:`(cd chatbot && npm run build)`,再跑一次 `scripts/04-cdk-deploy.sh`(chatbot 由 CDK 的
+   BucketDeployment 发布,`prune: false`,不会删 `config.js`)。
+7. 控制台 SubAgent Policy 授权 `user-files-agent`(Global 或品牌层),用户重新登录。
+
+核对:
+
+- `GetAgentRuntime`:`networkConfiguration.networkMode == VPC`,`filesystemConfigurations` 是
+  `s3FilesAccessPoint`,`authorizerConfiguration` 还在。
+- 第一次委派如果 424:先看 mount target 是否 `available`、runtime SG 到 mount target SG 的 2049 是否放行。
+- **重新部署子 Agent 后,已登录用户还在跑旧版本。** 子 Agent 的 runtime session 就是编排器的 session,
+  V2 平台把一个 session 固定在它开始时的版本上;测新代码要让用户重新登录(新 session id)。
+- 子 Agent 打包成以目录名命名的 Python 包(`user-files` → `user_files/`),`shared/` 里同名的模块会被它遮住;
+  `common/tests/test_files_agent_wiring.py` 会拦下这种命名。
+
+---
+
 ## 排错表
 
 | 症状 | 原因 | 处理 |

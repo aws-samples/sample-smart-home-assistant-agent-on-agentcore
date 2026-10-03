@@ -158,7 +158,7 @@ def test_every_sub_agent_now_claims_at_least_one_tool():
     that claims no tool is back to answering from the model alone, which is the
     thing a skill document does better.
     """
-    from common.agents import AGENT_SHORT_SLUG, SCENARIO_AGENT, SUPPORT_AGENT
+    from common.agents import AGENT_SHORT_SLUG, FILES_AGENT, SCENARIO_AGENT, SUPPORT_AGENT
 
     listed = {a for agents in tool_consumers.TOOL_CONSUMERS.values() for a in agents}
     # task-management is a documented exception, and it is not a gap: it owns
@@ -170,7 +170,11 @@ def test_every_sub_agent_now_claims_at_least_one_tool():
     # customer-service is the other, for a similar reason: it reads and writes its
     # own tickets (smarthome-support) and the caller's brand row, and does not
     # command or read devices — so it, too, answers from data, just not the fleet's.
-    expected_absent = {AGENT_SHORT_SLUG[SCENARIO_AGENT], AGENT_SHORT_SLUG[SUPPORT_AGENT]}
+    #
+    # user-files is the third: it reads and writes the caller's own files on its
+    # S3 Files mount, which is data of its own, not the fleet's.
+    expected_absent = {AGENT_SHORT_SLUG[SCENARIO_AGENT], AGENT_SHORT_SLUG[SUPPORT_AGENT],
+                       AGENT_SHORT_SLUG[FILES_AGENT]}
     missing = sorted(set(AGENT_SHORT_SLUG.values()) - listed - expected_absent)
     assert not missing, (
         f"these sub-agents declare no Gateway tool, so they answer without reading "

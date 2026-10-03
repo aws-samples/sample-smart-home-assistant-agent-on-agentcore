@@ -59,6 +59,9 @@ import admin_roles
 # ticket list. The rules are in that module and its copy of shared/support_model.py.
 import support_model
 import support_tickets
+# The chatbot's "My files" (the user-files bucket); file_space.py is the path rule
+# shared with the user-files agent, copied from shared/ by 01-install-deps.sh.
+import my_files
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -6131,6 +6134,53 @@ def list_support_tickets(event):
     return response(status, body)
 
 
+_s3_files_client = None
+_account_id = ""
+
+
+def _user_files_s3():
+    """S3 client for presigning: SigV4, virtual-hosted, in this Lambda's region."""
+    global _s3_files_client
+    if _s3_files_client is None:
+        from botocore.config import Config
+        _s3_files_client = boto3.client(
+            "s3", region_name=REGION,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+    return _s3_files_client
+
+
+def _user_files_bucket(event) -> str:
+    """The derived bucket name; the account comes from API Gateway's request context."""
+    global _account_id
+    account = ((event.get("requestContext") or {}).get("accountId")) or _account_id
+    if not account:
+        account = boto3.client("sts").get_caller_identity()["Account"]
+    _account_id = account
+    return my_files.bucket_name(account, REGION)
+
+
+def handle_my_files(event, action):
+    """GET/POST /sessions?action=my-file* — the CALLER's own files (my_files.py).
+
+    Before the admin gate, claims only, like the transcript: the prefix is built
+    from the verified brand and sub, never from the request.
+    """
+    s3, bucket, claims = _user_files_s3(), _user_files_bucket(event), _claims(event)
+    if action == "my-files":
+        status, body = my_files.list_own_files(s3, bucket, claims)
+    elif action == "my-file-url":
+        key = (event.get("queryStringParameters") or {}).get("key", "")
+        status, body = my_files.download_url(s3, bucket, claims, key)
+    else:
+        try:
+            payload = json.loads(event.get("body") or "{}")
+        except (TypeError, ValueError):
+            return response(400, {"error": "InvalidBody", "message": "body must be JSON"})
+        status, body = my_files.upload_policy(s3, bucket, claims,
+                                              payload if isinstance(payload, dict) else {})
+    return response(status, body)
+
+
 # ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
@@ -6209,6 +6259,9 @@ def _dispatch(event, context):
         # polls after every turn to offer the hand-off. Claims only, like the above.
         if action == "support-handoffs":
             return handle_support_handoffs(event)
+        # The caller's own long-lived files, and a download link for one of them.
+        if action in ("my-files", "my-file-url"):
+            return handle_my_files(event, action)
         # Fall through to the admin-gated list_sessions below if no action=.
 
     # User feedback (thumbs up/down). Also before the gate, and for the same
@@ -6222,6 +6275,9 @@ def _dispatch(event, context):
         # of their own awaiting_agent tickets. A POST because it creates a contact.
         if action == "support-handoff-start":
             return handle_support_handoff_start(event)
+        # A presigned POST for one upload into the caller's own `uploads/`.
+        if action == "my-file-upload":
+            return handle_my_files(event, action)
         return response(400, {"error": f"Unknown sessions action: {action}"})
 
     if not check_admin(event):

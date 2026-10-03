@@ -72,6 +72,11 @@ AGENTS: dict[str, tuple[str, str]] = {
     # Connect — the user starts the human chat from the app, so a participant token
     # never passes through a model. See customer-service/tools.py.
     "customer-service": ("customer-service-agent", "sha2asupport"),
+    # The user's long-lived file space. The ONLY runtime in a VPC: it mounts the
+    # user-files S3 Files access point (cdk/lib/user-files-stack.ts), and a
+    # runtime that mounts one must be in VPC mode. The mount is shared by every
+    # session, so the per-user boundary is in its tools (shared/file_space.py).
+    "user-files": ("user-files-agent", "sha2afiles"),
 }
 
 # The agents that own a DynamoDB table of their own. deploy.py gives only each of
@@ -82,6 +87,9 @@ SCENARIO_AGENT = "task-management"
 # name and gets read/write on it (plus Comprehend), and no other agent inherits
 # either by being added to the roster.
 SUPPORT_AGENT = "customer-service"
+# The one agent deploy.py puts in the user-files VPC with the S3 Files mount, and
+# the only one granted that file system.
+FILES_AGENT = "user-files"
 
 AGENT_NAMES: tuple[str, ...] = tuple(AGENTS)
 AGENT_LONG_NAMES: dict[str, str] = {k: v[0] for k, v in AGENTS.items()}

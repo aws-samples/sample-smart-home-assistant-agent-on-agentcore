@@ -7,6 +7,8 @@ dist/
 cdk/dist/
 cdk/cdk.out/
 cdk-outputs.json
+# CDK context lookups (availability zones) carry the deploying account id.
+cdk/cdk.context.json
 agentcore-state.json
 .agentcore-project/
 .agentcore-tmp/
@@ -134,6 +136,8 @@ cdk/lambda/*/memory_actor.py
 agent/memory_actor.py
 # Copied from shared/memory_recall.py by scripts/01-install-deps.sh, same reason.
 agent/memory_recall.py
+# Copied from shared/file_space.py by scripts/01-install-deps.sh.
+cdk/lambda/admin-api/file_space.py
 # Same for the device brief the orchestrator attaches to each delegation, and the
 # catalog it is generated from. Source of truth is shared/.
 agent/device_brief.py

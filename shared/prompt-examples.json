@@ -538,6 +538,37 @@
       "usesSkills": []
     },
     {
+      "id": "my-files",
+      "titleZh": "我的文件",
+      "titleEn": "My files",
+      "covers": [
+        "user-files.my_files"
+      ],
+      "examples": [
+        {
+          "zh": "把刚才的节能建议保存到我的文件里，文件名叫 energy-tips.md。",
+          "en": "Save the energy advice you just gave me to my files as energy-tips.md.",
+          "tier": "light",
+          "noteZh": "存进本人的 S3 Files 空间，重新登录、换设备都还在；聊天面板「我的文件」可下载",
+          "noteEn": "Saved to the user's own S3 Files space, kept across logins and devices; downloadable from My files"
+        },
+        {
+          "zh": "我的文件里都有什么？",
+          "en": "What files do I have?",
+          "tier": "light"
+        },
+        {
+          "zh": "我刚上传的电费账单里哪个月最高？",
+          "en": "Which month is highest in the electricity bill I just uploaded?",
+          "tier": "light",
+          "noteZh": "浏览器经 S3 预签名上传，Agent 从文件系统挂载点读到同一份文件",
+          "noteEn": "The browser uploads through S3, the agent reads the same file from its file-system mount"
+        }
+      ],
+      "usesTools": [],
+      "usesSkills": []
+    },
+    {
       "id": "multidomain",
       "titleZh": "多域并发",
       "titleEn": "Concurrent specialists",

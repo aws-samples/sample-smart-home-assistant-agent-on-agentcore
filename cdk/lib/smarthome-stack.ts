@@ -17,9 +17,13 @@ import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as kms from "aws-cdk-lib/aws-kms";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import { Construct } from "constructs";
+import { userFilesBucketName } from "./user-files-stack";
 import * as path from "path";
 
 export class SmartHomeStack extends cdk.Stack {
+  /** The chatbot's https origin; the user-files bucket allows browser uploads from it. */
+  public readonly chatbotOrigin: string;
+
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
@@ -1498,6 +1502,7 @@ export class SmartHomeStack extends cdk.Stack {
       defaultRootObject: "index.html",
       errorResponses: [{ httpStatus: 404, responsePagePath: "/index.html", responseHttpStatus: 200 }],
     });
+    this.chatbotOrigin = `https://${chatbotDistribution.distributionDomainName}`;
 
     // ========================
     // Lambda - Skill ERP API (user-scoped CRUD for AgentCore Registry records)
@@ -2185,5 +2190,23 @@ export class SmartHomeStack extends cdk.Stack {
       ],
     }));
     new cdk.CfnOutput(this, "MemoryExtractionRoleArn", { value: memoryExtractionRole.roleArn });
+
+    // ========================
+    // The admin API's half of the user-files space (SmartHomeUserFilesStack)
+    // ========================
+    // The self-service routes list a user's own prefix and presign downloads and
+    // uploads under it (shared/file_space.py). Named, not referenced: the bucket
+    // lives in the user-files stack, which depends on this one for the chatbot
+    // origin, and its name is derived the same way on both sides.
+    const userFilesBucketArn = `arn:aws:s3:::${userFilesBucketName(this.account, this.region)}`;
+    adminLambda.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["s3:ListBucket"],
+      resources: [userFilesBucketArn],
+      conditions: { StringLike: { "s3:prefix": ["users/*"] } },
+    }));
+    adminLambda.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["s3:GetObject", "s3:PutObject"],
+      resources: [`${userFilesBucketArn}/users/*`],
+    }));
   }
 }

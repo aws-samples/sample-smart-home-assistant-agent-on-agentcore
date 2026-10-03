@@ -149,6 +149,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 > **演示网站要挑不做真人校验的。** AgentCore 浏览器带 `enableWebBotAuth=true`,但这只在**参与 web-bot-auth 的站点**上有用;Google、Amazon、淘宝都不参与,会直接弹验证码,演示当场卡死。示例库里现在用的是 `books.toscrape.com`(专为抓取练习而建)、`httpbin.org`(回显请求)、`csa-iot.org` / `en.wikipedia.org` / `news.ycombinator.com`(正常对待爬虫)。**换站点之前先自己跑一遍。**
 7. **示例提示词库**：输入框左侧图标打开右侧抽屉 —— **67 条示例、19 个能力分组**、可按中英文搜索,覆盖八个专家 Agent 的全部 21 个 skill(灯效、场景联动、日出日落定时、能耗审计、安全公告核对、维护预测、文档问答、多域并发),并标注每组会调用到的专家/工具/技能。点一条只填入输入框、不自动发送。抽屉**任何时候都能打开**；欢迎屏的快捷 chips 依然保留，但那些只在还没说过话时显示。示例正文来自 `shared/prompt-examples.json`，模拟用户脚本读的是**同一份文件**，且有覆盖率测试断言每个已发布 skill 都被覆盖 —— 详见[架构文档 §9.20.1](docs/architecture-and-design.md#9201-the-shared-example-library)
 8. **逐轮反馈**：每条回复下有 👍/👎，点 👎 可补一句原因。投票携带该轮的委派 trace，写入 `smarthome-feedback` 表，直接驱动 Overview 的「用户满意度」卡片
+9. **我的文件**（"文件"标签页顶部）：用户长期保存的文件，放在 Amazon S3 Files 上，重新登录、换设备都还在，只有本人看得到。让助手"把这段内容保存到我的文件"，或在这里上传文件让助手读。浏览器经管理 API 的预签名 URL 上传下载，助手经 `user-files` 子 Agent 的文件系统挂载点读写同一份数据。下面的"本次会话的工作区"仍是按登录划分的 session storage。见[架构文档 §9.4.6](docs/architecture-and-design.md#946-each-users-file-space-amazon-s3-files)
 
 ### 管理控制台 —— Agent Harness Control Center
 
@@ -215,7 +216,7 @@ Skill ERP 是面向**普通终端用户**的技能发布站点（不要求 `admi
 
 ### A2A 专家 Agent（可选，演示用）
 
-`a2a-agent-registry/` 下有 **8 个**独立部署的 A2A (Agent-to-Agent) 专家 agent，演示主 Agent 如何通过标准 A2A 协议委派给专家：
+`a2a-agent-registry/` 下有 **10 个**独立部署的 A2A (Agent-to-Agent) 专家 agent，演示主 Agent 如何通过标准 A2A 协议委派给专家：
 
 | Agent | Skill | 模型 | 触达设备？ |
 |-------|-------|------|-----------|
@@ -227,6 +228,8 @@ Skill ERP 是面向**普通终端用户**的技能发布站点（不要求 `admi
 | `home-security-agent` | 风险评估、事件响应 | Haiku 4.5 | ❌ 纯建议 |
 | `energy-optimization-agent` | 节能测算、电价分析 | Nova Lite | ❌ 纯建议 |
 | `appliance-maintenance-agent` | 保养计划、故障诊断 | Nova Lite | ❌ 纯建议 |
+| `customer-service-agent` | 报修工单、质保、情绪与转人工 | Haiku 4.5 | ❌ 自有工单表 |
+| `user-files-agent` | 保存/读取/搜索本人文件 | Haiku 4.5 | ❌ S3 Files 挂载（唯一在 VPC 里的 runtime） |
 
 **这不是"多几个 agent"而已 —— 关键在于身份没有在委派时丢掉：**
 

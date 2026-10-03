@@ -288,6 +288,12 @@ echo "==> Copying the support ticket model into the admin API..."
 cp "$SCRIPT_DIR/shared/support_model.py" "$SCRIPT_DIR/cdk/lambda/admin-api/support_model.py"
 echo "    -> admin-api/support_model.py"
 
+# The user-files path rule: the admin API's "My files" routes and the user-files
+# agent confine a user to the same `users/<brand>/<sub>/` with it. Two copies that
+# disagree would let the browser see a file the agent cannot reach, or the reverse.
+cp "$SCRIPT_DIR/shared/file_space.py" "$SCRIPT_DIR/cdk/lambda/admin-api/file_space.py"
+echo "    -> admin-api/file_space.py"
+
 # ------------------------------------------------------------------------------
 # Fetch the Amazon DCV Web Client SDK into chatbot/public/dcvjs/.
 # Required for the BrowserPanel live-view feature: the chatbot's DcvViewer

@@ -38,6 +38,9 @@ GENERATED = [
     ("device-catalog.json", ["iot-control", "iot-discovery", "iot-query",
                              "scenario-runner", "admin-api"]),
     ("scenarios.py", ["scenario-runner", "admin-api"]),
+    # The user-files path rule. A stale copy would list or presign a key the
+    # user-files agent's own rule no longer recognizes as the caller's.
+    ("file_space.py", ["admin-api"]),
 ]
 
 # The same, for the orchestrator, whose container is built from agent/ alone.

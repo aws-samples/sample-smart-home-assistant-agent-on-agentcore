@@ -1,0 +1,31 @@
+{
+  "name": "user-files-agent",
+  "description": "A specialist for the user's own long-lived file space: it saves notes, reports and summaries the user wants to keep, lists and reads them back, searches inside them, and reads files the user uploaded in the app. Files persist across logins and devices; each user sees only their own.",
+  "version": "1.0.0",
+  "provider": {
+    "organization": "smarthome-agent-harness",
+    "url": "https://example.com/a2a/user-files-agent"
+  },
+  "defaultModelId": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "skills": [
+    {
+      "id": "my_files",
+      "name": "My files",
+      "description": "Save text the user wants to keep (a note, a report, a summary, an answer you just gave) to the user's own file space, list their files, read one back, search inside them, delete one, or read a file the user uploaded in the app. Delegate here whenever the user says save, keep, store, or asks about their files or an upload, and pass the full text to save. 保存、记下来、存到我的文件、查看或读取我的文件、我上传的文件：交给这里，并把要保存的完整内容一起传过来。",
+      "tags": [
+        "files",
+        "storage",
+        "persistent",
+        "write"
+      ],
+      "examples": [
+        "Save this energy advice to my files as energy-tips.md",
+        "What files do I have?",
+        "Read me the note I saved last week",
+        "我刚上传的电费账单里哪个月最高？",
+        "把刚才的节能建议保存到我的文件里",
+        "在我的文件里找一下提到滤网的那条"
+      ]
+    }
+  ]
+}

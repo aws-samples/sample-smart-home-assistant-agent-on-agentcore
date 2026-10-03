@@ -3,6 +3,7 @@ import "source-map-support/register";
 import * as cdk from "aws-cdk-lib";
 import { SmartHomeStack } from "../lib/smarthome-stack";
 import { SmartHomeContactCenterStack } from "../lib/contact-center-stack";
+import { SmartHomeUserFilesStack } from "../lib/user-files-stack";
 
 const app = new cdk.App();
 
@@ -37,3 +38,16 @@ const contactCenterStack = new SmartHomeContactCenterStack(app, "SmartHomeContac
   description: "Smart Home Assistant - Amazon Connect chat contact center for human handoff",
 });
 contactCenterStack.addDependency(mainStack, "support-events Lambda writes the smarthome-support table");
+
+// Each user's long-lived file space on Amazon S3 Files, and the VPC its one
+// file-handling sub-agent runs in. It references the main stack (the chatbot's
+// origin, for the bucket's CORS rule), which also keeps the main stack first in
+// cdk-outputs.json.
+new SmartHomeUserFilesStack(app, "SmartHomeUserFilesStack", {
+  env: {
+    account: process.env.CDK_DEFAULT_ACCOUNT,
+    region,
+  },
+  description: "Smart Home Assistant - per-user file space on Amazon S3 Files",
+  chatbotOrigin: mainStack.chatbotOrigin,
+});
