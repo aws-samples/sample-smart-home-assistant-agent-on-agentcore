@@ -5693,6 +5693,28 @@ six product bugs:
   usually shows no marker. Scanning reply text reported six false misses twice
   over.
 
+**Routing accuracy, measured (2026-10-03).** `scripts/measure-routing.py` scores
+those spans against a labelled expected handler per message — a fast-path tool, an
+`a2a_<agent>_` prefix, or `none` for a social/refusal turn. It runs as a FRESH
+user, because short-term memory is keyed per actor (`mem-<actor>`), not per runtime
+session, so a user who has chatted before carries that history into every new
+session. On 18 labelled messages, **cold** (the thread emptied before each, so each
+routes with no precedent): fast path 6/6, delegation 7/9, social/refusal 3/3, total
+**16/18**. The two misses are answered from the model instead of delegated: a
+documentation question about a device whose modes the capability list already
+enumerates (the prompt out-competes knowledge-QA), and a light "save this to my
+files" that an empty thread treats as an acknowledgement.
+
+**The in-context precedent effect, quantified.** Re-run with the same 18 messages
+in ONE accumulating session — the only difference being that the model now sees its
+own earlier turns — one case flips: "what devices do I have?" calls
+`discover_devices` cold, but once the session already holds a device list from an
+earlier turn the model answers from that and skips the tool (fast path 5/6). This
+is the measured form of a known trap: the model imitates how it handled the last
+similar request, which is why a routing re-test must use a fresh user — a re-test
+on a user who already went through the old behaviour reads the precedent, not the
+routing.
+
 #### Deploy path
 
 `python a2a-agent-registry/deploy.py` runs the `agentcore` CLI
