@@ -340,6 +340,7 @@ GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --em
 ./venv/bin/python scripts/measure-memory-use.py         # 记忆：模型拿到记忆后是否用上 / 是否声称"没有记忆"
 ./venv/bin/python scripts/measure-memory-strategies.py  # 记忆：同样的对话，内置策略与家庭画像各存了什么（约 10 分钟）
 ./venv/bin/python scripts/setup-memory-strategies.py --apply  # 记忆：收敛家庭画像自定义策略与它的执行角色
+./venv/bin/python scripts/probe-front-door.py --token-file .e2e/token-<用户>.json  # 前门：子 Agent 能否绕过 A2A 网关直连（同一 token 两条路径对比）
 ```
 
 已完成的优化：

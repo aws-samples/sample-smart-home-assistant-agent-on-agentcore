@@ -86,6 +86,18 @@ def _pass_through_fields(ac) -> list[str]:
     return [m for m in members if m not in NOT_PASSED_THROUGH]
 
 
+def _drop_read_only_network_fields(kwargs: dict) -> None:
+    """GetAgentRuntime returns `networkModeConfig.requireServiceS3Endpoint` on a VPC
+    runtime, and echoing it back is refused for any runtime created after
+    2026-06-11 ("cannot modify requireServiceS3Endpoint"), even unchanged. Omitted,
+    the runtime keeps its value. Measured 2026-10-03 on the user-files runtime."""
+    cfg = (kwargs.get("networkConfiguration") or {}).get("networkModeConfig")
+    if isinstance(cfg, dict) and "requireServiceS3Endpoint" in cfg:
+        kwargs["networkConfiguration"] = {
+            **kwargs["networkConfiguration"],
+            "networkModeConfig": {k: v for k, v in cfg.items() if k != "requireServiceS3Endpoint"}}
+
+
 def update_runtime(ac, runtime_id: str, *, authorizer: dict | None,
                    env_updates: dict[str, str] | None = None,
                    overrides: dict[str, Any] | None = None,
@@ -98,6 +110,7 @@ def update_runtime(ac, runtime_id: str, *, authorizer: dict | None,
     """
     info = info or wait_ready(ac, runtime_id)
     kwargs = {f: info[f] for f in _pass_through_fields(ac) if f in info}
+    _drop_read_only_network_fields(kwargs)
     env = dict(info.get("environmentVariables") or {})
     env.update(env_updates or {})
     kwargs["environmentVariables"] = env

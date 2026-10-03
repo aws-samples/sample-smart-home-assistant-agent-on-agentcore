@@ -776,6 +776,8 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 - 第一次委派如果 424:先看 mount target 是否 `available`、runtime SG 到 mount target SG 的 2049 是否放行。
 - **重新部署子 Agent 后,已登录用户还在跑旧版本。** 子 Agent 的 runtime session 就是编排器的 session,
   V2 平台把一个 session 固定在它开始时的版本上;测新代码要让用户重新登录(新 session id)。
+- UpdateAgentRuntime 报 `cannot modify requireServiceS3Endpoint`:2026-06-11 之后创建的 VPC runtime
+  不接受把 Get 返回的这个字段原样传回;`scripts/runtime_inbound.py` 的 `update_runtime` 已去掉它。
 - 子 Agent 打包成以目录名命名的 Python 包(`user-files` → `user_files/`),`shared/` 里同名的模块会被它遮住;
   `common/tests/test_files_agent_wiring.py` 会拦下这种命名。
 
