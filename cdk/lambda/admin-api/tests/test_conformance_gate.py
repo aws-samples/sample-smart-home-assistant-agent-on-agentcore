@@ -41,9 +41,15 @@ SKILL_GROUPS = ["a2a-third-party-agent.do_a_thing",
                 "a2a-third-party-agent.do_another"]
 
 
+EXCHANGE_CLIENT = "gw-exchange-client"
+
+
 def _authorizer(groups, discovery=DISCOVERY, audience=None, claims=True):
+    """The door a sub-agent is deployed with: the audience the A2A gateway mints
+    for, from the gateway's exchange client only."""
     jwt = {"discoveryUrl": discovery,
-           "allowedAudience": [CLIENT] if audience is None else audience}
+           "allowedAudience": ["smarthome-agents"] if audience is None else audience,
+           "allowedClients": [EXCHANGE_CLIENT]}
     if claims:
         jwt["customClaims"] = [{
             "inboundTokenClaimName": "cognito:groups",
@@ -91,6 +97,12 @@ def _review(idx, authorizer, *, force=False, decision="approve", card=CARD):
         "queryStringParameters": {"force": "true"} if force else {},
     }
     control = MagicMock()
+    control.get_oauth2_credential_provider.return_value = {
+        "credentialProviderArn": "arn:aws:bedrock-agentcore:us-west-2:123:token-vault/"
+                                 "default/oauth2credentialprovider/smarthome-obo-a2a-gateway",
+        "oauth2ProviderConfigOutput": {
+            "customOauth2ProviderConfig": {"clientId": EXCHANGE_CLIENT}}}
+    idx._a2a_exchange_cache.clear()
     if authorizer is UNREADABLE:
         control.get_agent_runtime.side_effect = RuntimeError("AccessDeniedException")
     else:

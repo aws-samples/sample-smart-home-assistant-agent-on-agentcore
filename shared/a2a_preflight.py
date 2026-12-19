@@ -48,8 +48,12 @@ _SEVERITY_ORDER = (BLOCK, RISK, NOTE)
 
 # The manifest major version this checker understands. A minor bump is additive by the
 # manifest's own contract, so only the major is compared. 2 added the wildcard skill
-# group, a rule for the CONTAINER; nothing this checker reads changed meaning.
-UNDERSTOOD_MAJOR = 2
+# group, a rule for the CONTAINER; nothing this checker reads changed meaning. 3 is
+# token exchange: where the manifest publishes `authorizer.allowedClients`, the door
+# is checked against the access token the A2A gateway mints (`check_authorizer`). 4
+# makes that the only door (the idToken shape and its rules are gone) and renames the
+# scheme a card declares.
+UNDERSTOOD_MAJOR = 4
 
 
 def _finding(code: str, severity: str, detail: str) -> dict:
@@ -280,6 +284,13 @@ def _check_declared_security(card: dict, manifest: dict) -> list[dict]:
                 "who follows this card will be refused at the door. The manifest "
                 f"publishes the current scheme as {expected_name!r} under "
                 "`card.securitySchemes`")
+        elif "endUserIdToken" in declared:
+            detail = (
+                "the card declares `endUserIdToken`, the end user's own id token. "
+                "That credential was retired: nothing behind the entry points admits "
+                "a token a sign-in returns, and a caller who follows this card is "
+                "refused at the door. The manifest publishes the current scheme as "
+                f"{expected_name!r} under `card.securitySchemes`")
         findings.append(_finding("card-security-mismatch", NOTE, detail))
     return findings
 
@@ -310,8 +321,13 @@ def _check_url(url: str, manifest: dict) -> list[dict]:
         return findings
 
     if "/runtimes/" in url and url.rstrip("/").endswith("/invocations"):
-        findings.append(_finding("url-direct-runtime", NOTE,
-                                 "registering your own runtime URL directly"))
+        findings.append(_finding(
+            "url-direct-runtime", NOTE,
+            "registering your own runtime URL directly. That is the way in: the "
+            "platform reads your authorizer through it and creates a gateway target "
+            "once the record is APPROVED. The orchestrator cannot call this URL, "
+            "though; point `url` at the gateway target (`gateway.targetUrlTemplate` "
+            "in the manifest) once the target exists"))
         return findings
 
     findings.append(_finding(
@@ -363,23 +379,32 @@ def check_authorizer(card: dict, authorizer: dict, manifest: dict) -> list[dict]
             f"discoveryUrl is {jwt.get('discoveryUrl')!r}, not the manifest's "
             f"{want_discovery!r} — every call is refused"))
 
-    # The single most common silent failure, so it gets its own finding rather than
-    # being folded into a missing-audience complaint.
-    if "allowedClients" in jwt and not jwt.get("allowedAudience"):
-        findings.append(_finding(
-            "uses-allowedClients", BLOCK,
-            "this sets `allowedClients`, which validates `client_id` — a claim only an "
-            "ACCESS token carries. A Cognito idToken puts the app client in `aud`, so "
-            "every fully granted user is refused with \"Claim 'client_id' value "
-            "mismatch with configuration\". Use `allowedAudience`"))
-    elif want_audience:
+    # The bearer is an access token the A2A gateway minted for sub-agents, so the door
+    # is its audience AND the gateway's client. Both are required of the manifest: a
+    # manifest without the client describes a door anyone who can exchange a token
+    # walks through, and a pass against it would mean nothing.
+    want_clients = list(_require(manifest, "authorizer.allowedClients", findings) or [])
+    if want_clients:
         have = list(jwt.get("allowedAudience") or [])
-        missing = [a for a in want_audience if a not in have]
+        have_clients = list(jwt.get("allowedClients") or [])
+        missing = [a for a in (want_audience or []) if a not in have]
         if missing:
             findings.append(_finding(
                 "wrong-audience", BLOCK,
-                f"allowedAudience {have} does not include {missing} — an idToken from "
-                "this deployment's pool is refused"))
+                f"allowedAudience {have} does not include {missing}, the audience of "
+                "the token the A2A gateway mints for sub-agents; every delegation is "
+                "refused"))
+        if have_clients and not any(c in have_clients for c in want_clients):
+            findings.append(_finding(
+                "wrong-client", BLOCK,
+                f"allowedClients {have_clients} does not include the A2A gateway's "
+                f"exchange client {want_clients}; every delegation is refused"))
+        elif not have_clients and not missing:
+            findings.append(_finding(
+                "front-door-open", BLOCK,
+                "allowedClients is not set, so a token for this audience minted by any "
+                "exchange client of the deployment is accepted and the agent can be "
+                f"called around the A2A gateway. Set allowedClients to {want_clients}"))
 
     claims = list(jwt.get("customClaims") or [])
     if not claims:

@@ -159,7 +159,7 @@ const zh: Record<string, string> = {
   'clock.skipHour': '+1 小时',
   'clock.skip6Hours': '+6 小时',
   'clock.reset': '重置',
-  'clock.note': '仅加速模拟器自身的时间 —— 阈值场景所读的传感器曲线,以及这个时钟。定时场景仍按 AWS 的真实时间触发。',
+  'clock.note': '仅加速模拟器自身的时间 —— 阈值场景所读的传感器曲线,以及这个时钟。它不会触发任何场景:已保存的场景不会自动执行。',
   'media.title': '屏幕与音箱',
   'media.desc': '场景同步背光的信号源。四个色块是屏幕四边,顺序与背光分区一致。',
   'media.off': '关闭',

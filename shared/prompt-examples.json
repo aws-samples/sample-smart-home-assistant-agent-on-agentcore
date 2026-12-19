@@ -207,8 +207,8 @@
           "zh": "把客厅灯光跟音乐同步起来。",
           "en": "Sync the living room lights to the music.",
           "tier": "light",
-          "noteZh": "实时执行，不是定时 — 这是区分场景联动与定时自动化的关键轴",
-          "noteEn": "Live, not scheduled: this is the axis that separates the two scene agents"
+          "noteZh": "实时执行，不是保存 — 这是区分两个场景 Agent 的关键轴",
+          "noteEn": "Live, not saved: this is the axis that separates the two scene agents"
         },
         {
           "zh": "我要开始看电影了，把气氛调好。",
@@ -233,8 +233,8 @@
     },
     {
       "id": "automation",
-      "titleZh": "定时自动化",
-      "titleEn": "Scheduled automation",
+      "titleZh": "保存场景",
+      "titleEn": "Saved scenes",
       "covers": [
         "task-management.compose_scenario",
         "task-management.manage_scenario",
@@ -245,15 +245,15 @@
           "zh": "每天晚上 8 点让灯跟着音乐动。",
           "en": "Every night at 8, make the lights follow the music.",
           "tier": "light",
-          "noteZh": "存成场景 — 同一句话去掉时间就是实时执行",
-          "noteEn": "Stored as a scene: the same sentence without a time is live"
+          "noteZh": "存成场景定义，不会自动执行 — 同一句话去掉时间就是实时执行",
+          "noteEn": "Stored as a scene definition, not run automatically: the same sentence without a time is live"
         },
         {
-          "zh": "日落时自动把客厅灯打开。",
-          "en": "Turn the living room lights on at sunset.",
+          "zh": "日落时把客厅灯打开，存成一个场景。",
+          "en": "Turn the living room lights on at sunset, saved as a scene.",
           "tier": "light",
-          "noteZh": "日照触发 — 按经纬度每天重算，固定 UTC 调度",
-          "noteEn": "Solar trigger: recomputed nightly from lat/long, pinned to UTC"
+          "noteZh": "日照触发条件 — 只保存定义，不需要位置信息，也不会自动执行",
+          "noteEn": "Solar trigger: stored as a definition, needs no location, not run automatically"
         },
         {
           "zh": "日出前半小时把风扇关掉。",
@@ -266,6 +266,13 @@
           "zh": "我保存了哪些场景？",
           "en": "What scenes do I have saved?",
           "tier": "light"
+        },
+        {
+          "zh": "现在运行「晚安模式」。",
+          "en": "Run my \"good night\" scene now.",
+          "tier": "light",
+          "noteZh": "已保存的场景只有这样才会执行：按名字要求运行",
+          "noteEn": "The only way a saved scene runs: asking for it by name"
         },
         {
           "zh": "把「晚安模式」停用。",

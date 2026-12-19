@@ -1,10 +1,17 @@
 """Scene definitions, their triggers, and validation — shared, pure logic.
 
 A "scenario" is a trigger plus a list of device actions: *when this happens, put
-these devices in these states*. The A2A task-management agent writes them, the
-scheduler Lambda reads them, and the Admin Console will display them. All three
-need the same notion of what a valid scenario is, so it lives here rather than in
-whichever of them was written first.
+these devices in these states*. The A2A task-management agent writes them and
+the Admin Console lists, exports and imports them. Both need the same notion of
+what a valid scenario is, so it lives here rather than in whichever of them was
+written first.
+
+A stored scenario is a DEFINITION. Nothing evaluates its trigger: the Lambda
+that ran scenes on a schedule was removed (docs/architecture-and-design.md
+§9.17), because running one for a user who is not there meant keeping that
+user's refresh token at rest. The trigger is still validated and stored, so the
+definition says what the user meant; the actions run when the user asks for the
+scene in a chat (`pending_actions`).
 
 Two things this module deliberately does NOT do:
 
@@ -47,23 +54,19 @@ SCENE_SENSOR = "sensor"
 # DynamoDB. The predecessor design left this out because its sensors were a
 # random-number generator, which is the only reason it was ever "unsupported".
 #
-# `solar` fires at sunrise or sunset, so its clock time changes every day and
-# depends on where the user is. It therefore has no cron of its own here —
-# `cron_for` returns "" and the runner's daily `mode="solar"` pass computes
-# tomorrow's time and updates the schedule. See shared/solar.py.
+# `solar` means sunrise or sunset, a clock time that changes every day and
+# depends on where the user is.
 #
-# `manual` never fires by itself. It is a one-tap command: stored actions with a
-# name, run when the user asks for it by name. Both of the automatic execution
-# paths ignore it, which is the reason it is a trigger type rather than a second
-# table — `cron_for` gives it no schedule and the sweep does not collect it.
+# `manual` is a one-tap command: stored actions with a name, run when the user
+# asks for it by name. It is a trigger type rather than a second table so one
+# row shape covers every scene. With no scheduled execution left, it is also the
+# only type whose description is literally what happens.
 SCENE_SOLAR = "solar"
 SCENE_MANUAL = "manual"
 SCENE_TYPES = (SCENE_TIME, SCENE_DEVICE_STATE, SCENE_SENSOR, SCENE_SOLAR,
                SCENE_MANUAL)
 
-# What a solar trigger's `subject` may be. Mirrors solar.EVENTS; duplicated rather
-# than imported because this module is copied into containers that do not all
-# carry solar.py, and an ImportError here would break every trigger type.
+# What a solar trigger's `subject` may be.
 SOLAR_EVENTS = ("sunrise", "sunset")
 # How far a solar trigger may be shifted, in minutes. Bounded so an offset cannot
 # quietly turn "at sunset" into a different day; ±4 hours covers "an hour before
@@ -88,9 +91,8 @@ SOURCE_LEGACY_AGENT = "scene-orchestration-agent"
 KNOWN_SOURCES = (SOURCE_AGENT, SOURCE_LEGACY_AGENT)
 
 # 24-hour clock. Deliberately strict: "11pm" and "23:00:00" both parse as a time
-# to a human and neither is what EventBridge Scheduler accepts, so the agent is
-# made to normalise before the row is written rather than at trigger time, when
-# there is no one to ask.
+# to a human and neither is one canonical form, so the agent is made to normalise
+# before the row is written, while the user is still there to ask.
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 STRATEGY_PREFIX = "strategy#"
@@ -172,7 +174,7 @@ def validate_trigger(trigger: dict,
     """Normalise a trigger and report which fields were inferred.
 
     Returns `(trigger, auto_inferred)`. `auto_inferred` names the fields this
-    function filled in, and is surfaced to the user: a scene that fires at a time
+    function filled in, and is surfaced to the user: a scene stored with a time
     the user never stated is worse than one that refuses to save, so an inference
     is always reported rather than applied silently.
 
@@ -314,7 +316,7 @@ def validate_trigger(trigger: dict,
             raise ScenarioError(
                 f"a sensor trigger needs calculationType 'above' or 'below' — "
                 f"there is no sensible default for a threshold, and guessing one "
-                f"would build a scene that fires at the wrong times")
+                f"would store the opposite of what the user meant")
         if calc not in (CALC_ABOVE, CALC_BELOW):
             raise ScenarioError(
                 f"a sensor trigger supports 'above' or 'below'; got {calc!r}")
@@ -497,130 +499,13 @@ def pending_actions(item: dict) -> list[dict]:
     The task-management agent never controls a device. It returns these and
     the orchestrator calls `control_device` once per entry, carrying the user's
     identity, so every command is authorised by Cedar exactly as a hand-typed one
-    is. Giving the sub-agent IoT permissions instead would have made scheduled and
-    scene-driven commands the one path the Admin Console could not govern.
+    is. Giving the sub-agent IoT permissions instead would have made scene-driven
+    commands the one path the Admin Console could not govern.
+
+    This is the only way a scene's actions run: on request, in a live chat.
     """
     return [{"deviceId": a["deviceId"], "command": a["command"]}
             for a in (item.get("deviceActions") or [])]
-
-
-def cron_for(trigger: dict) -> str:
-    """The EventBridge Scheduler expression for a time trigger, or "".
-
-    Only a `time` trigger gets a cron from THIS function. The other four are each
-    "" for a different reason, and the reasons matter to any caller that reconciles
-    schedules:
-
-      - `device_state` / `sensor` have no clock to fire on. They are evaluated
-        against the current reading by the runner's recurring sweep, which is one
-        shared schedule rather than one per scene.
-      - `solar` has a clock time, but a different one every day and one that
-        depends on the user's coordinates. Its schedule exists and is (re)computed
-        by the runner's daily `mode="solar"` pass via `solar_cron_for`. A
-        reconciler must therefore NOT treat a solar scene's schedule as an orphan
-        just because this function returned "" — see
-        cdk/lambda/admin-api/scenario_schedules.py, where deleting them would have
-        wiped each night's recompute on the next scene save.
-      - `manual` never fires on its own. No schedule is correct.
-
-    `cron(m H * * ? *)`, not `rate(...)`: Scheduler's cron requires six fields with
-    `?` in either day-of-month or day-of-week, and a five-field Unix expression is
-    rejected. The minute and hour come from a `conditionValue` that TIME_RE has
-    already proven is 24-hour HH:MM, so there is nothing to parse defensively here.
-    """
-    if trigger.get("sceneType") != SCENE_TIME:
-        return ""
-    hour, minute = trigger["conditionValue"].split(":")
-    return f"cron({int(minute)} {int(hour)} * * ? *)"
-
-
-def wants_schedule(trigger: dict) -> bool:
-    """Whether this trigger owns a schedule of its own, whoever computes it.
-
-    The distinction `cron_for` cannot express: a solar scene HAS a schedule but
-    this module cannot name its expression, because that needs the user's
-    coordinates and today's date. A reconciler asks this question, not
-    `bool(cron_for(...))` — the latter reports False for solar and the schedule
-    then looks like an orphan to delete.
-    """
-    return trigger.get("sceneType") in (SCENE_TIME, SCENE_SOLAR)
-
-
-def solar_offset_minutes(trigger: dict) -> int:
-    """A solar trigger's offset in whole minutes; 0 when absent or unreadable."""
-    try:
-        return int(trigger.get("conditionValue") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-# Schedule names are `scn-<user hash>-<scenario id>`. The user id is hashed
-# because a Cognito sub is 36 characters against Scheduler's 64-character limit,
-# and because a schedule name is not the place to publish an identifier.
-# Deterministic, so the same scene always maps to the same schedule and a re-save
-# updates rather than duplicating.
-#
-# Here rather than in the admin Lambda because TWO processes now derive it: the
-# admin API reconciles on save, and the runner recomputes solar times nightly. Two
-# copies of this function would each create a schedule the other treats as an
-# orphan, and they would delete each other's work on alternate runs.
-SCHEDULE_NAME_PREFIX = "scn-"
-
-
-def schedule_name(user_id: str, scenario_id: str) -> str:
-    import hashlib
-
-    user_tag = hashlib.sha256((user_id or "").encode()).hexdigest()[:12]
-    # Scheduler accepts [0-9a-zA-Z-_.]; a scenario id is already a slug.
-    safe = "".join(c if c.isalnum() or c in "-_." else "-" for c in scenario_id)
-    return f"{SCHEDULE_NAME_PREFIX}{user_tag}-{safe}"[:64]
-
-
-def should_fire(trigger: dict, reading) -> bool:
-    """Whether a non-time trigger is satisfied by the latest reading.
-
-    `reading` is the device's current state value or the sensor's latest sample;
-    None means "no data", which is never a reason to fire — a scene that runs
-    because a sensor went quiet is worse than one that does not run.
-
-    Edge detection is deliberately NOT done here. This answers "is the condition
-    true now", and the caller decides whether that is a new event, because only
-    the caller knows what it saw last time.
-    """
-    if reading is None:
-        return False
-    calc = trigger.get("calculationType")
-    expected = trigger.get("conditionValue")
-
-    if calc == CALC_CHANGE:
-        # Any reading at all satisfies "changed"; the caller compares against the
-        # value it recorded on the previous sweep.
-        return True
-
-    if calc in (CALC_ABOVE, CALC_BELOW):
-        try:
-            left, right = float(reading), float(expected)
-        except (TypeError, ValueError):
-            return False
-        return left > right if calc == CALC_ABOVE else left < right
-
-    if calc == CALC_EQUAL:
-        # A device state compared as a string, so "on"/True/"true" all match. The
-        # simulator reports booleans and a user says "on"; treating those as
-        # different values would make the trigger silently never fire.
-        return _as_state(reading) == _as_state(expected)
-    return False
-
-
-def _as_state(value) -> str:
-    if isinstance(value, bool):
-        return "on" if value else "off"
-    text = str(value).strip().lower()
-    if text in ("true", "1", "on", "yes"):
-        return "on"
-    if text in ("false", "0", "off", "no"):
-        return "off"
-    return text
 
 
 def summarise(item: dict) -> dict:

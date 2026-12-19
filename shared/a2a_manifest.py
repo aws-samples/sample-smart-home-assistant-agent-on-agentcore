@@ -51,7 +51,21 @@ import brands
 # container that reads only per-skill groups refuses exactly those callers, so this
 # is a changed rule, not an added field. `shared/a2a_preflight.UNDERSTOOD_MAJOR`
 # moves with it.
-MANIFEST_VERSION = "2.0"
+#
+# 3.0 (2026-12-17): token exchange. Where the deployment uses it, the bearer a
+# sub-agent receives is no longer the end user's idToken but an ACCESS token the A2A
+# gateway obtained on that user's behalf (`authorizer.tokenUse`), and the door also
+# pins who minted it (`authorizer.allowedClients`). A container that insists on
+# `token_use == "id"` refuses every delegation, so this is a changed rule.
+#
+# 4.0 (2026-12-18): token exchange is the only shape. 3.0 published either an idToken
+# door or an exchange door, depending on what the deployment's gateway targets were
+# doing; nothing behind the entry points accepts a browser-held token any more, so
+# `authorizer.tokenUse` is always `access`, `authorizer.allowedClients` is always
+# present, and the scheme a card declares was renamed from `endUserIdToken` to
+# `SECURITY_SCHEME_NAME`: a card copied from a 3.0 manifest now declares a
+# credential no door admits.
+MANIFEST_VERSION = "4.0"
 
 # The placeholder a template's `{cardName}` / `{skillId}` stand in for. Chosen to be
 # obviously fake AND group-name safe, so it survives `authorizer_for` unharmed.
@@ -80,10 +94,11 @@ def _templated(value: str) -> str:
 
 
 # The key an AgentCard's `securitySchemes` map uses for this deployment's credential.
-# Named for what it IS rather than for the protocol it rides on: `oauth2` was the old
-# key and it described a client_credentials flow that no longer exists here, which is
-# exactly the confusion this name avoids.
-SECURITY_SCHEME_NAME = "endUserIdToken"
+# Named for what it IS rather than for the protocol it rides on. `oauth2` was the first
+# key and described a client_credentials flow; `endUserIdToken` was the second and
+# described the user's sign-in token being forwarded. Neither exists here any more,
+# and a name that keeps saying so is the confusion this one avoids.
+SECURITY_SCHEME_NAME = "exchangedUserAccessToken"
 
 
 def card_security(*, discovery_url: str, door_group: str) -> tuple[dict, list]:
@@ -100,6 +115,11 @@ def card_security(*, discovery_url: str, door_group: str) -> tuple[dict, list]:
     it is the same discovery URL the Runtime authorizer validates against, so a token
     from anywhere else is refused at the door.
 
+    The description says what KIND of token, because the issuer alone no longer
+    settles it: the same pool issues the idToken and access token a browser holds,
+    and both are refused. What is admitted is an access token the deployment obtained
+    for the user by token exchange, which no sign-in returns.
+
     `security` carries an EMPTY scope list on purpose. Authorization here is not a
     scope: it is the `cognito:groups` claim, and A2A has no field for "the caller must
     hold group X". Putting the group in a scopes array would make it look like
@@ -112,33 +132,43 @@ def card_security(*, discovery_url: str, door_group: str) -> tuple[dict, list]:
             "type": "openIdConnect",
             "openIdConnectUrl": discovery_url,
             "description": (
-                "Send the END USER's own OIDC id token as "
-                "`Authorization: Bearer <token>`. There is no machine-to-machine "
-                "credential and no second header. Authorization is the "
-                f"`{conf.CLAIM_NAME}` claim on that same token: the caller must hold "
-                f"`{door_group}`, which a platform administrator grants. A token from "
-                "any other issuer is refused before your container is reached."),
+                "Send, as `Authorization: Bearer <token>`, an OAuth 2.0 access token "
+                "this deployment issued ON BEHALF OF the end user by token exchange "
+                "(RFC 8693). It names that user in `sub` and carries the user's "
+                f"`{conf.CLAIM_NAME}` claim. Authorization is that claim: the user "
+                f"must hold `{door_group}`, which a platform administrator grants. "
+                "The token a sign-in returns (the user's own id token or access "
+                "token) is refused, and so is a token from any other issuer or for "
+                "any other audience. Only this deployment's orchestrator and A2A "
+                "gateway can obtain such a token; there is no machine-to-machine "
+                "credential and no second header."),
         }},
         [{SECURITY_SCHEME_NAME: []}],
     )
 
 
-def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: str,
-          discovery_url: str, gateway_url: str = "",
+def build(*, region: str, registry_id: str, user_pool_id: str,
+          discovery_url: str, exchange: dict, gateway_url: str = "",
           grant_grace_seconds: int = registry_ns.DEFAULT_GRANT_GRACE_SECONDS) -> dict:
     """The manifest, as a JSON-serialisable dict.
 
-    `gateway_url` is optional and omitted when empty: routing through the A2A gateway
-    is opt-in, and publishing a blank field would read like a broken deployment rather
-    than an unused option.
+    `exchange` is `{"audience": ..., "client": ...}` (as `a2a_conformance.check`
+    takes it): the audience of the token the A2A gateway mints for sub-agents and the
+    gateway's exchange client. Both are REQUIRED and a missing one raises
+    `ValueError`. They are the door, and a manifest published with a hole there has
+    a third party configure an authorizer that either admits nobody or admits
+    anyone who can exchange a token.
+
+    `gateway_url` is optional and omitted when empty: publishing a blank field would
+    read like a broken deployment rather than an unused option.
     """
+    conf.require_exchange(exchange, need_client=True)
     placeholder_card = {
         "name": _PLACEHOLDER_CARD,
         "skills": [{"id": _PLACEHOLDER_SKILL}],
     }
     # Straight from the generator the console's conformance check compares against.
-    authorizer_template = conf.authorizer_for(
-        placeholder_card, discovery_url, app_client_id)
+    authorizer_template = conf.authorizer_for(placeholder_card, discovery_url, exchange)
     door_group = a2a_groups.agent_group_name(_PLACEHOLDER_CARD)
     skill_group = a2a_groups.group_name(_PLACEHOLDER_CARD, _PLACEHOLDER_SKILL)
     wildcard_group = a2a_groups.group_name(_PLACEHOLDER_CARD, a2a_groups.WILDCARD)
@@ -159,13 +189,26 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
         "authorizer": {
             "type": "customJWTAuthorizer",
             "discoveryUrl": discovery_url,
-            # Named explicitly because the wrong one of these is the single most
-            # common silent failure: `allowedClients` validates `client_id`, which
-            # only an ACCESS token carries, while a Cognito idToken puts the app
-            # client in `aud`. A fully granted user is then refused with a message
-            # about client_id.
+            # Named explicitly because the two fields validate different claims and
+            # are easy to swap: `allowedAudience` is checked against `aud` and
+            # `allowedClients` against `client_id`. Here the audience is a resource
+            # server identifier, not an app client id.
             "audienceField": "allowedAudience",
-            "allowedAudience": conf._client_ids(app_client_id),
+            "allowedAudience": authorizer_template["allowedAudience"],
+            # Which token arrives, so a container knows what to verify: always an
+            # ACCESS token the A2A gateway exchanged for on the end user's behalf
+            # (RFC 8693). `aud` is the audience above, `client_id` is the gateway's
+            # exchange client, and `sub`, `email`, the brand claim and
+            # cognito:groups are the user's. The user's own idToken never reaches a
+            # sub-agent; a container that still accepts one has a second door.
+            "tokenUse": "access",
+            "allowedClients": authorizer_template["allowedClients"],
+            "allowedClientsNote": (
+                "Set BOTH. The audience says the token was minted for sub-agents; "
+                "the client says the A2A gateway minted it. Any workload of this "
+                "deployment that can exchange tokens can ask for this audience, so "
+                "the audience alone leaves your agent callable around the gateway, "
+                "past its policies and its audit trail."),
             "claimName": conf.CLAIM_NAME,
             "claimValueType": conf.CLAIM_VALUE_TYPE,
             "claimMatchOperator": conf.CLAIM_OPERATOR,
@@ -254,9 +297,10 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
                 "wrong one does not lock it: it strands every caller who believes "
                 "you. Keep it true."),
             "urlNote": (
-                "Your Runtime's invocations URL, or a gateway target URL. This is what "
-                "the conformance check resolves back to a runtime to read its "
-                "authorizer."),
+                "A gateway target URL once a target exists (see `gateway`), your "
+                "Runtime's invocations URL until then. Either way it is what the "
+                "conformance check resolves back to a runtime to read its "
+                "authorizer; only the gateway form is callable by the orchestrator."),
             "rejectionNote": (
                 "An incomplete card is rejected as 'does not match any supported "
                 "version', which sounds like a version problem and is a completeness "
@@ -268,9 +312,11 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
             "protocol": "A2A",
             "method": "message/send",
             "authorization": (
-                "Bearer <the END USER's own Cognito idToken>. There is no m2m token "
+                "Bearer <an access token the A2A gateway exchanged for on the END "
+                "USER's behalf>. It names the user (`sub`, `email`), lives five "
+                "minutes and is accepted by no other audience. There is no m2m token "
                 "and no second header; the grant is the cognito:groups claim on that "
-                "token."),
+                "token. The user's own idToken is never forwarded."),
             "brandClaim": brands.CLAIM,
             "brandClaimNote": (
                 "The END USER's brand id, on the same verified token. The platform "
@@ -333,15 +379,21 @@ def build(*, region: str, registry_id: str, user_pool_id: str, app_client_id: st
     if gateway_url:
         manifest["gateway"] = {
             "url": gateway_url,
-            "optional": True,
+            # False since 4.0. The orchestrator's token is minted for THIS gateway,
+            # and only the gateway can mint the token a sub-agent's door admits, so
+            # a card whose `url` names a runtime is registered and not callable.
+            "optional": False,
             "targetUrlTemplate": f"{gateway_url.rstrip('/')}/{{targetName}}",
             "targetNameTemplate": "{cardName}",
             "note": (
-                "Optional. Registering your own runtime URL works and is fully "
-                "supported; it just sits outside this deployment's central A2A egress "
-                "point, per-target audit and Cedar kill switch. A target is created "
-                "for an APPROVED record automatically — point your card's `url` at "
-                "targetUrlTemplate to route through it."),
+                "Required for delegation. The orchestrator calls your card's `url` "
+                "with a token minted for this gateway, and the gateway exchanges it "
+                "for the one your runtime admits; a runtime URL in the card is "
+                "refused at your own door. Register with your runtime URL first so "
+                "the platform can read your authorizer and create a target for it "
+                "(automatic once the record is APPROVED), then point `url` at "
+                "targetUrlTemplate. The gateway is also this deployment's central "
+                "A2A egress point, per-target audit and Cedar kill switch."),
         }
 
     return manifest

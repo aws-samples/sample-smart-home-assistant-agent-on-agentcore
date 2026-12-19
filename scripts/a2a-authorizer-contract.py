@@ -44,28 +44,42 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "shared"))
+sys.path.insert(0, str(REPO / "scripts"))
 
 import a2a_conformance as conf  # noqa: E402
 import agent_registry as registry_ns  # noqa: E402
+import token_exchange  # noqa: E402
 
 REGION = "us-west-2"
 
 
-def _deployment_identity() -> tuple[str, list]:
-    """(discoveryUrl, appClientId) for this deployment, from cdk-outputs.json.
+def _discovery_url() -> str:
+    """This deployment's OIDC discovery URL, from cdk-outputs.json.
 
     Read rather than passed in: an author copying a wrong pool id produces exactly
-    the silent 401 this script exists to prevent.
+    the silent 401 this script exists to prevent. No app client is read: none of
+    them belongs in a sub-agent's door.
     """
     outputs = json.loads((REPO / "cdk-outputs.json").read_text())
-    stack = next(iter(outputs.values()))
-    pool = stack["UserPoolId"]
-    # Every brand's app client, not only the platform one: an idToken names the
-    # client that issued it in `aud`, and each brand signs in through its own.
-    clients = [stack["UserPoolClientId"]] + [
-        v for k, v in sorted(stack.items()) if k.startswith("BrandAppClientId") and v]
+    pool = next(iter(outputs.values()))["UserPoolId"]
     return (f"https://cognito-idp.{REGION}.amazonaws.com/{pool}"
-            "/.well-known/openid-configuration"), clients
+            "/.well-known/openid-configuration")
+
+
+def _exchange() -> dict:
+    """`{audience, client}` of this deployment's token exchange.
+
+    The door is the one for the access token the A2A gateway mints: the sub-agents'
+    audience, from the gateway's exchange client only. There is no other contract
+    to print: a sub-agent that accepted the user's own idToken could be called
+    around the gateway, and the orchestrator never sends one.
+    """
+    stack = next(iter(json.loads((REPO / "cdk-outputs.json").read_text()).values()))
+    try:
+        settings = token_exchange.settings(stack)
+    except token_exchange.NotProvisioned as exc:
+        sys.exit(str(exc))
+    return {"audience": settings.aud_agents, "client": settings.gateway_client}
 
 
 def _card_from_record(record_id: str) -> dict:
@@ -89,7 +103,7 @@ def main(argv=None) -> int:
 
     card = (json.loads(Path(args.card).read_text(encoding="utf-8"))
             if args.card else _card_from_record(args.record_id))
-    discovery_url, app_client = _deployment_identity()
+    discovery_url = _discovery_url()
 
     door, findings = conf.expected_groups(card)
     grantable, _ = conf.grantable_groups(card)
@@ -98,7 +112,8 @@ def main(argv=None) -> int:
     if not door:
         return 1
 
-    authorizer = conf.authorizer_for(card, discovery_url, app_client)
+    exchange = _exchange()
+    authorizer = conf.authorizer_for(card, discovery_url, exchange)
     payload = {"customJWTAuthorizer": authorizer}
 
     print(f"# agent      : {card.get('name')}")
@@ -118,6 +133,12 @@ def main(argv=None) -> int:
     print("#")
     print("# Renaming the card DOES change the door group — that is a new agent to")
     print("# every enforcement point, and existing grants will not follow it.")
+    print("#")
+    print("# TOKEN — what reaches you is an ACCESS token the A2A gateway obtained on")
+    print("#   the end user's behalf (token exchange), never the user's idToken:")
+    print(f"#   aud {exchange['audience']!r}, client_id {exchange['client']!r}.")
+    print("#   Set BOTH allowedAudience and allowedClients as below; the audience")
+    print("#   alone leaves the agent callable around the gateway.")
     print()
 
     if args.format == "json":

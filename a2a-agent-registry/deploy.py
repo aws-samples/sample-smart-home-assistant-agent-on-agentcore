@@ -7,15 +7,17 @@ image build server-side). Idempotent; re-running only touches what changed.
 Steps:
   1. LOAD — read cdk-outputs.json, agentcore-state.json, deployed-state.json
   2. RENDER (per-agent) — materialize ``.agentcore-project/<name>/``
-  3. AGENTCORE DEPLOY (per-agent) — agentcore create + deploy -y, then the
-     inbound authorizer: the END USER's idToken, gated on `cognito:groups`
+  3. AGENTCORE DEPLOY (per-agent) — agentcore deploy (CLI 1.7+), then the
+     inbound authorizer: the token the A2A gateway derived for the END USER
+     (never the user's idToken), gated on `cognito:groups`
   4. WORKLOAD IDENTITY (per-agent)
   5. REGISTRY (per-agent) — create/update + submit-for-approval
   6. PERSIST (global merge) — rewrite deployed-state.json keeping other agents
   7. PATCH TEXT AGENT (global) — set REGISTRY_ID on the orchestrator runtime
 
-No Cognito client, secret or service token is created: the orchestrator forwards
-the user's own idToken and the grant is a claim on it.
+No Cognito client, secret or service token is created here: the token on every
+hop is exchanged for the signed-in user (scripts/token_exchange.py; the exchange
+clients are in the CDK stack) and the grant is a claim on it.
 
 CLI:
   python deploy.py                           # all agents, all steps
@@ -56,6 +58,12 @@ AC_PROJECT_DIR = HERE / ".agentcore-project"
 # to be copy-pasted into all four, which meant a roster edit that missed a copy
 # failed at a different stage depending on which script ran.
 sys.path.insert(0, str(HERE))
+# Token exchange: the settings and shapes every writer shares (scripts/token_exchange.py)
+# and the AWS calls for them (scripts/exchange_ops.py).
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+import agentcore_project  # noqa: E402
+import exchange_ops  # noqa: E402
+import token_exchange  # noqa: E402
 from common.agents import (  # noqa: E402
     AGENT_LONG_NAMES,
     AGENT_NAMES,
@@ -96,15 +104,16 @@ PLATFORM_VERSION = "V2"
 # Helpers
 # ------------------------------------------------------------------
 
-def _all_client_ids(cdk_out: dict) -> list:
-    """The platform app client plus every brand's (`BrandAppClientId*` outputs)."""
-    ids = [cdk_out.get("UserPoolClientId", "")]
-    ids += [v for k, v in sorted(cdk_out.items()) if k.startswith("BrandAppClientId") and v]
-    return [i for i in dict.fromkeys(ids) if i]
-
-
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _exchange_settings(cdk_out: dict):
+    """Token exchange settings, or exit: a sub-agent has no other way to be called."""
+    try:
+        return token_exchange.settings(cdk_out)
+    except token_exchange.NotProvisioned as exc:
+        sys.exit(str(exc))
 
 
 def run(cmd: str, cwd: str | Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -144,13 +153,11 @@ def load_state() -> dict[str, Any]:
     return {
         "region": region,
         "user_pool_id": cdk_out["UserPoolId"],
-        # The chatbot's app client — the `aud` of the user idTokens that get
-        # forwarded on an A2A hop, and so the authorizer's `allowedAudience`.
-        "user_pool_client_id": cdk_out.get("UserPoolClientId", ""),
-        # Every brand signs in through its own app client of the pool, so the
-        # authorizer and the in-container check accept all of them
-        # (`BrandAppClientId*` outputs; scripts/runtime_inbound.py).
-        "user_pool_client_ids": _all_client_ids(cdk_out),
+        # Token exchange settings (scripts/token_exchange.settings): the audience a
+        # sub-agent's door accepts and the one exchange client it accepts it from.
+        # No app client appears anywhere in a sub-agent's config: the user's own
+        # idToken does not open its door and is not verified in its container.
+        "exchange": _exchange_settings(cdk_out),
         "cognito_domain": cdk_out["CognitoDomain"],
         "registry_id": agentcore_out.get("registryId", ""),
         "text_agent_runtime_id": agentcore_out.get("runtimeId", ""),
@@ -340,36 +347,26 @@ def _module_name(agent: str) -> str:
 def render_agent_project(agent: str, state: dict[str, Any]) -> Path:
     """Materialize one agentcore-CLI project for a sample agent.
 
-    The CLI lays out ``<slug>/app/<slug>/`` as the code root. We wipe its
-    stub, copy ``common/`` and ``<agent>/`` flat into that dir (so the generated
-    ``main.py`` can ``from common.server import ...``), then seed
-    ``aws-targets.json`` for non-interactive deploy.
+    The CLI project (``<slug>/agentcore/``: agentcore.json, the CDK app, the
+    record of what is deployed) is KEPT from one deploy to the next and created
+    only when it is missing. It used to be deleted and recreated every time, which
+    CLI 0.x allowed because a project's resource names followed from its name
+    alone; a CLI 1.x project recreated over a stack that CLI 0.x made would
+    replace the runtime (scripts/agentcore_project.py).
+
+    The code root ``<slug>/app/<slug>/`` is rebuilt every time: ``common/`` and
+    ``<agent>/`` are copied flat into it (so the generated ``main.py`` can
+    ``from common.server import ...``).
     """
     slug = AGENT_SHORT_SLUG[agent]
-    AC_PROJECT_DIR.mkdir(exist_ok=True)
-    project_dir = AC_PROJECT_DIR / slug
-
-    # Clean previous artifacts for a deterministic render.
-    if project_dir.exists():
-        shutil.rmtree(project_dir)
-
-    # agentcore CLI 0.26.0 stopped accepting a bare `--defaults` for a
-    # non-interactive create: it now wants the framework / model-provider /
-    # memory choices spelled out ("Use --no-agent for project-only, or provide
-    # all: --framework, --model-provider, --memory"). Pass them explicitly rather
-    # than relying on a default set that has already changed once. The stub the
-    # CLI generates is deleted below regardless — only the project scaffolding
-    # (agentcore/ dir, CDK app) is kept.
-    log(f"  [{agent}] agentcore create --name {slug} --protocol A2A ...")
-    run(
-        f"agentcore create --name {slug} --protocol A2A --defaults "
-        f"--framework Strands --model-provider Bedrock --memory none "
-        f"--build CodeZip --language Python",
-        cwd=AC_PROJECT_DIR,
-    )
+    log(f"  [{agent}] CLI project {slug} ...")
+    project_dir = agentcore_project.ensure_runtime_project(
+        AC_PROJECT_DIR, slug, protocol="A2A", region=state["region"])
 
     code_root = project_dir / "app" / slug
-    # Clear stub sources (keep pyproject.toml / README — we rewrite them below)
+    code_root.mkdir(parents=True, exist_ok=True)
+    # Clear the previous render (or the docs `agentcore add runtime` leaves) for a
+    # deterministic one; main.py, pyproject.toml and README are written below.
     for child in code_root.iterdir():
         if child.is_dir():
             shutil.rmtree(child)
@@ -455,7 +452,7 @@ def render_agent_project(agent: str, state: dict[str, Any]) -> Path:
         "    \"uvicorn[standard] >= 0.27\",\n"
         "    \"httpx >= 0.28\",\n"
         "    \"botocore[crt] >= 1.35.0\",\n"
-        # Verifying the forwarded user idToken (common/user_identity.py) needs a
+        # Verifying the token derived for the user (common/user_identity.py) needs a
         # JWT library, and calling the Gateway as that user needs an MCP client.
         # Omit either and the container ImportErrors at startup.
         "    \"python-jose[cryptography] >= 3.3.0\",\n"
@@ -487,19 +484,15 @@ def patch_agentcore_json(agent: str, project_dir: Path, state: dict[str, Any]) -
         rt = cfg["runtimes"][0]
         rt["entrypoint"] = "main.py"
         rt["protocol"] = "A2A"
+        # The inbound authorizer and the environment are written after the deploy
+        # (agentcore_deploy below), from values that are only known then, so the
+        # project declares neither: one source for each setting. `envVars` is
+        # the CLI 1.x name, `environmentVariables` the 0.x one.
         rt.pop("authorizerType", None)
         rt.pop("authorizerConfiguration", None)
-        rt["environmentVariables"] = {
-            "AWS_REGION": state["region"],
-            "COGNITO_REGION": state["region"],
-            "COGNITO_USER_POOL_ID": state["user_pool_id"],
-            # Audience for the forwarded USER idToken — the chatbot's app client.
-            # Without it the audience check is skipped.
-            "COGNITO_APP_CLIENT_ID": state.get("user_pool_client_id", ""),
-            # Every brand's app client (common/user_identity.allowed_audiences).
-            "COGNITO_APP_CLIENT_IDS": ",".join(state.get("user_pool_client_ids") or []),
-        }
-    cfg_file.write_text(json.dumps(cfg, indent=2))
+        rt.pop("envVars", None)
+        rt.pop("environmentVariables", None)
+    cfg_file.write_text(json.dumps(cfg, indent=2) + "\n")
 
 
 # ------------------------------------------------------------------
@@ -507,11 +500,13 @@ def patch_agentcore_json(agent: str, project_dir: Path, state: dict[str, Any]) -
 # ------------------------------------------------------------------
 
 def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> dict[str, str]:
-    """Run ``agentcore deploy -y``, then patch env + CUSTOM_JWT auth on the
-    resulting Runtime (the agentcore CLI drops custom env vars and does not
-    support CUSTOM_JWT for A2A use cases directly)."""
-    log(f"  [{agent}] agentcore deploy -y ...")
-    run("agentcore deploy -y --verbose", cwd=project_dir)
+    """Run ``agentcore deploy``, then patch env + CUSTOM_JWT auth on the
+    resulting Runtime (agentcore.json declares neither, see patch_agentcore_json)."""
+    log(f"  [{agent}] agentcore deploy ...")
+    # No flags: CLI 1.x asks nothing unless the project declares no resources, and
+    # `--yes` there means "delete the stack". stdin is closed so that even then it
+    # cannot wait on a prompt.
+    run("agentcore deploy < /dev/null", cwd=project_dir)
 
     cfn_stack = f"AgentCore-{AGENT_SHORT_SLUG[agent]}-default"
     cf = boto3.client("cloudformation", region_name=state["region"])
@@ -555,12 +550,6 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         "AWS_REGION": state["region"],
         "COGNITO_REGION": state["region"],
         "COGNITO_USER_POOL_ID": state["user_pool_id"],
-        # Audience for the forwarded USER idToken (chatbot app client). The
-        # agentcore CLI drops custom env on deploy, so this has to be re-applied
-        # here as well as in agentcore.json.
-        "COGNITO_APP_CLIENT_ID": state.get("user_pool_client_id", ""),
-        # Every brand's app client; user_identity.allowed_audiences prefers this.
-        "COGNITO_APP_CLIENT_IDS": ",".join(state.get("user_pool_client_ids") or []),
         "BYPASS_TOOL_CONSENT": "true",
         # Prompt governance: common/governed_prompt reads the admin's override
         # from this table per request. Absent, the agent silently uses the prompt
@@ -582,10 +571,6 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         # The grant first: UpdateAgentRuntime validates the access point with the
         # role's s3files:GetAccessPoint, and the first invocation mounts with it.
         _grant_user_files_access(agent, rt_info["roleArn"], files_out)
-    if not state.get("user_pool_client_id"):
-        log(f"  [{agent}] WARNING: no UserPoolClientId in cdk-outputs.json — the "
-            f"forwarded user token's audience will NOT be checked")
-
     # A tool-bearing agent calls the same tools Gateway the orchestrator does, so
     # it needs the URL. Read it off the main runtime rather than reconstructing it
     # — the env var's name embeds the gateway's name, and the URL format is the
@@ -633,6 +618,38 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
             f"will answer without the user's remembered context")
     if default_model:
         env["MODEL_ID"] = default_model
+
+    # Token exchange. The gateway in front of this runtime hands it a token minted
+    # for the sub-agents' audience, and the runtime exchanges its workload access
+    # token for one the tools gateway accepts (common/server.py, common/obo.py).
+    # The door takes that token and nothing else, whatever the gateway target is
+    # doing: a target that still passes the caller's token through gets its
+    # delegations refused here until scripts/setup-obo.py converts it.
+    exchange = state["exchange"]
+    # App-client lists a previous deploy left behind. Nothing reads them now that
+    # the container accepts no idToken, and the env block is capped at 1.5 KB.
+    for key in ("COGNITO_APP_CLIENT_ID", "COGNITO_APP_CLIENT_IDS"):
+        env.pop(key, None)
+    env.update(token_exchange.sub_agent_env(exchange))
+    target_mode = exchange_ops.target_mode_of(ac, agent)
+    role_name = rt_info["roleArn"].split("/")[-1]
+    # Only an agent that calls a gateway exchanges anything; the others just read
+    # the token they were handed, and get no right to mint one.
+    if _calls_a_gateway(agent):
+        if exchange_ops.grant(boto3.client("iam"), ac, role_name,
+                              [exchange_ops.workload_identity_arn(rt_info)],
+                              token_exchange.SUB_AGENT_PROVIDER):
+            log(f"  [{agent}] {token_exchange.ROLE_POLICY_NAME}: may exchange through "
+                f"{token_exchange.SUB_AGENT_PROVIDER} only")
+    elif exchange_ops.revoke(boto3.client("iam"), role_name):
+        log(f"  [{agent}] {token_exchange.ROLE_POLICY_NAME} removed")
+    authorizer = token_exchange.sub_agent_authorizer(
+        _authorizer_config(agent, discovery_url), exchange)
+    log(f"  [{agent}] door LOCKED to the A2A gateway's exchange client "
+        f"(audience {authorizer['allowedAudience']}); gateway target: {target_mode}"
+        + ("" if target_mode == token_exchange.EXCHANGING else
+           "  <-- NOT exchanging yet: every delegation is refused until "
+           "scripts/setup-obo.py --apply converts the target"))
     update_kwargs = dict(
         agentRuntimeId=runtime_id,
         agentRuntimeArtifact=rt_info["agentRuntimeArtifact"],
@@ -640,10 +657,7 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         networkConfiguration=rt_info.get("networkConfiguration", {"networkMode": "PUBLIC"}),
         environmentVariables=env,
         protocolConfiguration={"serverProtocol": "A2A"},
-        authorizerConfiguration={
-            "customJWTAuthorizer": _authorizer_config(
-                agent, discovery_url, state),
-        },
+        authorizerConfiguration={"customJWTAuthorizer": authorizer},
         # Without this the Runtime edge DROPS the header before the container sees
         # it, and it does it silently: the request arrives looking like one that
         # simply chose not to send it.
@@ -656,6 +670,11 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
             # user's request reached the container with no bearer at all and was
             # refused. The platform said yes and the container said no, which reads
             # like a container bug.
+            #
+            # What arrives is never the user's idToken (the door refuses one) but
+            # the token the gateway minted for the sub-agents' audience (5 minutes,
+            # refused by both gateways), and the container reads the caller's
+            # identity and `cognito:groups` from it.
             "requestHeaderAllowlist": ["Authorization"],
         },
         # The CLI creates every runtime on V1 (CloudFormation cannot set the
@@ -685,6 +704,17 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
         "runtimeArn": runtime_arn,
         "invocationUrl": invocation_url,
     }
+
+
+def _calls_a_gateway(agent: str) -> bool:
+    """Whether the agent's tools reach the tools or web-search gateway.
+
+    Read off tools.py, like the web-search wiring above, so the roster and the
+    grant cannot drift apart: `gateway_tools` is the one module that opens a
+    gateway session.
+    """
+    tools_py = HERE / agent / "tools.py"
+    return tools_py.exists() and "gateway_tools" in tools_py.read_text()
 
 
 def _grant_scenarios_table_access(agent: str, role_arn: str,
@@ -896,35 +926,26 @@ def _grant_support_access(agent: str, role_arn: str, state: dict[str, Any]) -> N
             f"sentiment will read as unknown.")
 
 
-def _authorizer_config(agent: str, discovery_url: str,
-                       state: dict[str, Any]) -> dict[str, Any]:
-    """The Runtime's inbound JWT authorizer, including the grant claim check.
+def _authorizer_config(agent: str, discovery_url: str) -> dict[str, Any]:
+    """The mode-independent half of the Runtime's inbound JWT authorizer: where the
+    keys are, and the grant claim check.
 
     This is where sub-agent authorization actually happens. `customClaims` matches
-    `cognito:groups` with `CONTAINS_ANY` over every group of this agent, so a caller
+    `cognito:groups` with `CONTAINS_ANY` over this agent's door group, so a caller
     with no grant is refused by AgentCore before the container is reached — on a
     claim signed by Cognito, which the caller cannot forge or widen. It replaced a
-    client-set skills header from the retired m2m model.
-
-    `CONTAINS_ANY` takes an exact list with no wildcard, so the agent's skills are
-    enumerated here from card.json. **Adding a skill therefore needs a redeploy**:
-    granting a group that this list does not name leaves the user refused at the
-    door with nothing explaining why.
+    client-set skills header from the retired m2m model. The claim is on the token
+    the A2A gateway derived: the exchange is an impersonation and the pre-token
+    trigger runs on it, so the user's groups are there.
 
     A service (`client_credentials`) token carries no `cognito:groups` at all, so
-    the authorizer refuses it: only a user's idToken gets through.
+    the authorizer refuses it: only a token that names a user gets through.
 
-    **`allowedAudience`, not `allowedClients`.** `allowedClients` validates the
-    `client_id` claim, which only an *access* token carries; a Cognito **idToken**
-    carries the app client id in `aud`. Measured against the live runtime: with
-    `allowedClients` set, a fully granted user's idToken was rejected with
-    "Claim 'client_id' value mismatch with configuration" — while an ungranted user
-    got that message *plus* "Authorization denied", which is how we could tell the
-    group check itself was passing.
-
-    The idToken is the right token here regardless: the container needs `sub` and
-    `email` (the knowledge base scopes by email) and requires `token_use == "id"`,
-    and a Cognito access token has neither `aud` nor `email`.
+    WHICH token that is, is not decided here. `token_exchange.sub_agent_authorizer`
+    adds `allowedAudience` (the sub-agents' exchange audience) and `allowedClients`
+    (the A2A gateway's exchange client). Until 2026-12 this function listed the app
+    clients as the audience, which made the door open to the user's own idToken;
+    no app client is named for a sub-agent any more.
     """
     from common import a2a_groups  # type: ignore
 
@@ -935,14 +956,6 @@ def _authorizer_config(agent: str, discovery_url: str,
         raise RuntimeError(
             f"[{agent}] card.json needs a name and at least one skill id to build "
             f"the grant claim check (got name={card_name!r}, skills={skill_ids})")
-
-    app_client = state.get("user_pool_client_id", "")
-
-    if not app_client:
-        raise RuntimeError(
-            f"[{agent}] no UserPoolClientId in cdk-outputs.json. The grant claim "
-            f"path authorizes the END USER's token, so without the app client id "
-            f"every request would be refused.")
 
     # ONE stable agent-level group, not the per-skill list this used to enumerate.
     # `CONTAINS_ANY` has no wildcard, so the old list made "add a skill to the card"
@@ -960,7 +973,6 @@ def _authorizer_config(agent: str, discovery_url: str,
         f"(skills gated in-container: {sorted(skill_ids)})")
     return {
         "discoveryUrl": discovery_url,
-        "allowedAudience": state.get("user_pool_client_ids") or [app_client],
         "customClaims": [{
             "inboundTokenClaimName": "cognito:groups",
             "inboundTokenClaimValueType": "STRING_ARRAY",
@@ -1085,6 +1097,35 @@ def _as_update_descriptors(descriptors: dict[str, Any]) -> dict[str, Any]:
     return {"optionalValue": {
         name: wrap(fields, 0) for name, fields in descriptors.items()
     }}
+
+
+def published_url(agent: str, invocation_url: str, region: str) -> str:
+    """The `url` this agent's card should publish.
+
+    The A2A gateway target in front of it, once there is one: the orchestrator's
+    token is minted for the gateway and only the gateway mints what this agent's
+    door admits, so a card naming the runtime is registered and not callable. The
+    runtime URL only on a first registration, before a target exists, which is what
+    lets the platform read the authorizer and create that target.
+
+    This step used to publish the runtime URL unconditionally and so undid the
+    gateway cutover on every run (hence the habit of `--skip registry`).
+    """
+    ac = boto3.client("bedrock-agentcore-control", region_name=region)
+    try:
+        gateway = exchange_ops.a2a_gateway(ac)
+        if gateway and exchange_ops.target_mode_of(ac, agent, gateway) != "none":
+            url = f"{gateway['gatewayUrl'].rstrip('/')}/{agent}"
+            log(f"  [{agent}] card url: the A2A gateway target ({url})")
+            return url
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(
+            f"could not tell whether {agent} is behind the A2A gateway ({e}); not "
+            "publishing a card that might point delegations at a door that refuses "
+            "them. Re-run, or use --skip registry") from e
+    log(f"  [{agent}] card url: the runtime (no A2A gateway target yet; the card is "
+        "not delegable until scripts/setup-a2a-gateway.py and cutover-a2a-cards.py run)")
+    return invocation_url
 
 
 def ensure_registry_record(
@@ -1260,8 +1301,9 @@ def patch_text_agent(state: dict[str, Any]) -> None:
     """Point the orchestrator at the Registry. REGISTRY_ID is the A2A feature gate:
     without it no AgentCard resolves and no `a2a_*` tool is registered.
 
-    The orchestrator needs no credential of its own for A2A — it forwards the
-    signed-in user's idToken — so there is no secret to grant and no token URL.
+    The orchestrator needs no service credential for A2A — it calls the A2A
+    gateway with a token exchanged for the signed-in user (agent/obo.py), set up by
+    restore-text-runtime-config.py — so there is no secret to grant here.
     """
     if not state["text_agent_runtime_id"]:
         log("  text agent runtime not found; skipping env patch")
@@ -1399,7 +1441,8 @@ def main(argv: list[str] | None = None) -> int:
         if "registry" in steps:
             rec_id = ensure_registry_record(
                 agent, state,
-                invocation_url=entry.get("invocationUrl", ""),
+                invocation_url=published_url(
+                    agent, entry.get("invocationUrl", ""), state["region"]),
                 existing_record_id=entry.get("recordId"),
             )
             entry["recordId"] = rec_id

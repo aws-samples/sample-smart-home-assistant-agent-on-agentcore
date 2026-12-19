@@ -1,15 +1,15 @@
 """Tests for the scenario model.
 
-A scenario is written once by an agent and executed later, unattended. That gap is
-where the risk lives: a scene the user was told was saved but which cannot run, or
-which runs differently from what was stored, fails at a time when nobody is
-watching and there is no one to ask for a correction. So the tests here care most
+A scenario is written once by an agent and applied later, when its owner asks for
+it. That gap is where the risk lives: a scene the user was told was saved but
+which cannot run, or which runs differently from what was stored, fails long
+after the conversation that could have corrected it. So the tests here care most
 about two things:
 
-  - validation happens at WRITE time, not only at execution time
-  - what gets stored is what will be executed (clamped values included)
+  - validation happens at WRITE time, not only when the actions are applied
+  - what gets stored is what will be applied (clamped values included)
 
-The trigger tests lean on inference being *reported*. A scene that fires at a time
+The trigger tests lean on inference being *reported*. A scene stored with a time
 the user never named is worse than one that refuses to save, so any field the
 model filled in must come back in `autoInferredFields`.
 """
@@ -48,9 +48,9 @@ def test_a_time_trigger_normalises_and_reports_what_it_inferred():
 
 @pytest.mark.parametrize("bad", ["11pm", "23:00:00", "7:5", "25:00", "23-00", "", None])
 def test_a_time_that_is_not_24_hour_hh_mm_is_refused(bad):
-    """"11pm" and "23:00:00" both read as a time to a human and neither is what
-    EventBridge Scheduler accepts. Refusing at write time means the agent can ask
-    the user; refusing at trigger time means silence."""
+    """"11pm" and "23:00:00" both read as a time to a human and neither is the
+    one canonical form the stored trigger uses. Refusing at write time means the
+    agent can ask the user while they are still there."""
     with pytest.raises(sc.ScenarioError):
         sc.validate_trigger({"sceneType": "time", "conditionValue": bad})
 
@@ -303,7 +303,7 @@ def test_a_sensor_threshold_is_stored_as_decimal_not_float():
     """DynamoDB refuses Python floats outright, and the refusal lands at PutItem —
     after validation passed and the agent was told the trigger was fine. Observed
     live: the model retried the same value, failed identically, then reported the
-    scene as saved. It fires at no threshold at all."""
+    scene as saved, when no row had been written at all."""
     from decimal import Decimal
 
     trigger, _ = sc.validate_trigger(
@@ -371,87 +371,29 @@ def test_booleans_are_left_alone():
 
 
 # ---------------------------------------------------------------------------
-# Scheduling
+# A definition, not a schedule
 # ---------------------------------------------------------------------------
 
-def test_a_time_trigger_becomes_a_six_field_cron():
-    """EventBridge Scheduler requires six fields with `?` in day-of-month or
-    day-of-week; a five-field Unix expression is rejected outright."""
-    trigger, _ = sc.validate_trigger({"sceneType": "time", "conditionValue": "23:00"})
-    assert sc.cron_for(trigger) == "cron(0 23 * * ? *)"
+def test_the_module_carries_no_scheduling_or_firing_logic():
+    """Nothing runs a scene on a trigger any more (docs §9.17): the runner was
+    removed because it had to hold a user's refresh token to act while they were
+    away. The helpers it used went with it. Bringing one back here would be the
+    first step to a second runner, so this pins their absence rather than letting
+    them return as "just a pure function"."""
+    for name in ("cron_for", "wants_schedule", "schedule_name", "should_fire",
+                 "solar_offset_minutes"):
+        assert not hasattr(sc, name), f"{name} is back in shared/scenarios.py"
 
 
-def test_leading_zeros_are_dropped_from_the_cron():
-    """`cron(05 07 ...)` is not accepted; the fields are numbers."""
-    trigger, _ = sc.validate_trigger({"sceneType": "time", "conditionValue": "07:05"})
-    assert sc.cron_for(trigger) == "cron(5 7 * * ? *)"
-
-
-@pytest.mark.parametrize("scene,extra", [
-    ("sensor", {"subject": "temperature", "conditionValue": 27,
-                "calculationType": "above"}),
-    ("device_state", {"subject": "living-fan-1", "conditionValue": "on"}),
+@pytest.mark.parametrize("trigger", [
+    {"sceneType": "time", "conditionValue": "23:00"},
+    {"sceneType": "sensor", "subject": "temperature", "conditionValue": 27,
+     "calculationType": "above"},
+    {"sceneType": "device_state", "subject": "living-fan-1", "conditionValue": "on"},
 ])
-def test_a_condition_trigger_gets_no_schedule_of_its_own(scene, extra):
-    """A threshold has no clock to fire on. Giving each one a schedule would mean
-    a schedule that fires to check a condition, which is what the sweep is."""
-    trigger, _ = sc.validate_trigger({"sceneType": scene, **extra})
-    assert sc.cron_for(trigger) == ""
-
-
-# ---------------------------------------------------------------------------
-# Firing conditions
-# ---------------------------------------------------------------------------
-
-def _sensor(calc="above", value=27):
-    trigger, _ = sc.validate_trigger(
-        {"sceneType": "sensor", "subject": "temperature",
-         "conditionValue": value, "calculationType": calc})
-    return trigger
-
-
-def test_a_threshold_fires_only_when_crossed():
-    above = _sensor("above", 27)
-    assert sc.should_fire(above, 27.5) is True
-    assert sc.should_fire(above, 27) is False   # strictly above
-    assert sc.should_fire(above, 26) is False
-
-
-def test_a_below_threshold_is_the_mirror_image():
-    below = _sensor("below", 18)
-    assert sc.should_fire(below, 17.9) is True
-    assert sc.should_fire(below, 18) is False
-
-
-def test_no_reading_never_fires():
-    """A scene that runs because a sensor went quiet is worse than one that does
-    not run — the reading is unknown, not zero."""
-    assert sc.should_fire(_sensor(), None) is False
-
-
-def test_a_non_numeric_reading_never_fires():
-    assert sc.should_fire(_sensor(), "warm") is False
-
-
-def test_a_device_state_matches_across_boolean_and_word_forms():
-    """The simulator reports `power: true` and the user says "on". Comparing them
-    literally would make the trigger silently never fire."""
-    trigger, _ = sc.validate_trigger(
-        {"sceneType": "device_state", "subject": "living-fan-1",
-         "conditionValue": "on"})
-    assert sc.should_fire(trigger, True) is True
-    assert sc.should_fire(trigger, "on") is True
-    assert sc.should_fire(trigger, "true") is True
-    assert sc.should_fire(trigger, False) is False
-    assert sc.should_fire(trigger, "off") is False
-
-
-def test_change_is_satisfied_by_any_reading():
-    """`should_fire` answers "is the condition true now". Whether that is a NEW
-    event is the caller's question, because only the caller knows the last value."""
-    trigger, _ = sc.validate_trigger(
-        {"sceneType": "device_state", "subject": "living-fan-1",
-         "calculationType": "change", "conditionValue": "any"})
-    assert sc.should_fire(trigger, True) is True
-    assert sc.should_fire(trigger, False) is True
-    assert sc.should_fire(trigger, None) is False
+def test_a_triggered_scene_still_validates_and_describes_as_data(trigger):
+    """The trigger stays in the data model: a definition should say what the user
+    meant even though nothing acts on it."""
+    out, _ = sc.validate_trigger(trigger)
+    assert out["sceneType"] == trigger["sceneType"]
+    assert sc.describe_trigger(out)

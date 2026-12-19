@@ -30,9 +30,11 @@ command -v aws       >/dev/null 2>&1 || { echo "AWS CLI is required."; exit 1; }
 command -v python3   >/dev/null 2>&1 || { echo "Python 3 is required."; exit 1; }
 command -v agentcore >/dev/null 2>&1 || { echo "agentcore CLI is required. Install: npm install -g @aws/agentcore"; exit 1; }
 
-# Minimum agentcore CLI version — 0.13.0 fixes a scaffold-test regression
-# (missing configBundles) that breaks `agentcore deploy`.
-AGENTCORE_MIN_VERSION="0.13.0"
+# Minimum agentcore CLI version. The scripts use the CLI 1.x command set
+# (`create --template`, `add runtime`, `migrate`); 1.7.0 is what they were
+# verified with. A deployment made with CLI 0.x also needs
+# scripts/migrate-agentcore-projects.py once (scripts/agentcore_project.py).
+AGENTCORE_MIN_VERSION="1.7.0"
 AGENTCORE_VERSION="$(agentcore --version 2>&1 | tr -d '\r' | grep -Eo '^[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
 if [ -z "$AGENTCORE_VERSION" ]; then
     echo "Could not determine agentcore CLI version. Install latest: npm install -g @aws/agentcore"

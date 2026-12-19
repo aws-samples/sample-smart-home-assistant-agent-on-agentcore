@@ -93,10 +93,10 @@ done
 # admin-api is in this list because it imports scenarios.py, which imports
 # device_catalog — so it validates a scene's actions against the catalog too. Its
 # copy was placed by hand once and never refreshed by this script, which meant it
-# drifted: a capability added here was enforced by the runner and the control path
-# but not by the console's own validation.
+# drifted: a capability added here was enforced by the control path but not by the
+# console's own validation.
 echo "==> Copying shared device catalog into IoT Lambda directories..."
-for lambda_dir in iot-control iot-discovery iot-query scenario-runner admin-api; do
+for lambda_dir in iot-control iot-discovery iot-query admin-api; do
     target="$SCRIPT_DIR/cdk/lambda/$lambda_dir"
     [ -d "$target" ] || continue
     cp "$SCRIPT_DIR/shared/device-catalog.json" "$target/device-catalog.json"
@@ -105,30 +105,22 @@ for lambda_dir in iot-control iot-discovery iot-query scenario-runner admin-api;
 done
 
 # ------------------------------------------------------------------------------
-# The scenario model and its two companions, for the Lambdas that schedule and
-# execute a scene. Same reason as the catalog: these decide whether a trigger has
-# fired, which actions to apply, what time sunrise is, and what a schedule is
-# called. A second copy of any of them would let the stored scene and the executed
-# one disagree — unobservable, because nobody is watching at 07:30.
+# The scenario model, for the admin API. Same reason as the catalog: the console's
+# import validates a scene with the SAME rules the task-management agent saves
+# with, and a second copy would let the two disagree about what a valid scene is.
 #
-# Both Lambdas get all three, and that matters for the two that are new:
-#   - solar.py, because the admin API computes a solar cron when a scene is saved
-#     and the runner recomputes it nightly.
-#   - scenario_schedules_shared.py, because those two writes must be identical. If
-#     they differed, each pass would "correct" the other and the scene would fire
-#     correctly on alternate days only.
+# Only the model. The Lambda that ran scenes on a schedule was removed, and with it
+# the solar maths, the schedule payload and the settings reader that existed to
+# feed it; a saved scene is a definition that runs when its owner asks for it.
 #
 # The task-management A2A agent gets its copy of shared/ from deploy.py.
 # ------------------------------------------------------------------------------
-echo "==> Copying the scenario model into the scenario Lambdas..."
-for lambda_dir in scenario-runner admin-api; do
-    target="$SCRIPT_DIR/cdk/lambda/$lambda_dir"
-    [ -d "$target" ] || continue
-    for module in scenarios.py solar.py scenario_schedules_shared.py user_settings.py; do
-        cp "$SCRIPT_DIR/shared/$module" "$target/$module"
-    done
-    echo "    -> $lambda_dir"
-done
+echo "==> Copying the scenario model into the admin API..."
+target="$SCRIPT_DIR/cdk/lambda/admin-api"
+if [ -d "$target" ]; then
+    cp "$SCRIPT_DIR/shared/scenarios.py" "$target/scenarios.py"
+    echo "    -> admin-api"
+fi
 
 # ------------------------------------------------------------------------------
 # The Memory actor-id rule, for the admin API. It reads a user's short-term

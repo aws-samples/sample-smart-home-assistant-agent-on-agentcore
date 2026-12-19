@@ -19,7 +19,7 @@
 
 | # | 接口 | 谁做 |
 |---|---|---|
-| 1 | 一个入站 A2A endpoint,接受本平台用户的 idToken 并按 claim 自我约束 | **你** |
+| 1 | 一个入站 A2A endpoint,只接受平台 A2A gateway 代用户换来的 access token,并按 claim 自我约束 | **你** |
 | 2 | 一条合规 AgentCard 的 `AGENT` 记录 | **你** |
 | 3 | 审批 + 给用户授权 | **平台**(这是控制点,不会下放) |
 
@@ -39,14 +39,15 @@ curl -s -H "Authorization: $ID_TOKEN" \
   "$ADMIN_API/registry/records?action=a2a-manifest" | jq .
 ```
 
-里面有:`discoveryUrl`、`appClientId`、`registryId`、group 命名模板、authorizer 模板、
-卡的必填字段、生命周期规则、gateway URL(如果启用)。
+里面有:`discoveryUrl`、`registryId`、你的门要认的 audience 和 client(`authorizer.allowedAudience` /
+`authorizer.allowedClients`)、group 命名模板、authorizer 模板、卡的必填字段、生命周期规则、gateway URL。
 
 **它是从执行这些规则的代码生成的**(`shared/a2a_manifest.py` 读 `a2a_conformance` /
 `a2a_groups` / `a2a_session`),所以"我们公布的"和"我们检查的"不可能不一致。有测试断言
 把真实卡名代进 manifest 的 authorizer 模板之后,能通过审批门那个检查器。
 
-把 `manifestVersion` 钉进你的 CI。字段只增不 bump,改语义会 bump。
+把 `manifestVersion` 钉进你的 CI。字段只增不 bump,改语义会 bump。当前是 **4.0**:令牌交换是唯一形态,
+3.0 里的 idToken 门已经不存在,卡上声明的 scheme 也从 `endUserIdToken` 改名为 `exchangedUserAccessToken`。
 
 **当前是 `2.0`(2026-10-02)。** 从 1.0 升上来是因为改了一条规则:被授了卡上**全部** skill 的调用方,
 token 里带的是 `groups.wildcardSkillGroup`(`a2a-<cardName>.*`),不再是逐个 skill 的 group(§3.1)。只认
@@ -76,17 +77,21 @@ major 1,会对 2.0 的 manifest 报 `manifest-version-unknown`(block)—— 重�
 
 ## 3. 你必须配的:Runtime 的 inbound authorizer
 
-编排器调用你时,`Authorization: Bearer <终端用户自己的 Cognito idToken>`。没有 m2m token,
-没有第二个头 —— 授权信息就在这个 token 的 `cognito:groups` claim 里。
+你收到的是 `Authorization: Bearer <A2A gateway 代终端用户换来的 access token>`(RFC 8693 令牌交换)。
+它的 `sub` / `email` / 品牌 claim / `cognito:groups` 都是那个用户的,`aud` 是 sub-agent 专用的 audience,
+`client_id` 是 gateway 自己的交换客户端,有效期五分钟。**终端用户登录拿到的 idToken 和 access token 到不了
+你这里,也不该被你接受**:编排器把用户身份换成发给 gateway 的 token,gateway 再换成发给你的这一个。没有 m2m
+token,没有第二个头 —— 授权信息就在这个 token 的 `cognito:groups` claim 里。
 
-`customJWTAuthorizer` 三件事:
+`customJWTAuthorizer` 四件事:
 
 1. **`discoveryUrl`** —— manifest 的 `authorizer.discoveryUrl`。
-2. **`allowedAudience`** —— manifest 的 `authorizer.allowedAudience`。
-   **不是 `allowedClients`**:后者校验 `client_id`,那只有 *access* token 才有;Cognito
-   **idToken** 把 app client id 放在 `aud` 里。配成 `allowedClients` 的症状是一个完全被授权
-   的用户被拒,报 `Claim 'client_id' value mismatch with configuration`。
-3. **`customClaims`** —— `CONTAINS_ANY` 匹配 `cognito:groups`,值是**一个** group:
+2. **`allowedAudience`** —— manifest 的 `authorizer.allowedAudience`(一个 resource server 标识,不是 app
+   client id)。它说明"这个 token 是发给 sub-agent 的"。
+3. **`allowedClients`** —— manifest 的 `authorizer.allowedClients`(gateway 的交换客户端)。它说明"这个 token
+   是 gateway 换出来的"。**两个都要配**:本部署里任何能做令牌交换的工作负载都能申请到这个 audience,只配
+   audience 的门可以被绕过 gateway 直接调用,审批门报 `front-door-open` 并拦下。
+4. **`customClaims`** —— `CONTAINS_ANY` 匹配 `cognito:groups`,值是**一个** group:
    门口 group `a2a-<cardName>`。**不能**换成你的 per-skill group 列表:全授权的调用方 token 里没有
    任何 per-skill group(§3.1),这样配的 authorizer 正好把授权最全的人拒在门外,审批门报
    `claim-skill-groups-only` 并拦下(§5)。
@@ -110,8 +115,8 @@ base64url 后超过 4096 字符的 token)。规则(manifest 的 `groups.wildcard
   `shared/a2a_groups.py` 的 `expand_skills`)。
 - 只认点名**你这张卡**的 `.*`;别的卡的 `.*` 在你这里什么都不授。`*` 只可能是**整个** skill 部分,
   `a2a-x.a*`、`a2a-*.s` 都不是合法 group,不要当通配解析。
-- 它反映的是 token 签发那一刻的卡:你给卡加了 skill,已签发的 `.*` token 在刷新之前也覆盖新 skill(最多一个
-  idToken 有效期);之后签发的 token 按新卡计算,会回到逐个 skill 的 group。
+- 它反映的是 token 签发那一刻的卡:你给卡加了 skill,已签发的 `.*` token 在过期之前也覆盖新 skill(换来的
+  token 有效期五分钟);之后签发的 token 按新卡计算,会回到逐个 skill 的 group。
 - 成员关系(管理员在控制台改的东西)永远按 skill 存,`.*` 只出现在 token 里。
 
 **一个用户持有哪些 group,是签发 token 时按三层算出来的**(manifest 的 `groups.grantLayers`:
@@ -167,8 +172,9 @@ agent,原有授权不会跟过去。
 - **`securitySchemes` / `security` 请从 manifest 的 `card.securitySchemes` 原样抄,把
   `{cardName}` 换成你的卡名。** 这是 manifest 里唯一一段"也要放进卡里"的内容,因为
   `securitySchemes` 是 A2A 协议字段:调用方是读它来决定发什么凭证的。当前这套部署的答案是
-  **终端用户自己的 idToken**(`openIdConnect`,签发者就是 authorizer 校验的那个
-  discoveryUrl),授权靠 `cognito:groups` claim —— **没有 m2m token,没有第二个 header**。
+  **平台代终端用户换来的 access token**(scheme 名 `exchangedUserAccessToken`,`openIdConnect`,签发者就是
+  authorizer 校验的那个 discoveryUrl),授权靠 `cognito:groups` claim —— **没有 m2m token,没有第二个
+  header,用户自己登录拿到的 token 会被拒**。从 3.0 manifest 抄来的卡还写着 `endUserIdToken`,要换掉。
   `security` 里的 scope 列表是**空的**:A2A 没有"必须持有某个 group"这种字段,所以那条要求
   写在 description 里,机器可读的规则在 `groups.doorGroup`。
   > 这个字段是**声明性**的:平台没有任何地方读它来做授权判断(判断在你的 Runtime
@@ -197,7 +203,7 @@ agent,原有授权不会跟过去。
 
 `GET /registry/records?action=a2a-conformance`,控制台的 A2A Agents 页有一列 **Authorizer**:
 
-- 从你的卡 `url` 回溯到 Runtime(直连 runtime URL,或经 A2A gateway 的 target),
+- 从你的卡 `url` 回溯到 Runtime(经 A2A gateway 的 target,或 target 建好之前的 runtime URL),
 - 读它的 `authorizerConfiguration`,
 - 与卡推出的期望值比对,按方向报告。
 
@@ -225,17 +231,18 @@ group,授权数据不用动。
 
 ## 6. 以前要找平台团队、现在自动的事
 
-- **A2A gateway target。** 本部署的内建 sub-agent 走一个专用 gateway(集中出口、每 target
-  审计、Cedar per-agent kill switch)。你**用自己的 runtime URL 注册照样能用**,只是不在那层
-  管控里。要进去:记录 APPROVED 之后,`POST /registry/records?action=a2a-gateway-reconcile&apply=true`
-  会按 manifest 的 `gateway.targetNameTemplate`(= 你的卡名)给你建一个 `passthrough` target,
+- **A2A gateway target。** 所有委派都走一个专用 gateway(集中出口、每 target 审计、Cedar per-agent kill
+  switch),而且**这是必经之路,不是可选项**(manifest 的 `gateway.optional` 为 `false`):编排器发出的 token
+  是发给 gateway 的,只有 gateway 能换出你的门认的那个 token,卡的 `url` 直接指向 runtime 时调用会在你自己的
+  门口被拒。流程是:先用 runtime URL 注册(平台靠它读你的 authorizer),记录 APPROVED 之后
+  `POST /registry/records?action=a2a-gateway-reconcile&apply=true` 会按 manifest 的
+  `gateway.targetNameTemplate`(= 你的卡名)给你建一个做令牌交换的 target,
   然后把卡的 `url` 改成 `gateway.targetUrlTemplate` 填好的地址。
   reconcile 按 **runtime 而不是 target 名字**匹配已有 target,所以重复跑不会建出重复项。
 - **进了 gateway,委派内容会先被筛查(2026-10-02 起)。** 平台在 A2A gateway 上给每个 target 挂一条 guardrail
   forbid(`Guardrail_A2A_In_<target>`):`message/send` 的全部文本(`$.params.message.parts[*].text`)先过 Bedrock
   Guardrails 的 PromptAttack(JAILBREAK + PROMPT_INJECTION,最大分 > 0.4),命中就在 gateway 上拒掉,你的容器收不到
-  这次调用,自己的日志里也就没有它(A2A gateway 也不记策略评估)。只筛**入站**,你的回复不筛;卡 `url` 直接指向自己
-  runtime 的 agent 不经过这一层。策略按 gateway 的 `A2ADelegationPermit` 列出的 target 逐条生成,由平台跑
+  这次调用,自己的日志里也就没有它(A2A gateway 也不记策略评估)。只筛**入站**,你的回复不筛。策略按 gateway 的 `A2ADelegationPermit` 列出的 target 逐条生成,由平台跑
   `scripts/apply-guardrails.py` 写入,新 target 要等平台重跑一次。实测:2/2 恶意委派被拒(约 0.7–0.8 s),2/2 良性
   通过;8 条全部 ACTIVE 时,经编排器的 6 次真实委派全部通过。它只拦提示词攻击,委派文本里的其他内容仍由你的容器处理。
 - **Dashboard 统计。** 不再需要有人把你的 runtime ARN 加进 `DASHBOARD_EXTRA_RUNTIME_ARNS`。
@@ -274,7 +281,8 @@ manifest 里没有的规则它会报 `manifest-incomplete` 而**不是**回落�
 | `card-name-unencodable` / `skill-id-unencodable` | 授权被**静默跳过**:管理员看到"已授权",用户在门口被拒 |
 | `group-name-too-long` | 卡完全合法,但那个 skill **永远授不出去**,而且只有真去授权时才发现 |
 | `url-unresolvable` | 我们没法从 url 回溯到 runtime,于是合规检查和路由都做不了 |
-| `uses-allowedClients` | 每一个已完整授权的用户都被拒,报的是 `client_id` 不匹配 |
+| `wrong-audience` / `wrong-client` | 门认的 audience 或 client 不是 gateway 换出来的那个:每一次委派都被拒 |
+| `front-door-open` | 只配了 audience 没配 `allowedClients`:能用,但任何能做令牌交换的工作负载都能绕过 gateway 调你 |
 | `claim-skill-groups-only` | authorizer 列的是 per-skill group 而不是门口 group:授了全部 skill、token 里只有 `.*` 的用户在门口被拒 |
 | `manifest-version-unknown` | 你的 pre-flight 和 manifest 不是同一个大版本,它判的规则可能已经不是真正的规则 |
 | `no-claim-check` | **池子里谁都能调你的全部 skill,而且一切看起来都正常** |

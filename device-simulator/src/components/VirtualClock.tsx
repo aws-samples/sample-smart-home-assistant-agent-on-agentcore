@@ -19,16 +19,16 @@ import { useI18n } from '../i18n';
 /**
  * The simulator's clock, with a speed control.
  *
- * Shown because scheduled scenes are keyed on a wall-clock time in UTC, and
- * "every day at 23:00" is abstract until there is a clock on screen reading the
- * same zone the schedule uses. Local time is deliberately not displayed: it would
+ * Shown because a saved scene can name a wall-clock time, and "every day at
+ * 23:00" is abstract until there is a clock on screen reading the same zone
+ * (UTC) as the stored trigger. Local time is deliberately not displayed: it would
  * disagree with the stored trigger for most of the world, and a demo where the
  * clock says 08:30 and the scene says 23:00 invites exactly the wrong conclusion.
  *
  * The speed control accelerates the simulator's own time — the sensor curve a
- * threshold trigger reads, and this display. It does NOT move an EventBridge
- * schedule, which fires on real time inside AWS; the note in the panel says so,
- * because a demo that implies otherwise is worse than one that explains the limit.
+ * threshold trigger describes, and this display. It runs no scene: saved scenes
+ * are not executed automatically, and the note in the panel says so, because a
+ * demo that implies otherwise is worse than one that explains the limit.
  */
 export const VirtualClock: React.FC = () => {
   const { t } = useI18n();

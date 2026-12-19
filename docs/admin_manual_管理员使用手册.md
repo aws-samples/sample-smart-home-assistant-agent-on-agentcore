@@ -17,7 +17,7 @@
 8. [Skill 发布/审批/下发](#8-skill-发布审批下发)
 9. [Session 调试与 Remote Shell](#9-session-调试与-remote-shell)
    - [9.5 Agents 页 —— 机队总览与逐个 Agent 治理](#95-agents-页--机队总览与逐个-agent-治理)
-   - [9.6 场景联动与定时自动化](#96-场景联动与定时自动化)（含[场景即代码](#965-场景即代码导出--导入-json)、[JSON 模式](#966-结构化输出json-模式)、[委派进度与追踪](#968-委派时的进度提示)、[共享记忆](#969-跨-agent-共享记忆)、[示例提示词库](#9610-示例提示词库chatbot)）
+   - [9.6 场景联动与保存场景](#96-场景联动与保存场景)（含[场景即代码](#965-场景即代码导出--导入-json)、[JSON 模式](#966-结构化输出json-模式)、[委派进度与追踪](#968-委派时的进度提示)、[共享记忆](#969-跨-agent-共享记忆)、[示例提示词库](#9610-示例提示词库chatbot)）
 10. [Agent 运维统计大屏与演示前数据准备](#10-agent-运维统计大屏与演示前数据准备)
 11. [其他重要事项](#11-其他重要事项)
     - [11.11 A2A 目录为空:两个 namespace 各有一套 registry](#11-其他重要事项)
@@ -33,11 +33,11 @@
 | **Gateway** | MCP Server,聚合设备控制、发现、KB 检索等 Lambda 工具;执行 Cedar 策略 | Tool Policy / Integration Registry |
 | **Memory** | 短期会话 + 长期事实/偏好/摘要/情景 (**四种**内置策略全开) + **家庭画像**(自定义策略:成员与房间、设备昵称、明确说出的偏好和作息;不存个人信息和设备状态)。文字和语音按同一套规则召回(`shared/memory_recall.py`) | Memories(类型列 `household` 即家庭画像) |
 | **Registry** | Skill/A2A 描述符托管 + 审批工作流。**审批已搬进 Admin Console**(§8.6) | Skills → "Add approved skill from AWS Agent Registry" |
-| **Policy Engine** | Cedar 策略评估 (按平台 / 品牌 / 用户三层的 tool permit + 屏蔽用的 forbid + default-deny)。**定时场景也走这条链**。另有 Guardrail 策略在 Gateway 上筛查 KB、Web Search 和 A2A 委派的内容(§4.7) | Tool Policy / 品牌;Guardrail 由脚本施加,控制台不管理 |
+| **Policy Engine** | Cedar 策略评估 (按平台 / 品牌 / 用户三层的 tool permit + 屏蔽用的 forbid + default-deny)。**用户点名执行已保存的场景时也走这条链**。另有 Guardrail 策略在 Gateway 上筛查 KB、Web Search 和 A2A 委派的内容(§4.7) | Tool Policy / 品牌;Guardrail 由脚本施加,控制台不管理 |
 | **Identity** (Cognito) | 用户认证、`principal.id` 来源;`admin` 组 = 平台管理员,`brand-admin-<id>` 组 = 品牌管理员(§3.4) | Identity / Models / Tool Policy 的用户列表 |
 | **Evaluator** | 对话质量打分、数据集评测 | Quality Evaluation 入口 |
 | **Knowledge Base** (Bedrock KB + S3 Vectors) | RAG 检索,按 scope 元数据隔离 | Knowledge Base |
-| **EventBridge Scheduler** | 定时场景的触发器:每个时间型/日照型场景一条 cron(按 owner 时区),加一条 5 分钟的条件巡检,以及一条每天 00:10 UTC 的日照时刻重算 | Agents(场景由 chatbot 创建)、Scenarios |
+| **EventBridge Scheduler** | 只跑一条每 5 分钟的 A2A 授权对账任务(`smarthome-a2a-grant-sweep`)。**不再用来执行场景**:场景执行 Lambda 及其排程已移除(§9.6.2) | 子 Agent 策略 |
 
 ---
 
@@ -58,14 +58,32 @@
 本方案使用新版 `agentcore` CLI 的项目模式(`agentcore create` + `agentcore add ...` + `agentcore deploy`),构建方式为 **CodeZip**(零 Docker,CLI 自动打包 Python 源代码进 CloudFormation 部署),运行时 `PYTHON_3_14`(见 `.agentcore-project/smarthome/agentcore/agentcore.json` 的 `build` / `runtimeVersion`)。`setup-agentcore.py` 实际执行的命令(在 `.agentcore-project/` 下):
 
 ```bash
-agentcore create --name smarthome --defaults             # 创建项目(CodeZip 默认 agent)
+agentcore create --name smarthome --template empty --skip-git   # 空工程(CLI 1.x)
+agentcore add runtime --name smarthome --language python --protocol HTTP   # 自带代码的 runtime(CodeZip)
 # setup-agentcore.py 随后把 agent/ 拷贝进 smarthome/app/smarthome/ 并改写 agentcore.json
 agentcore add memory --name SmartHomeMemory \
   --strategies SEMANTIC,SUMMARIZATION,USER_PREFERENCE,EPISODIC  # 声明 Memory 资源
-agentcore add gateway --name SmartHomeGateway --authorizer-type CUSTOM_JWT ...  # 创建 Gateway
-agentcore add gateway-target --name SmartHomeDeviceControl ...  # 注册 Lambda 工具
-agentcore deploy -y --verbose                            # 构建 CFN stack 并发布
+agentcore add gateway --name SmartHomeGateway --authorizer-type CUSTOM_JWT \
+  --authorizer-configuration '{...}' --enable-semantic-search   # 创建 Gateway
+agentcore add gateway-target --gateway SmartHomeGateway --target-configuration '{...}'  # 注册 Lambda 工具
+agentcore deploy                                         # 构建 CFN stack 并发布
 ```
+
+脚本要求 CLI >= 1.7.0。工程由 `scripts/agentcore_project.py` 创建,资源沿用 CLI 0.x 的命名
+(`<工程>_<runtime>`,`agentcore.json` 里的 `migratedFrom`),所以用 0.x 部署过的环境和全新安装
+得到的资源名一致。用 0.x 部署过的环境升级 CLI 后要先迁移一次:
+
+```bash
+./venv/bin/python scripts/migrate-agentcore-projects.py          # 只出计划
+./venv/bin/python scripts/migrate-agentcore-projects.py --apply  # 逐个工程执行 agentcore migrate
+```
+
+迁移只改工程文件和栈里的逻辑 ID,不部署,但每个 runtime 会多出一个配置相同的版本(UPDATING 约 4.5 分钟),
+refactor 偶发回滚时重跑同一条命令即可。细节、实测数据和排错见
+[部署手册「AgentCore CLI 1.x」一节](agentcore-deploy-runbook.md#agentcore-cli-1x2026-12-18-起-实测版本-170)。
+
+主 Agent 每次部署后,`restore-text-runtime-config.py` 还会核对工具网关的 Policy Engine 是否仍挂着:
+CloudFormation 更新网关时会把它摘掉且不报错(同一节有说明)。
 
 > 只改了 `agent/` 代码、想单独跑 `agentcore deploy` 时,必须先跑 `./venv/bin/python scripts/sync-agent-code.py`(详见 §2.5)。
 
@@ -99,7 +117,7 @@ bash scripts/06-deploy-agentcore.sh
 ./venv/bin/python scripts/sync-agent-code.py          # 加 --check 只检测不修改
 
 # 2. 部署
-cd .agentcore-project/smarthome && agentcore deploy -y && cd -
+cd .agentcore-project/smarthome && agentcore deploy && cd -
 
 # 3. 把 CLI 抹掉的配置补回去(env、CUSTOM_JWT、Authorization 白名单、/mnt/workspace),并回读校验
 ./venv/bin/python scripts/restore-text-runtime-config.py
@@ -116,9 +134,11 @@ cd .agentcore-project/smarthome && agentcore deploy -y && cd -
 > `["opentelemetry-instrument", "voice_agent.py"]`,由第 5 步设置。以前它从自己的 CLI 项目部署,
 > 两件事都静默地坏了:`sync-agent-code.py --voice` 写的是一个不存在的目录
 > (`.agentcore-project/smarthomevoice/`,实际在 `voice-workdir/` 下),所以语音那份拷贝好几个月没
-> 更新过,缺 `a2a_groups`、`memory_actor`、`skill_policy`、`model_provider` 等模块;新版 CLI 又把
+> 更新过,缺 `a2a_groups`、`memory_actor`、`skill_policy`、`model_provider` 等模块;旧版 CLI 又把
 > 那个项目的 `agentcore.json` 改写成 `runtimes: []` 加一个 `harnesses` 条目,在那里 deploy 不会更新
-> runtime,还可能把它删掉。只有完整 provision(`setup-agentcore.py`)会新建语音项目来创建 runtime。
+> runtime,还可能把它删掉。迁移到 CLI 1.x 之后这个项目是正常的 1.x 项目,但它的模板仍然和线上的语音
+> runtime 不一致,在那里 deploy 会改掉代码包、生命周期和协议配置。只有完整 provision
+> (`setup-agentcore.py`)会新建语音项目来创建 runtime。
 
 **第 1 步为什么必须:** `.agentcore-project/smarthome/app/smarthome/` 是 `agent/` 的一份
 **拷贝**,不是链接;只有 `setup-agentcore.py` 会刷新它,而 `agentcore deploy` 打包的就是
@@ -138,7 +158,7 @@ diff -rq --exclude=tests --exclude=__pycache__ agent .agentcore-project/smarthom
 
 **第 3 步为什么必须:** `agentcore deploy` 会抹掉 CLI 不认识的环境变量、`protocolConfiguration`、
 header allowlist 和 `/mnt/workspace` 挂载;如果 `agentcore.json` 没声明 JWT authorizer,还会把 runtime
-打回 AWS_IAM(`setup-agentcore.py` 现在会在 `agentcore.json` 里声明它,CLI 0.26 部署时会保留)。白名单
+打回 AWS_IAM(`setup-agentcore.py` 会在 `agentcore.json` 里声明它,部署时会保留)。白名单
 里没有 `Authorization` 时,边缘会吃掉这个头,容器看不到身份,每一轮都被拒。脚本写回的变量是 7 个固定项(`AWS_REGION`、`MODEL_ID`、
 `NOVA_SONIC_MODEL_ID`、`BYPASS_TOOL_CONSENT` 和三张表名)加上容器自验 token 用的
 `COGNITO_USER_POOL_ID`、`COGNITO_APP_CLIENT_IDS`,以及按状态文件解析出的
@@ -350,7 +370,7 @@ KB 也是这一条(2026-10-02 起)。之前 KB 按 email 分区,比较的是 tok
 
 > 品牌层的**屏蔽**在用户页上撤不掉(forbid 优先)。要给某个用户放开品牌屏蔽的工具,只能改品牌层。页面算出的"最终结果"和 API 返回的 `effective` 不一致时会直接告警,以 API 为准。
 
-> **每个 Gateway 工具旁边会列出"谁在用它"。** 撤销一个工具的影响面不止聊天:撤掉 `control_device` 会同时停掉该用户的聊天指令、**定时场景**、灯效子 Agent 和设备控制子 Agent。这一列是从各 Agent 自己声明的工具清单生成的(子 Agent 的 `tools.py` 里的 `WANTED`,主 Agent 的 `scoped_suffixes`),不是手写的表 —— 手写的表会在某个 Agent 改工具时**静默过期**,页面照样渲染,只是答案错了。
+> **每个 Gateway 工具旁边会列出"谁在用它"。** 撤销一个工具的影响面不止聊天:撤掉 `control_device` 会同时停掉该用户的聊天指令(包括点名执行已保存的场景)、灯效子 Agent 和设备控制子 Agent。这一列是从各 Agent 自己声明的工具清单生成的(子 Agent 的 `tools.py` 里的 `WANTED`,主 Agent 的 `scoped_suffixes`),不是手写的表 —— 手写的表会在某个 Agent 改工具时**静默过期**,页面照样渲染,只是答案错了。
 >
 > | Gateway 工具 | 使用者 |
 > |---|---|
@@ -361,7 +381,7 @@ KB 也是这一条(2026-10-02 起)。之前 KB 按 email 分区,比较的是 tok
 > | `query_knowledge_base` | `smarthome`、`sha2aqa` |
 > | `navigate_to_page` | `smarthome` |
 >
-> **定时场景受同一套授权约束** —— 这是刻意设计的,不是副作用。执行 Lambda 完全没有 IoT 权限,它以场景所属用户的身份过 Gateway,所以撤销 `control_device` 之后该用户的 07:30 自动化也会停(实测验证过:撤销 → 策略 ACTIVE → 触发 → 被拒、设备未动、拒绝原因写回场景行)。
+> **已保存的场景受同一套授权约束** —— 这是刻意设计的,不是副作用。场景编排子 Agent 完全没有设备权限,场景的动作由主 Agent 以当前登录用户的身份逐条调用 `control_device`,所以撤销 `control_device` 之后该用户也无法再执行自己保存的场景。场景不会自动执行,不存在另一条需要单独管控的执行路径(§9.6)。
 
 > **⚠️ 保存成功不等于授权生效 —— 一定要复核策略状态。**
 >
@@ -899,74 +919,81 @@ system prompt**。编辑器与 Prompt 页是同一个组件,所以"恢复默认"
 
 ---
 
-## 9.6 场景联动与定时自动化
+## 9.6 场景联动与保存场景
 
 用户在 chatbot 里说"每天晚上 11 点关灯、风扇调到 1 档",主 Agent 委派给
-**场景编排子 Agent**,后者把它存成一个场景(触发器 + 设备动作),
-EventBridge Scheduler 到点触发执行。
+**场景编排子 Agent**,后者把它存成一个场景(触发条件 + 设备动作)。
 
-### 9.6.1 授权链:定时任务不是后门
+**场景只是一份保存下来的定义,系统不会自动执行它。** 触发条件照常校验、保存和展示,
+但没有任何组件会在 23:00、日落或温度越线时去执行。子 Agent 在保存带触发条件的场景时会
+明确告诉用户这一点。
+
+### 9.6.1 执行方式:只在用户点名时执行
 
 ```
-EventBridge Scheduler
-  ├── 每个时间型场景一条 cron
-  └── 一条 5 分钟巡检(阈值型触发器没有"点"可以定)
+用户(已登录):"执行睡眠模式"
         ↓
-  smarthome-scenario-runner  ← 完全没有 IoT 权限
-        ↓  用场景所属用户的身份
-  Gateway → Cedar → iot-control → MQTT
+  主 Agent ──A2A──▶ 场景编排子 Agent
+        │              run_scenario → 返回场景的设备动作(子 Agent 没有任何设备权限)
+        ↓
+  control_device(每个动作调用一次)
+        ↓
+  工具 Gateway(该用户的 exchange 后 access token)→ Cedar → iot-control → MQTT
 ```
 
-参考设计里写的是"Lambda 直接调 iot-control,不经过 LLM"。那样定时场景就会成为
-**唯一一条 Cedar 看不到的设备控制路径** —— 管理员在 Tool Policy 里撤销某用户的
-`control_device`,他的聊天指令会停,但 07:30 的自动化不会。所以执行 Lambda 走
-Gateway、以用户身份、受同一套策略约束。
+这是场景动作唯一的执行路径,和用户手打指令是同一条授权链。管理员在 Tool Policy 里撤销
+某用户的 `control_device`,他的聊天指令和他保存的场景会一起停,不需要另外同步任何东西。
+任何触发类型的场景都可以这样执行,包括保存时写了"每天 23:00"的场景。
 
-### 9.6.2 定时执行需要一份用户凭证(这是真实的新增攻击面)
+### 9.6.2 为什么去掉了定时执行
 
-以"不在线的用户"的身份执行需要凭证。系统存的是该用户的 Cognito **refresh token**(执行时用
-`REFRESH_TOKEN_AUTH` 换出 Gateway 接受的 idToken),**这确实是一份 30 天有效的用户凭证落在了系统里**。
-为什么不用 workload token 或直接问 Cedar(都实测过,都不行),见架构文档
+早期版本有一个场景执行 Lambda(`smarthome-scenario-runner`):EventBridge Scheduler 到点触发,
+它以场景所属用户的身份调用工具 Gateway。这条路径已经**连同它的排程、Scheduler 角色、token exchange
+客户端和存储的凭证一起移除**。
+
+以"不在线的用户"的身份执行需要凭证。当时实测过三种做法(workload token 被 Gateway 以 401 拒绝;
+Cedar 没有可直接调用的公开 API),唯一可行的是存下该用户的 Cognito **refresh token**。它带来两个
+任何收敛措施都消除不了的代价:
+
+- **一份 30 天有效的用户凭证落在存储里**(`smarthome/scenario-tokens/{sub}`,一个用户一个 secret)。
+  加密和最小读权限只能缩小能拿到它的范围;拿到它的人就是这个用户,直到它过期或被吊销;
+- **一个能在用户不在场时替用户行动的组件**。其余所有调用 Gateway 的一方,手里都是为用户正在进行的
+  对话签发的 token,浏览器持有的 token 不会越过入口;执行 Lambda 是唯一的例外。
+
+这两点正是 token exchange 改造要消除的,所以执行 Lambda 被移除。完整的取舍见架构文档
 [The credential, and why it is a real tradeoff](architecture-and-design.md#the-credential-and-why-it-is-a-real-tradeoff)。
 
-对应的收敛措施(运维核对时逐条看):
+> **从带执行 Lambda 的版本升级时的清理**:CloudFormation 会删除 Lambda、它的角色、
+> `smarthome-scenario-sweep` / `smarthome-scenario-solar` 两条排程和 exchange 客户端,但**不会**清理
+> 运行时创建的资源:`smarthome-scenarios` 排程组里的 `scn-*` 排程(由 admin API 在对账时创建),
+> 以及 `smarthome/scenario-tokens/*` 下的 secret。这两类需要手动删除。排程组本身保留,
+> A2A 授权对账任务(`smarthome-a2a-grant-sweep`)还在用它。
 
-- 存在 Secrets Manager,专用的客户托管 KMS 密钥(已开启轮换);
-- **一个用户一个 secret**(`smarthome/scenario-tokens/{sub}`),可单独吊销;
-- 只有执行 Lambda 的 role 能读,且 `kms:Decrypt` 用 `kms:ViaService` 收窄;
-- **绝不写日志**;
-- 没有存 token 的用户,其定时场景直接不执行(fail closed)。
-
-> **排障**:场景报"没有可用的调度凭证",但 secret 明明存在 → 多半是执行 role 缺
-> `kms:Decrypt`(客户托管密钥下 `GetSecretValue` 被 **KMS** 拒绝),而不是 secret 丢了。
-
-### 9.6.3 触发器支持哪五种
+### 9.6.3 可以保存哪五种触发条件
 
 | 类型 | 例子 | 说明 |
 |------|------|------|
-| `time` | 每天 23:00 | 24 小时制 `HH:MM`,**按 owner 自己的时区调度**。时区来自 Identity 页的「Timezone / Location」;没设过的用户回退到 UTC。EventBridge Scheduler 的 `ScheduleExpressionTimezone` 直接接受 IANA 名称(如 `Asia/Shanghai`),所以不需要我们自己换算 —— 也因此 DST 是平台负责的 |
-| `solar` | 每天日落时 | 日出/日落,由 owner 的经纬度算出(`shared/solar.py`,NOAA 公式),支持 ±240 分钟偏移。**需要先在 Identity 页填经纬度**,否则这个场景无法排期(Reconcile 会把它列进 `failed` 并说明原因)。cron 是绝对 UTC 时刻,所以这类 schedule 的 `ScheduleExpressionTimezone` 固定为 `UTC` —— 再叠一层本地时区会把偏移算两次。每天 00:10 UTC 有一个 `ScenarioSolarRecompute` 定时任务重算次日时刻 |
+| `time` | 每天 23:00 | 24 小时制 `HH:MM` |
+| `solar` | 每天日落时 | `sunrise` / `sunset`,支持 ±240 分钟偏移。不需要用户的位置信息:系统不计算日出日落时刻,和其他类型一样只保存定义 |
 | `device_state` | 风扇打开时 | subject 必须是真实 device id |
-| `sensor` | 温度高于 27 | 真传感器阈值(`temperature` / `humidity` / `pm25` / `co2`)。**必须显式写 above 还是 below** —— "高于 26"和"低于 26"是两个相反的场景,猜错会让它在完全错误的时机触发 |
-| `manual` | 「观影模式」 | 一键指令:**不建任何 schedule**,只有用户点名叫它时才执行。所以 Reconcile 的孤儿清理必须把 `manual` 排除在外,否则会把它当成"多余的 schedule"处理 |
+| `sensor` | 温度高于 27 | 传感器阈值(`temperature` / `humidity` / `pm25` / `co2`)。**必须显式写 above 还是 below** —— "高于 26"和"低于 26"是两个相反的场景 |
+| `manual` | 「观影模式」 | 一键指令:没有触发条件,用户点名时执行 |
 
-条件型触发器按**边沿**触发而非电平:场景行上的 `lastReading` 保证"温度高于 27"
-只在跨过阈值时执行一次,而不是整个下午每 5 分钟执行一次。
+五种类型的存储方式相同,**都不会被系统自动执行**;触发条件是场景定义的一部分,用来说明用户的
+本意,并随导出 / 导入往返。Identity 页原有的「Timezone / Location」列和对应的用户设置已随
+定时执行一并移除:它们只为调度器服务,现在没有任何组件读取。
 
 ### 9.6.4 运维要点
 
 - **场景存在独立的 `smarthome-scenarios` 表**,不在万能表 `smarthome-skills` 里。
   原因是授权而非整洁:场景 Agent 需要**写**权限,而万能表里放着治理它自己的
   `__permissions__` 和 `__prompt_*__` 行 —— 能改这些的 agent 等于自己管自己。
-- **改动场景后需要对账 Scheduler**:调用
-  `GET /registry/records?action=sync-schedules`。它是**对账**而不是增量更新,
-  所以"场景删了但 schedule 还在空转"这种孤儿会在下次对账时自愈。
-- **`lastRunAt` / `lastRunOk` 写在场景行上**。没有这个,"07:30 到底跑了没有"
-  只能翻 CloudWatch —— 而那个时间点没人在看。
-- 想立刻验证一个时间型场景,不要等真实时间:直接用 Scheduler 里那条 schedule 的
-  payload 调一次执行 Lambda(它是幂等的,接受的就是 Scheduler 发的同一个入参)。
-  设备模拟器里的**虚拟时钟**只加速模拟器自身的时间(传感器曲线 + 屏幕上的钟),
-  **不会**改变 AWS 侧的真实触发时间。
+- **Scenarios 页只读**:列出所有用户的场景(所属用户、触发条件、设备动作数、状态、创建者),
+  没有排程列和「最近执行」列,也没有「同步定时任务」按钮。`sync-schedules` 接口已移除。
+- 旧版本写在场景行上的 `lastRunAt` / `lastRunOk` / `lastRunDetail` 字段可能还留在历史数据里,
+  页面不再展示,导出也不包含它们。
+- 想验证一个场景的动作,在 chatbot 里以该用户登录并点名执行它(「执行睡眠模式」)。
+  设备模拟器里的**虚拟时钟**只加速模拟器自身的时间(传感器曲线 + 屏幕上的钟),不会触发任何场景。
 
 ### 9.6.5 场景即代码(导出 / 导入 JSON)
 
@@ -980,20 +1007,20 @@ Gateway、以用户身份、受同一套策略约束。
 
 三个运维要点:
 
-1. **导入只存,不排期。** 导入完请自己点一次「同步定时任务」。这是刻意的:解析一份
-   文档不应该顺带开始触发自动化。返回里也写明了这句话。
+1. **导入的场景只是存为定义,不会自动执行。** 和 chatbot 里保存的场景一样,由所属用户在对话里
+   点名执行。返回里也写明了这句话。
 2. **校验走 Agent 用的同一份代码**(`scenarios.build_scenario`)。所以导入的场景不可能
-   存下一个执行端随后会拒绝的动作 —— 另写一份导入校验就是第二套「什么算合法」的定义,
-   而它一定会和第一套发散,发散的表现是「场景存得干干净净、到点什么也不做」。2026-10-02 起
+   存下一个 `control_device` 随后会拒绝的动作 —— 另写一份导入校验就是第二套「什么算合法」的定义,
+   而它一定会和第一套发散,发散的表现是「场景存得干干净净、用户执行时才失败」。2026-10-02 起
    同样按场景所属用户的**品牌设备目录**校验(§4.6):点名品牌外设备的场景存不进去;所属用户的品牌
    读不出来时整份导入返回 409。
 3. **逐条报结果,不是全或全无。** 一份文档里有一条 trigger 写错,不该让用户丢掉另外
    五条;返回里会指明是第几条、错在哪。
 
-> ⚠️ **场景行按 Cognito `sub` 存,不是按邮箱。** 这是 A2A Agent 写入时用的 key,也是
-> runner 读取时用的 key —— 而 admin API 其他所有地方(设置、prompt、A2A 授权)都按
+> ⚠️ **场景行按 Cognito `sub` 存,不是按邮箱。** 这是 A2A Agent 写入和读取时用的 key
+> —— 而 admin API 其他所有地方(设置、prompt、A2A 授权)都按
 > **邮箱**存。填邮箱时导出会自动解析成 sub;导入则**必须**解析成功,解析不出来会直接
-> 报错拒绝。原因是:按邮箱存会「成功」,然后产出一个在页面上看得见、但 runner 永远不读
+> 报错拒绝。原因是:按邮箱存会「成功」,然后产出一个在页面上看得见、但所属用户永远找不到
 > 的场景 —— 那比一个说清原因的报错难查得多。
 
 ### 9.6.6 结构化输出(JSON 模式)
@@ -1069,7 +1096,7 @@ Agent 做场景时它就会用暖色调。
 
 ### 9.6.10 示例提示词库(Chatbot)
 
-Chatbot 输入框左侧有一个图标按钮,打开右侧的**示例提示词抽屉**:67 条示例、19 个能力
+Chatbot 输入框左侧有一个图标按钮,打开右侧的**示例提示词抽屉**:74 条示例、21 个能力
 分组(以 `shared/prompt-examples.json` 为准)、可按中英文搜索。点一条示例只会把它**填进输入框**,不会直接发出去 —— 演示时讲解
 者需要先说明这条要演什么。
 

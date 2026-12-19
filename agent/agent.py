@@ -60,11 +60,18 @@ if not GATEWAY_URL:
             GATEWAY_URL = val
         elif key.startswith("AGENTCORE_GATEWAY_") and key.endswith("_ARN"):
             GATEWAY_ARN = val
+# agentcore CLI 1.x sets the gateway's bare URL where 0.x set its MCP endpoint
+# (this gateway is declared with protocolType None). The restore script rewrites
+# the variable after a deploy; until it has, the bare URL would connect and list
+# no tools, so take either form.
+if GATEWAY_URL and not GATEWAY_URL.rstrip("/").endswith("/mcp"):
+    GATEWAY_URL = GATEWAY_URL.rstrip("/") + "/mcp"
 
 # The web-search gateway, which is a SECOND gateway in a DIFFERENT region because
 # the `web-search` connector is only offered in us-east-1. Its tools are reached
-# with the same end-user idToken — the gateway's Cognito authorizer points at the
-# us-west-2 user pool's discovery URL, which is region-independent.
+# with the same exchanged token as the tools gateway (one audience for both) — the
+# gateway's Cognito authorizer points at the us-west-2 user pool's discovery URL,
+# which is region-independent.
 #
 # Read from an explicit variable rather than the AGENTCORE_GATEWAY_*_URL scan
 # above: that scan takes the LAST match it happens to iterate over, so leaving
@@ -441,6 +448,22 @@ failure.
 The one exception is when the user asked only to SAVE a scene for later. Then say
 it is saved and do not apply anything — but that is the user declining execution,
 not you skipping it.
+
+A saved scene is a stored definition and NOTHING runs it. There is no scheduler,
+no sunrise or sunset clock and no sensor watcher: a scene saved with a time, a
+sunrise/sunset, a device-state or a sensor trigger does not start when that
+moment comes. It runs only when the user asks for it by name, in a chat like this
+one. So whenever you confirm that a scene was saved or changed:
+
+  1. Say, in one short sentence, that it will not run by itself and that the user
+     starts it by asking ("run <scene name>").
+  2. Never describe it as something that will happen at its trigger. "It will
+     turn the fan on at sunset", "the purifier starts when it gets hot" and
+     calling it an automation that runs on its own are false promises: the user
+     waits for a device that never moves.
+
+The specialist's reply says the same thing. Keep that sentence when you report
+back; do not drop it to sound friendlier.
 """
 
 
@@ -604,8 +627,8 @@ def get_mcp_tools(mcp_client):
 
 
 def _claims_from_auth(auth_header: str | None) -> dict:
-    """The claims of the forwarded idToken, unverified — the runtime and
-    `caller.verified_caller` have already verified it. `{}` when unreadable."""
+    """The claims of this turn's derived token, read without verifying again —
+    `caller.verified_caller` minted and verified it. `{}` when unreadable."""
     if not auth_header:
         return {}
     try:
@@ -624,17 +647,17 @@ def _claims_from_auth(auth_header: str | None) -> dict:
 
 
 def _extract_sub_from_auth(auth_header: str | None) -> str | None:
-    """Decode the Cognito `sub` from the forwarded idToken. Used to scope
+    """Decode the Cognito `sub` from this turn's derived token. Used to scope
     MCP tool calls (device control, device discovery) so the LLM cannot
-    forge another user's identity — the sub comes from a token the runtime
-    has already validated."""
+    forge another user's identity — the sub comes from a token
+    `caller.verified_caller` has already verified."""
     sub = _claims_from_auth(auth_header).get("sub")
     return sub if sub else None
 
 
 def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=None,
                  headers=None, on_event=None, json_output=False, user_key=None,
-                 brand=None):
+                 brand=None, tokens=None):
     """One agent turn.
 
     Two identities, deliberately separate. `actor_id` names the AgentCore Memory
@@ -645,7 +668,14 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
     reading per-user rows by email is the cross-brand leak this split closes.
     `brand` picks the brand layer of every layered object; omitted, it is the
     token's brand claim.
+
+    `auth_header` is the verified token this turn reads its claims from: an access
+    token exchanged for this user, never the idToken. `tokens` is the
+    `caller.Caller` behind it; it supplies a CURRENT token for each gateway call
+    instead of that one fixed header, because a derived token lasts five minutes and
+    a turn can outlast it. Only a unit test calls this without `tokens`.
     """
+    gateway_auth = tokens.gateway_auth() if tokens is not None else None
     if user_key is None:
         user_key = _extract_sub_from_auth(auth_header) or ""
     if brand is None:
@@ -679,15 +709,21 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
 
     if GATEWAY_URL:
         gw_headers = {}
-        if auth_header:
+        if gateway_auth is not None:
+            logger.info("Gateway calls carry a token exchanged for this user, per request")
+        elif auth_header:
+            # No Caller behind the header (a unit test): the derived token as given.
             gw_headers["Authorization"] = auth_header
-            logger.info("Forwarding user JWT to gateway for policy evaluation")
+            logger.info("Gateway calls carry this turn's exchanged token as a fixed header")
         else:
             logger.warning("No Authorization header available — gateway per-user policies won't apply")
         # `url=`/`headers=` lets strands own the transport. The previous form built
         # it from `mcp.client.streamable_http.streamablehttp_client`, which mcp 2.x
         # removed; that import failing at module load was the 2026-09-18 outage.
-        mcp_client = MCPClient(url=GATEWAY_URL, headers=gw_headers or None)
+        # `auth_provider=` (an httpx.Auth) asks for the bearer on every request.
+        gw_client_auth = ({"auth_provider": gateway_auth} if gateway_auth is not None
+                          else {"headers": gw_headers or None})
+        mcp_client = MCPClient(url=GATEWAY_URL, **gw_client_auth)
         # ExitStack rather than nested `with`: web search is a second gateway and a
         # second client, and it must be able to fail without taking the device
         # tools down with it. A nested `with` would put the whole tool-assembly
@@ -707,8 +743,7 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
             # include it. That is why there is no skill-name check here.
             if WEBSEARCH_GATEWAY_URL:
                 try:
-                    ws_client = MCPClient(url=WEBSEARCH_GATEWAY_URL,
-                                          headers=gw_headers or None)
+                    ws_client = MCPClient(url=WEBSEARCH_GATEWAY_URL, **gw_client_auth)
                     _gw_stack.enter_context(ws_client)
                     ws_tools = get_mcp_tools(ws_client)
                     mcp_tools = mcp_tools + ws_tools
@@ -1002,12 +1037,17 @@ def invoke_agent(prompt, session_id="default", actor_id="default", auth_header=N
                         a2a_tools = build_a2a_tools(
                             grants=grants,
                             registry_id=os.environ["REGISTRY_ID"],
-                            # The user's own token IS the credential now. The
-                            # sub-agent's authorizer validates it and checks the
-                            # grant claim, so there is no separate service token.
-                            # Pinned in the tool closure, never a parameter the LLM
-                            # can set.
-                            user_token=auth_header,
+                            # A token that names the user IS the credential: the
+                            # sub-agent's authorizer checks the grant claim on it,
+                            # so there is no separate service token. Pinned in the
+                            # tool closure, never a parameter the LLM can set. A
+                            # callable: each delegation asks for a token minted for
+                            # the A2A gateway's audience with enough life for the
+                            # specialist's whole turn. (The fixed header is the
+                            # no-exchanger case, which only a unit test produces.)
+                            user_token=(tokens.a2a_bearer
+                                        if getattr(tokens, "exchanger", None) is not None
+                                        else auth_header),
                             # This turn's runtime session id, forwarded so the
                             # specialist's logs join to this turn and it can read
                             # the session summary. Not a credential, but pinned in
@@ -1497,7 +1537,7 @@ def handle_invocation(payload, context):
                 effect_response = invoke_agent(
                     effect_prompt, session_id=session_id, actor_id=actor_id,
                     auth_header=auth_header, headers=request_headers,
-                    user_key=user_key, brand=who.brand)
+                    user_key=user_key, brand=who.brand, tokens=who)
             except Exception:
                 # The caption is a real answer on its own, so a failure here
                 # degrades to it rather than losing the turn.
@@ -1529,12 +1569,12 @@ def handle_invocation(payload, context):
     if payload.get("stream"):
         return _stream_invocation(prompt, session_id, actor_id, auth_header,
                                   request_headers, json_output=json_output,
-                                  user_key=user_key, brand=who.brand)
+                                  user_key=user_key, brand=who.brand, tokens=who)
 
     response = invoke_agent(prompt, session_id=session_id, actor_id=actor_id,
                             auth_header=auth_header, headers=request_headers,
                             json_output=json_output, user_key=user_key,
-                            brand=who.brand)
+                            brand=who.brand, tokens=who)
     return {"response": response, "status": "success",
             # Echoed so a caller can tell a JSON-mode reply from a prose one
             # without re-reading its own request — a script that fed a prose reply
@@ -1543,7 +1583,7 @@ def handle_invocation(payload, context):
 
 
 def _stream_invocation(prompt, session_id, actor_id, auth_header, request_headers,
-                       json_output=False, user_key=None, brand=None):
+                       json_output=False, user_key=None, brand=None, tokens=None):
     """Yield SSE frames: `progress` per tool call, then one `answer`.
 
     A generator, so BedrockAgentCoreApp wraps it in a StreamingResponse. The agent
@@ -1569,6 +1609,7 @@ def _stream_invocation(prompt, session_id, actor_id, auth_header, request_header
                 auth_header=auth_header, headers=request_headers,
                 on_event=lambda kind, detail: events.put((kind, detail)),
                 json_output=json_output, user_key=user_key, brand=brand,
+                tokens=tokens,
             )
             events.put(("answer", answer))
         except Exception as exc:  # noqa: BLE001

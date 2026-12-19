@@ -2,7 +2,7 @@
 
 The Tool Policy page shows, next to each Gateway tool, which agents call it — so
 an administrator can see that revoking `control_device` stops the user's chat
-commands, their scheduled scenes AND two specialists, rather than discovering that
+commands AND the specialists that call it, rather than discovering that
 afterwards.
 
 That map is generated from source (`scripts/gen-tool-consumers.py`) because the

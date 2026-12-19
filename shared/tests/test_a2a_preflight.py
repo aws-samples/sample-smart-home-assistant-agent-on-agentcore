@@ -40,11 +40,16 @@ DIRECT = ("https://bedrock-agentcore.us-west-2.amazonaws.com/runtimes/"
           + ARN.replace(":", "%3A").replace("/", "%2F") + "/invocations")
 
 
+# The door: what the A2A gateway mints for sub-agents and the client it mints through.
+# CLIENT is an APP client, kept only to build doors that wrongly name it.
+EXCHANGE = {"audience": "smarthome-agents", "client": "gw-exchange-client"}
+
+
 @pytest.fixture
 def manifest():
     return a2a_manifest.build(
         region="us-west-2", registry_id="Zuy3YNKrPQ5uwE9t", user_pool_id=POOL,
-        app_client_id=CLIENT, discovery_url=DISCOVERY, gateway_url=GW)
+        discovery_url=DISCOVERY, gateway_url=GW, exchange=EXCHANGE)
 
 
 @pytest.fixture
@@ -134,7 +139,7 @@ def test_preflight_and_the_approval_gate_reach_the_same_verdict(
     authorizer = mutate(copy.deepcopy(pf.expected_authorizer(card, manifest)))
 
     pre_blocking = pf.is_blocking(pf.check_authorizer(card, authorizer, manifest))
-    gate_findings = conf.check(card, _conf_shaped(authorizer), DISCOVERY, CLIENT)
+    gate_findings = conf.check(card, _conf_shaped(authorizer), DISCOVERY, CLIENT, EXCHANGE)
     gate_blocking = conf.worst_severity(gate_findings) in (conf.OPEN, conf.CLOSED)
 
     assert pre_blocking == gate_blocking, (
@@ -360,16 +365,24 @@ def test_an_arbitrary_url_blocks(card, manifest):
 # The authorizer's classic mistakes
 # ---------------------------------------------------------------------------
 
-def test_allowedClients_gets_its_own_finding(card, manifest):
-    """The single most common silent failure. Folding it into a generic audience
-    complaint would hide the one sentence that explains it."""
+def test_putting_the_audience_in_allowedClients_blocks_on_both_counts(card, manifest):
+    """The two fields validate different claims (`aud` and `client_id`) and are easy
+    to swap. A door with the audience filed under allowedClients admits nobody, and
+    each half of the mistake gets its own sentence."""
     authorizer = pf.expected_authorizer(card, manifest)
     inner = authorizer["customJWTAuthorizer"]
     inner["allowedClients"] = inner.pop("allowedAudience")
     findings = pf.check_authorizer(card, authorizer, manifest)
-    assert "uses-allowedClients" in _blocking_codes(findings)
-    assert "client_id" in next(
-        f["detail"] for f in findings if f["code"] == "uses-allowedClients")
+    assert {"wrong-audience", "wrong-client"} <= _blocking_codes(findings)
+
+
+def test_a_manifest_that_publishes_no_client_cannot_bless_a_door(card, manifest):
+    """Without the gateway's client the manifest describes a door any exchanger walks
+    through. That is a manifest defect to report, not a rule to skip."""
+    authorizer = pf.expected_authorizer(card, manifest)
+    manifest["authorizer"].pop("allowedClients")
+    findings = pf.check_authorizer(card, authorizer, manifest)
+    assert "manifest-incomplete" in _blocking_codes(findings)
 
 
 def test_no_customClaims_is_a_RISK_because_the_symptom_is_that_it_works(
@@ -510,3 +523,57 @@ def test_a_manifest_without_the_template_reports_nothing(card, manifest):
     findings = pf.check(card, manifest)
     assert not [f for f in findings if "security" in f["code"]]
     assert "manifest-incomplete" not in _codes(findings)
+
+
+def test_the_retired_idtoken_scheme_is_named_for_what_it_is(card, manifest):
+    """The second declaration to outlive its mechanism. A card copied from a 3.0
+    manifest still says "send the user's id token", which every door now refuses."""
+    card["securitySchemes"] = {"endUserIdToken": {
+        "type": "openIdConnect", "openIdConnectUrl": DISCOVERY,
+        "description": "Send the END USER's own OIDC id token"}}
+    card["security"] = [{"endUserIdToken": []}]
+    findings = pf.check(card, manifest)
+    hit = next(f for f in findings if f["code"] == "card-security-mismatch")
+    assert hit["severity"] == pf.NOTE and not pf.is_blocking(findings)
+    assert "retired" in hit["detail"] and "refused at the door" in hit["detail"]
+    assert a2a_manifest.SECURITY_SCHEME_NAME in hit["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The door: the manifest publishes it for the gateway's token
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def exchange_manifest(manifest):
+    return manifest
+
+
+def test_under_exchange_the_published_template_is_clean(card, exchange_manifest):
+    authorizer = pf.expected_authorizer(card, exchange_manifest)
+    assert authorizer["customJWTAuthorizer"]["allowedClients"] == ["gw-exchange-client"]
+    assert pf.check_authorizer(card, authorizer, exchange_manifest) == []
+
+
+@pytest.mark.parametrize("mutate,label", [
+    (lambda a: a, "the published template"),
+    (lambda a: _set(a, "allowedAudience", [CLIENT]), "the old idToken door"),
+    (lambda a: _set(a, "allowedClients", ["someone-else"]), "the wrong client"),
+    (lambda a: _drop(a, "allowedClients"), "the audience without the client"),
+    (lambda a: _set(_drop(a, "allowedClients"), "allowedAudience",
+                    [CLIENT, "smarthome-agents"]), "both doors, mid-migration"),
+    (lambda a: _drop(a, "customClaims"), "no customClaims"),
+])
+def test_under_exchange_preflight_and_the_gate_reach_the_same_verdict(
+        card, exchange_manifest, mutate, label):
+    authorizer = mutate(copy.deepcopy(pf.expected_authorizer(card, exchange_manifest)))
+    pre_blocking = pf.is_blocking(pf.check_authorizer(card, authorizer, exchange_manifest))
+    gate_findings = conf.check(card, _conf_shaped(authorizer), DISCOVERY, CLIENT, EXCHANGE)
+    gate_blocking = conf.worst_severity(gate_findings) in (conf.OPEN, conf.CLOSED)
+    assert pre_blocking == gate_blocking, (label, [f["code"] for f in gate_findings])
+
+
+def test_under_exchange_an_open_front_door_blocks_and_names_the_fix(card, exchange_manifest):
+    authorizer = _drop(pf.expected_authorizer(card, exchange_manifest), "allowedClients")
+    findings = pf.check_authorizer(card, authorizer, exchange_manifest)
+    assert [(f["code"], f["severity"]) for f in findings] == [("front-door-open", pf.BLOCK)]
+    assert "gw-exchange-client" in findings[0]["detail"]

@@ -19,8 +19,8 @@ more calls with intermediate results carried between them, which is the shape of
 work that belongs behind its own context window rather than inline in the
 orchestrator's.
 
-Same identity model as every other tool-using sub-agent: the caller's own idToken
-goes to the Gateway, Cedar evaluates the real end user, and this runtime holds no
+Same identity model as every other tool-using sub-agent: a token exchanged for the
+caller goes to the Gateway, Cedar evaluates the real end user, and this runtime holds no
 device permissions of its own. See common/gateway_tools.py.
 """
 

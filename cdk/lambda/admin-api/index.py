@@ -420,17 +420,16 @@ def list_users(_event):
 def get_settings(event):
     """GET /settings/{userId} — return user settings.
 
-    Two models plus the user's place in the world: `timezone` decides when "every
-    night at 23:00" actually fires, and the coordinates are what make "at sunset"
-    computable at all (see shared/solar.py).
+    The user's model choices: `modelId` (text agent), the endpoint that serves it
+    and `visionModelId` (image captioning). There is no timezone or location here
+    any more: both existed for the scene scheduler, which was removed, and nothing
+    reads them (a sunrise or sunset scene is a stored definition like any other).
     """
     path_params = event.get("pathParameters") or {}
     # unquote, like every other handler that takes a userId. An email in a path
     # arrives as `admin%40smarthome.local`, and writing that literal string as the
-    # partition key produces a row the AGENT can never find — it reads by plain
-    # email. That went unnoticed while these settings were only `modelId`, because
-    # the console wrote and read the same escaped key; the coordinates broke the
-    # symmetry, since the agent is the one that reads them.
+    # partition key produces a row the AGENT can never find, and the agent is the
+    # one that reads the model choices stored here.
     user_id = unquote(path_params.get("userId", ""))
     # The row is keyed by sub; the console may pass an email. `userId` in the
     # reply stays what was asked for, `userKey` is what was read.
@@ -441,8 +440,7 @@ def get_settings(event):
     if not item:
         return response(200, {"userId": user_id, "userKey": user_key, "modelId": "",
                               "modelEndpoint": "",
-                              "visionModelId": "", "timezone": "",
-                              "latitude": None, "longitude": None})
+                              "visionModelId": ""})
     return response(200, {
         "userId": user_id,
         "userKey": user_key,
@@ -452,11 +450,6 @@ def get_settings(event):
         # this Lambda; see model_catalog.endpoint_for.
         "modelEndpoint": item.get("modelEndpoint", ""),
         "visionModelId": item.get("visionModelId", ""),
-        "timezone": item.get("timezone", ""),
-        # Decimal is not JSON-serialisable, and the coordinates are stored as
-        # Decimal because DynamoDB rejects a Python float outright.
-        "latitude": _coord_out(item.get("latitude")),
-        "longitude": _coord_out(item.get("longitude")),
     })
 
 
@@ -481,82 +474,15 @@ def get_model_catalog(event):
                               "catalogError": str(exc)})
 
 
-def _coord_out(value):
-    """A stored coordinate as a JSON number, or None when unset."""
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _validate_location(body: dict, existing: dict) -> tuple[dict, str]:
-    """The location fields to store, or an error message.
-
-    Validated here rather than in shared/scenarios.py: that module is pure and
-    deliberately never reads DynamoDB, while these values live in a `__settings__`
-    row. Latitude and longitude are stored as Decimal (DynamoDB rejects float) and
-    only ever together — one without the other computes a sunrise for a place that
-    is half real, which is worse than having none.
-    """
-    from decimal import Decimal, InvalidOperation
-
-    out: dict = {}
-
-    if "timezone" in body:
-        tz = (body.get("timezone") or "").strip()
-        if tz:
-            # Checked against the runtime's own tz database, which is what
-            # Scheduler is effectively validating against too. Accepting an
-            # unknown name here would surface much later as a schedule that
-            # refuses to save.
-            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-            try:
-                ZoneInfo(tz)
-            except (ZoneInfoNotFoundError, ValueError, ModuleNotFoundError):
-                return {}, (f"unknown timezone {tz!r} — use an IANA name such as "
-                            f"'Asia/Shanghai' or 'America/Los_Angeles'")
-            if len(tz) > 50:
-                # Scheduler's ScheduleExpressionTimezone caps at 50 characters.
-                return {}, f"timezone {tz!r} is longer than the 50-character limit"
-        out["timezone"] = tz
-    else:
-        out["timezone"] = existing.get("timezone", "")
-
-    for field, limit in (("latitude", 90), ("longitude", 180)):
-        if field not in body:
-            if existing.get(field) is not None:
-                out[field] = existing[field]
-            continue
-        raw = body.get(field)
-        if raw is None or raw == "":
-            out[field] = None  # explicit clear
-            continue
-        try:
-            value = Decimal(str(raw))
-        except (InvalidOperation, TypeError, ValueError):
-            return {}, f"{field} must be a number"
-        if not -limit <= value <= limit:
-            return {}, f"{field} must be between -{limit} and {limit}"
-        out[field] = value
-
-    lat, lon = out.get("latitude"), out.get("longitude")
-    if (lat is None) != (lon is None):
-        return {}, ("latitude and longitude must be set together — one without "
-                    "the other cannot locate anything")
-    return out, ""
-
-
 def update_settings(event):
     """PUT /settings/{userId} — update user settings.
 
-    Accepts `modelId` (text agent), `visionModelId` (image captioning),
-    `timezone` (IANA name) and `latitude`/`longitude`. Only fields present in the
-    request body are updated; absent fields retain their existing value so callers
-    can patch one without clobbering the others. Passing null or "" for a
-    coordinate clears it.
+    Accepts `modelId` (text agent) and `visionModelId` (image captioning). Only
+    fields present in the request body are updated; absent fields retain their
+    existing value so callers can patch one without clobbering the other.
+
+    The row is rewritten whole, so a timezone or coordinates left on it from
+    before those settings were removed are dropped by the next save.
     """
     path_params = event.get("pathParameters") or {}
     user_id = unquote(path_params.get("userId", ""))  # see get_settings
@@ -566,9 +492,6 @@ def update_settings(event):
     existing = table.get_item(Key={"userId": user_key, "skillName": "__settings__"}).get("Item") or {}
     model_id = body.get("modelId", existing.get("modelId", ""))
     vision_model_id = body.get("visionModelId", existing.get("visionModelId", ""))
-    location, err = _validate_location(body, existing)
-    if err:
-        return response(400, {"error": err})
     ts = now_iso()
 
     # Resolve the endpoint here, at the moment the model is chosen, so the agent
@@ -593,15 +516,8 @@ def update_settings(event):
         "modelId": model_id,
         "modelEndpoint": model_endpoint,
         "visionModelId": vision_model_id,
-        "timezone": location["timezone"],
         "updatedAt": ts,
     }
-    # Omit a cleared coordinate rather than writing null: `attribute_exists` is how
-    # the agent tools ask "does this user have a location", and a null would answer
-    # yes.
-    for field in ("latitude", "longitude"):
-        if location.get(field) is not None:
-            item[field] = location[field]
 
     table.put_item(Item=item)
     return response(200, {
@@ -609,9 +525,6 @@ def update_settings(event):
         "modelId": model_id,
         "modelEndpoint": model_endpoint,
         "visionModelId": vision_model_id,
-        "timezone": location["timezone"],
-        "latitude": _coord_out(location.get("latitude")),
-        "longitude": _coord_out(location.get("longitude")),
     })
 
 
@@ -2907,6 +2820,9 @@ def check_a2a_conformance(_event=None):
     except Exception as exc:  # noqa: BLE001
         return response(502, {"error": f"cannot read the registry: {exc}"})
 
+    # The door is judged against the token the A2A gateway mints for sub-agents,
+    # the only one they are sent (`_a2a_exchange`).
+    exchange = _a2a_exchange()
     rows = []
     for record in records:
         card = record.get("card") or {}
@@ -2921,7 +2837,8 @@ def check_a2a_conformance(_event=None):
                 logger.warning("could not read runtime %s: %s", runtime_id, exc)
                 via = f"{via}; GetAgentRuntime failed: {exc}"
 
-        findings = a2a_conformance.check(card, authorizer, discovery_url, app_client)
+        findings = a2a_conformance.check(card, authorizer, discovery_url, app_client,
+                                         exchange)
         rows.append({
             "recordId": record["recordId"],
             "name": record["name"],
@@ -2937,7 +2854,11 @@ def check_a2a_conformance(_event=None):
         "records": rows,
         # Echoed so a row that says "wrong pool" can be read against what this
         # deployment actually expects, without going to look it up.
-        "expected": {"discoveryUrl": discovery_url, "appClientId": app_client},
+        # `appClientId` is listed for the opposite reason it once was: these are
+        # the clients a sub-agent's door must NOT name.
+        "expected": {"discoveryUrl": discovery_url, "appClientId": app_client,
+                     "tokenExchange": {"audience": exchange["audience"],
+                                       "client": exchange["client"]}},
     })
 
 
@@ -2986,6 +2907,59 @@ def _a2a_gateway_url(records: list[dict] | None = None) -> str:
     return ""
 
 
+# Token exchange is the only way a user's identity reaches a sub-agent: the A2A
+# gateway swaps the orchestrator's token for an access token minted for the
+# sub-agents' audience through its own exchange client, and a sub-agent's door admits
+# that token and no other. Both names are fixed by the deployment
+# (cdk/lib/smarthome-stack.ts `oboAudiences.agents` and the `smarthome-obo-a2a-gateway`
+# exchange client, whose AgentCore Identity credential provider carries the same name:
+# scripts/token_exchange.py). Constants rather than environment variables, because a
+# CDK-declared variable change rewrites this Lambda's whole environment and drops the
+# script-patched values; `tests/test_exchange_names_match_the_stack.py` pins them.
+A2A_EXCHANGE_AUDIENCE = "smarthome-agents"
+A2A_EXCHANGE_PROVIDER = "smarthome-obo-a2a-gateway"
+
+_A2A_EXCHANGE_TTL_SECONDS = 300
+_a2a_exchange_cache: dict = {}
+
+
+def _a2a_exchange() -> dict:
+    """What a sub-agent's door must admit: `{"audience", "client", "providerArn"}`.
+
+    The audience is the deployment's constant. The client id and the provider ARN are
+    read from the A2A gateway's credential provider; both are "" when it cannot be
+    read, and each caller decides what that means: the conformance rule skips the
+    client check rather than reporting a wrong one, the manifest refuses to publish a
+    door it cannot pin, and no gateway target is created without the provider.
+
+    This used to be read off the gateway's targets, and was None when they passed the
+    caller's token through. That made "what we expect" follow "what happens to be
+    configured": a target left in passthrough turned the published contract back into
+    the idToken one. Nothing behind the entry points admits an idToken any more, so
+    there is one expectation and it does not depend on the targets.
+    """
+    cached = _a2a_exchange_cache.get("exchange")
+    if cached and time.time() - cached[0] < _A2A_EXCHANGE_TTL_SECONDS:
+        return cached[1]
+    client = provider_arn = ""
+    try:
+        provider = agentcore_control.get_oauth2_credential_provider(
+            name=A2A_EXCHANGE_PROVIDER)
+        provider_arn = provider.get("credentialProviderArn") or ""
+        client = (((provider.get("oauth2ProviderConfigOutput") or {})
+                   .get("customOauth2ProviderConfig") or {}).get("clientId")) or ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("could not read the A2A gateway's credential provider %s: %s",
+                       A2A_EXCHANGE_PROVIDER, exc)
+    found = {"audience": A2A_EXCHANGE_AUDIENCE, "client": client,
+             "providerArn": provider_arn}
+    if client and provider_arn:
+        # Only a complete answer is cached: a throttled read must not pin "unknown"
+        # for five minutes.
+        _a2a_exchange_cache["exchange"] = (time.time(), found)
+    return found
+
+
 def get_a2a_manifest(_event=None):
     """GET /registry/records?action=a2a-manifest — the contract for an agent team.
 
@@ -2999,17 +2973,26 @@ def get_a2a_manifest(_event=None):
     """
     if not REGISTRY_ID:
         return response(500, {"error": "REGISTRY_ID not configured"})
-    if not COGNITO_USER_POOL_ID or not COGNITO_APP_CLIENT_ID:
+    if not COGNITO_USER_POOL_ID:
         # Refuse rather than publish a manifest with a hole in it. A third party
-        # configuring an empty audience gets a 401 with no explanation, which is
+        # configuring an empty issuer gets a 401 with no explanation, which is
         # exactly what this route exists to prevent.
-        missing = [n for n, v in (("COGNITO_USER_POOL_ID", COGNITO_USER_POOL_ID),
-                                  ("COGNITO_APP_CLIENT_ID", COGNITO_APP_CLIENT_ID))
-                   if not v]
         return response(500, {
-            "error": f"cannot publish a manifest without {', '.join(missing)}",
+            "error": "cannot publish a manifest without COGNITO_USER_POOL_ID",
             "hint": "the admin Lambda's env was probably reset by a cdk deploy; "
                     "re-run scripts/setup-agentcore.py and check-registry-wiring.py",
+        })
+    exchange = _a2a_exchange()
+    if not exchange["client"]:
+        # Same reasoning, for the door. Without the gateway's exchange client the
+        # published authorizer would admit a token minted by ANY workload that can
+        # exchange for the sub-agents' audience.
+        return response(503, {
+            "error": "cannot publish a manifest: the A2A gateway's exchange client "
+                     f"could not be read (credential provider {A2A_EXCHANGE_PROVIDER})",
+            "hint": "token exchange is provisioned by cdk deploy followed by "
+                    "scripts/setup-obo.py --apply; if both ran, this is a transient "
+                    "read failure and a retry will do",
         })
 
     # Best-effort: the gateway section is optional, so a registry read failure
@@ -3025,10 +3008,10 @@ def get_a2a_manifest(_event=None):
         region=REGION,
         registry_id=REGISTRY_ID,
         user_pool_id=COGNITO_USER_POOL_ID,
-        app_client_id=_all_app_client_ids(),
         discovery_url=_discovery_url(),
         gateway_url=_a2a_gateway_url(records),
         grant_grace_seconds=registry_ns.grant_grace_seconds(),
+        exchange={"audience": exchange["audience"], "client": exchange["client"]},
     )
     return response(200, manifest)
 
@@ -3095,6 +3078,10 @@ def reconcile_a2a_gateway_targets(event=None):
         return response(503, {"error": f"could not list gateway targets: {exc}",
                               "reconciled": False})
     by_runtime = {t["runtimeId"]: t for t in targets if t["runtimeId"]}
+    # A new target exchanges, always. A passthrough target would hand the sub-agent
+    # the ORCHESTRATOR's token, minted for the gateway's audience, which no sub-agent
+    # admits; so without the gateway's credential provider no target is created.
+    exchange = _a2a_exchange()
 
     verdicts = _grantability(records)
     missing, fronted, created, errors = [], [], [], []
@@ -3151,20 +3138,29 @@ def reconcile_a2a_gateway_targets(event=None):
         missing.append(entry)
         if not apply:
             continue
+        if not exchange["providerArn"]:
+            errors.append(
+                f"{card_name}: the A2A gateway's credential provider "
+                f"({A2A_EXCHANGE_PROVIDER}) could not be read, and a target that "
+                "does not exchange tokens is never created; run "
+                "scripts/setup-obo.py --apply, then reconcile again")
+            continue
         try:
             resp = agentcore_control.create_gateway_target(
                 gatewayIdentifier=gateway_id,
                 name=card_name,
-                description=f"A2A passthrough to {card_name} (Registry "
+                description=f"A2A target for {card_name} (Registry "
                             f"{record['recordId']})",
                 targetConfiguration={"http": {"passthrough": {
                     "endpoint": url, "protocolType": "A2A"}}},
-                # JWT_PASSTHROUGH so the END USER's idToken reaches the sub-agent
-                # unchanged — that token IS the authorization. A GATEWAY_IAM_ROLE
-                # credential would replace the caller's identity with the gateway's
-                # and the container would see no user at all.
-                credentialProviderConfigurations=[
-                    {"credentialProviderType": "JWT_PASSTHROUGH"}],
+                # The END USER's identity has to reach the sub-agent, as a token the
+                # gateway exchanges for through its own client, minted for the
+                # sub-agents' audience. That token IS the authorization. A
+                # GATEWAY_IAM_ROLE credential would replace the caller's identity
+                # with the gateway's and the container would see no user at all; a
+                # JWT_PASSTHROUGH one would forward a token no sub-agent admits.
+                credentialProviderConfigurations=a2a_runtimes.exchange_target_credentials(
+                    exchange["providerArn"], exchange["audience"]),
             )
             entry["targetId"] = resp["targetId"]
             created.append(entry)
@@ -4499,8 +4495,8 @@ def _conformance_gate(record_id: str, detail: dict) -> dict | None:
     unable to check is not evidence of a problem, and refusing every approval because
     the control plane was throttled would make the gate the outage.
     """
-    if not COGNITO_USER_POOL_ID or not COGNITO_APP_CLIENT_ID:
-        logger.warning("conformance gate skipped for %s: pool/app client not "
+    if not COGNITO_USER_POOL_ID:
+        logger.warning("conformance gate skipped for %s: the user pool is not "
                        "configured in this Lambda's env", record_id)
         return None
     try:
@@ -4520,7 +4516,7 @@ def _conformance_gate(record_id: str, detail: dict) -> dict | None:
             via = f"{via}; GetAgentRuntime failed: {exc}"
 
     findings = a2a_conformance.check(
-        card, authorizer, _discovery_url(), _all_app_client_ids())
+        card, authorizer, _discovery_url(), _all_app_client_ids(), _a2a_exchange())
     severity = a2a_conformance.worst_severity(findings)
     return {
         "runtimeId": runtime_id,
@@ -5398,7 +5394,7 @@ def list_agent_fleet(event):
 
 
 # ---------------------------------------------------------------------------
-# Scenarios (GET /registry/records?action=scenarios | sync-schedules)
+# Scenarios (GET /registry/records?action=scenarios)
 #
 # Rides on /registry/records for the same reason the fleet does: the admin
 # Lambda's auto-generated API Gateway resource policy is near the 20 KB cap and a
@@ -5413,21 +5409,18 @@ def _scenarios_table():
 
 
 def list_scenarios(event):
-    """Every saved scene, across users, with its schedule state.
+    """Every saved scene, across users.
 
-    An operator's view: which automations exist, what fires them, and whether the
-    last run worked. `lastRunAt`/`lastRunOk` come from the runner, and they are the
-    only way to answer "did it fire" for something that runs at 07:30 when nobody
-    is watching.
+    An operator's view of what has been saved: the owner, the trigger as the user
+    described it, the device actions. A scene is a stored definition. Nothing runs
+    one on a schedule (the runner that did was removed, see docs §9.17), so there
+    is no schedule state or run history to report: a row left over from then may
+    still carry `lastRunAt`, and showing it would read as "this fires".
     """
     import scenarios as sc
 
     items = []
     try:
-        # Deliberately NOT named `table`: the module-level `table` is the skills
-        # table, and shadowing it here would send the settings reads below to the
-        # scenarios table, where they would find nothing and report UTC for
-        # everyone.
         scenarios_table = _scenarios_table()
         kwargs = {}
         while True:
@@ -5440,88 +5433,13 @@ def list_scenarios(event):
         logger.warning("could not list scenarios: %s", e)
         return response(200, {"scenarios": [], "count": 0, "error": str(e)[:200]})
 
-    # The owner's timezone, memoised across rows: several scenes usually belong to
-    # the same user, and a cron reads wrong without the zone it runs in — "0 15"
-    # is 23:00 in Shanghai and 07:00 in Los Angeles.
-    tz_cache: dict[str, str] = {}
-
-    def _timezone(user_id: str) -> str:
-        if user_id not in tz_cache:
-            try:
-                settings = table.get_item(
-                    Key={"userId": user_id, "skillName": "__settings__"}
-                ).get("Item") or {}
-                tz_cache[user_id] = str(settings.get("timezone") or "UTC")
-            except Exception:  # noqa: BLE001
-                tz_cache[user_id] = "UTC"
-        return tz_cache[user_id]
-
     out = []
     for item in items:
         row = sc.summarise(item)
-        trigger = item.get("trigger") or {}
-        user_id = item.get("userId", "")
-        row["userId"] = user_id
-        # `wants_schedule`, not `bool(cron_for(...))`. A solar scene HAS a schedule
-        # but `cron_for` cannot name it — the expression depends on the owner's
-        # coordinates and today's date, and is computed by scenario_schedules /
-        # the runner. Asking the wrong question here made the page report "no
-        # schedule" for a sunrise scene that was in fact scheduled.
-        row["scheduled"] = sc.wants_schedule(trigger)
-        if trigger.get("sceneType") == sc.SCENE_SOLAR:
-            # Read the live expression rather than recomputing it: what matters to
-            # an operator is what Scheduler actually holds, which is also how a
-            # drifted or missing schedule becomes visible.
-            row["cron"], row["timezone"] = _live_schedule(user_id, row["scenarioId"])
-        else:
-            row["cron"] = sc.cron_for(trigger)
-            row["timezone"] = _timezone(user_id) if row["cron"] else ""
-        row["lastRunAt"] = item.get("lastRunAt", "")
-        row["lastRunOk"] = item.get("lastRunOk")
-        # Truncated. The runner stores the whole per-device MCP reply, which is a
-        # few hundred characters of nested JSON per action — useful in the table
-        # only as "something went wrong here", and the full text is in the row and
-        # the runner's log for anyone who needs it.
-        detail = str(item.get("lastRunDetail", "") or "")
-        row["lastRunDetail"] = detail[:200] + ("…" if len(detail) > 200 else "")
+        row["userId"] = item.get("userId", "")
         out.append(row)
     out.sort(key=lambda r: r.get("updatedAt", ""), reverse=True)
     return response(200, {"scenarios": out, "count": len(out)})
-
-
-def _live_schedule(user_id: str, scenario_id: str) -> tuple[str, str]:
-    """(expression, timezone) as EventBridge Scheduler currently holds it.
-
-    ("", "") when there is no schedule — which for a solar scene means it is not
-    firing, and is exactly the state the page exists to make visible.
-    """
-    import scenarios as sc
-    import scenario_schedules
-
-    try:
-        sched = scenario_schedules._client().get_schedule(
-            Name=sc.schedule_name(user_id, scenario_id),
-            GroupName=os.environ.get("SCENARIO_SCHEDULE_GROUP", "smarthome-scenarios"),
-        )
-    except Exception:  # noqa: BLE001
-        # ResourceNotFound is the expected case, not an error worth logging per row.
-        return "", ""
-    return (sched.get("ScheduleExpression", ""),
-            sched.get("ScheduleExpressionTimezone", ""))
-
-
-def sync_scenario_schedules(event):
-    """Reconcile EventBridge Scheduler against the saved scenes.
-
-    Exposed as an endpoint rather than run only on write, because the scenes are
-    written by an A2A sub-agent that has no business holding Scheduler permissions
-    — it stores data, and this control plane turns that data into schedules.
-    """
-    import scenario_schedules
-
-    # The skills table comes along because that is where each owner's timezone
-    # lives, and a schedule created without it runs in UTC.
-    return response(200, scenario_schedules.sync_schedules(_scenarios_table(), table))
 
 
 # ---------------------------------------------------------------------------
@@ -5539,9 +5457,10 @@ def sync_scenario_schedules(event):
 # ---------------------------------------------------------------------------
 
 # Fields that describe the scene ITSELF. Everything else on the row is either
-# derived (scenarioKey, scenarioId), owner-specific (userId), or runtime state
-# (lastRunAt, lastRunOk, lastRunDetail, createdAt) — exporting those would invite a
-# round trip that claims to restore a run history it cannot.
+# derived (scenarioKey, scenarioId), owner-specific (userId), or bookkeeping
+# (createdAt, and the lastRun* fields a row from the scheduled-runner days may still
+# carry) — exporting those would invite a round trip that claims to restore a
+# history it cannot.
 _EXPORTABLE_FIELDS = ("name", "description", "trigger", "deviceActions",
                       "isActive", "isTemplate")
 
@@ -5550,8 +5469,8 @@ def _scenario_owner_keys(user_id: str) -> list[str]:
     """Every key a user's scene rows might be stored under, most likely first.
 
     Scenes are keyed by Cognito **sub**, not email — the A2A agent stores them from
-    the verified token's `sub`, and the runner reads them back the same way, as
-    does every other per-user row now. The Scenarios page still passes whatever it
+    the verified token's `sub` and reads them back the same way, as does every
+    other per-user row now. The Scenarios page still passes whatever it
     has, so an email is resolved to its one user's sub (an email several users
     share is refused, not guessed — see user_keys.py).
 
@@ -5649,9 +5568,9 @@ def import_scenarios(event):
     should not cost the user the other five scenes, and a partial import that says
     exactly which entries failed and why is more useful than a single 400.
 
-    Does NOT create schedules. `sync-schedules` does that, and keeping them
-    separate means an import cannot start firing automations as a side effect of
-    being parsed — the operator reconciles when they are ready.
+    Stores definitions and nothing else. No schedule is created for an imported
+    scene, here or anywhere: a scene's actions run when its owner asks for them in
+    a chat.
     """
     import scenarios as sc
 
@@ -5661,8 +5580,8 @@ def import_scenarios(event):
     if not user_id:
         return response(400, {"error": "userId is required"})
     # Scenes are keyed by Cognito **sub**: that is what the A2A agent writes and
-    # what the scenario runner reads. Importing under an email would store rows the
-    # runner never looks at — a scene that appears on the page and never fires,
+    # reads. Importing under an email would store rows the agent never looks at —
+    # a scene that appears on this page and that its owner cannot find or run,
     # which is the worst of both outcomes. So resolve to a sub before writing, and
     # refuse rather than guess if it cannot be resolved.
     owner = user_id
@@ -5672,7 +5591,7 @@ def import_scenarios(event):
             return response(400, {
                 "error": f"could not resolve a Cognito sub for {owner}; scenes are "
                          f"stored by sub, so importing under an email would create "
-                         f"rows the scenario runner never reads"})
+                         f"rows the task-management agent never reads"})
         owner = resolved
     if not isinstance(scenes, list) or not scenes:
         return response(400, {"error": "scenes must be a non-empty array"})
@@ -5737,16 +5656,16 @@ def import_scenarios(event):
         "failed": failed,
         "createdCount": len(created),
         "failedCount": len(failed),
-        # Said explicitly so nobody waits for an automation that has no schedule.
-        "note": ("Imported scenes are stored but not scheduled. Run Reconcile "
-                 "(sync-schedules) to create their EventBridge schedules."),
+        # Said explicitly so nobody waits for an automation that will not come.
+        "note": ("Imported scenes are stored as definitions. Nothing runs them on "
+                 "a schedule; the owner applies one by asking for it in a chat."),
     })
 
 
 def _decimalise(value):
     """Floats to Decimal, recursively — DynamoDB rejects Python floats.
 
-    A latitude or a brightness that arrived as JSON is a float, and `put_item`
+    A brightness or a threshold that arrived as JSON is a float, and `put_item`
     fails with "Float types are not supported" on the way in. Converting via `str`
     rather than `Decimal(float)` avoids inheriting the float's binary noise
     (`Decimal(0.1)` is 0.1000000000000000055511151231257827).
@@ -6513,8 +6432,6 @@ def _dispatch_admin(event, context):
             return list_agent_fleet(event)
         if action == "scenarios":
             return list_scenarios(event)
-        if action == "sync-schedules":
-            return sync_scenario_schedules(event)
         if action == "export-scenes":
             return export_scenarios(event)
         return list_registry_records(event)
@@ -6522,14 +6439,10 @@ def _dispatch_admin(event, context):
         # Rides on the existing resource: the admin Lambda's auto-generated API
         # Gateway resource policy is near the 20 KB cap, so a new path is not free.
         #
-        # The action check comes FIRST. Reconciling creates and deletes schedules,
-        # so it belongs on POST rather than GET — and without this branch it fell
-        # through to the skill reviewer, which rejected it with "recordId is
-        # required": a confusing error for a button that has nothing to do with
-        # records.
+        # The action check comes FIRST. Without it an action fell through to the
+        # skill reviewer, which rejected it with "recordId is required": a
+        # confusing error for a button that has nothing to do with records.
         action = (event.get("queryStringParameters") or {}).get("action", "")
-        if action == "sync-schedules":
-            return sync_scenario_schedules(event)
         if action == "import-scenes":
             return import_scenarios(event)
         # A mutation — it removes group memberships — so POST, not the GET block

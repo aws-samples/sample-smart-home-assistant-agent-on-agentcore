@@ -28,7 +28,7 @@ Web search is on a SEPARATE gateway in us-east-1 (the connector is not offered i
 us-west-2) and is separately grantable in Tool Policy, so an operator can give
 this agent live-web reach without giving it device control, or the reverse.
 
-Identity model is unchanged: the caller's idToken goes to both gateways, Cedar
+Identity model is unchanged: a token exchanged for the caller goes to both gateways, Cedar
 evaluates the real end user at each, and this runtime holds no permissions of its
 own.
 """

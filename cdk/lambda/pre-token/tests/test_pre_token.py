@@ -653,3 +653,89 @@ def test_folding_keeps_a_full_grant_on_every_built_in_agent_under_the_threshold(
     assert len(folded) == 1 + 2 * len(records)
     assert _load_module.claim_bytes(unfolded) > _load_module.GROUPS_CLAIM_WARN_BYTES
     assert _load_module.claim_bytes(folded) < _load_module.GROUPS_CLAIM_WARN_BYTES
+
+
+# ---------------------------------------------------------------------------
+# Trigger versions: the answer follows the EVENT
+# ---------------------------------------------------------------------------
+# A V2 pool ignores a V1-shaped answer without failing: sign-in works and every
+# token silently loses its brand and its computed groups (measured 2026-12-17). So
+# these pin the shape per version, and that a V1 event is answered exactly as before.
+
+def _v2(event, source="TokenGeneration_Authentication"):
+    event["version"] = "2"
+    event["triggerSource"] = source
+    event["request"]["scopes"] = ["openid"]
+    event["response"] = {"claimsAndScopeOverrideDetails": None}
+    return event
+
+
+def test_a_v1_event_is_still_answered_in_the_v1_shape(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: "aws-a")
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+    event = _brand_event()
+    event["version"] = "1"
+    out = _load_module.handler(event)
+    assert "claimsAndScopeOverrideDetails" not in out["response"]
+    assert _brand_claim(out) == "aws-a"
+    assert "admin" not in _claim(out)
+
+
+def test_a_v2_event_gets_groups_and_brand_in_the_v2_shape(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: "aws-a")
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+    event = _v2(_brand_event())
+    event["request"]["groupConfiguration"]["groupsToOverride"] = ["admin"]
+    out = _load_module.handler(event)["response"]
+    assert "claimsOverrideDetails" not in out, "V2 ignores the V1 key; leaving it hides the bug"
+    v2 = out["claimsAndScopeOverrideDetails"]
+    groups = v2["groupOverrideDetails"]["groupsToOverride"]
+    assert groups[0] == "admin" and any(g.startswith("a2a-" + ENERGY) for g in groups)
+    assert v2["idTokenGeneration"]["claimsToAddOrOverride"] == {"brand": "aws-a"}
+    assert v2["accessTokenGeneration"]["claimsToAddOrOverride"] == {
+        "brand": "aws-a", "email": "alice@example.com"}
+
+
+def test_a_token_exchange_is_answered_like_a_sign_in(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: "aws-b")
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+    out = _load_module.handler(_v2(_brand_event(), "TokenGeneration_TokenExchange"))
+    v2 = out["response"]["claimsAndScopeOverrideDetails"]
+    assert v2["accessTokenGeneration"]["claimsToAddOrOverride"]["brand"] == "aws-b"
+    assert any(g.startswith("a2a-" + ENERGY)
+               for g in v2["groupOverrideDetails"]["groupsToOverride"])
+
+
+def test_a_v2_user_with_no_brand_still_gets_groups_and_email(_load_module, monkeypatch):
+    monkeypatch.setattr(_load_module.brands, "binding", lambda t, s: None)
+    monkeypatch.setattr(_load_module.brands, "federated_provider", lambda a: None)
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+    v2 = _load_module.handler(_v2(_brand_event()))["response"]["claimsAndScopeOverrideDetails"]
+    assert "idTokenGeneration" not in v2
+    assert v2["accessTokenGeneration"]["claimsToAddOrOverride"] == {"email": "alice@example.com"}
+    assert v2["groupOverrideDetails"]["groupsToOverride"]
+
+
+def test_a_v2_event_left_untouched_stays_untouched(_load_module):
+    """"Cannot decide" must stay "exactly as if this trigger were not installed"."""
+    _mock_table.get_item.side_effect = RuntimeError("dynamodb is down")
+    event = _v2(_event(groups=["admin"]))
+    out = _load_module.handler(event)
+    assert out is event
+    assert out["response"] == {"claimsAndScopeOverrideDetails": None}
+
+
+def test_iam_roles_survive_the_v2_shape(_load_module):
+    _intent(global_grants={"rec-energy": ["estimate_savings"]})
+    _registry([("rec-energy", ENERGY, "APPROVED", timedelta(days=1))])
+    event = _v2(_event(groups=["admin"]))
+    event["request"]["groupConfiguration"].update(
+        iamRolesToOverride=["arn:aws:iam::1:role/x"], preferredRole="arn:aws:iam::1:role/x")
+    g = _load_module.handler(event)["response"]["claimsAndScopeOverrideDetails"][
+        "groupOverrideDetails"]
+    assert g["iamRolesToOverride"] == ["arn:aws:iam::1:role/x"]
+    assert g["preferredRole"] == "arn:aws:iam::1:role/x"

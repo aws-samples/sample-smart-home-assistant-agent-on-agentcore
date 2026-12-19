@@ -691,10 +691,8 @@ BRAND_ADMIN_ROUTES: dict[str, Rule] = {
     "GET /registry/records query.action=events": platform("list_registry_events"),
     "GET /registry/records query.action=fleet": platform("list_agent_fleet"),
     "GET /registry/records query.action=scenarios": platform("list_scenarios"),
-    "GET /registry/records query.action=sync-schedules": platform("sync_scenario_schedules"),
     "GET /registry/records query.action=export-scenes": platform("export_scenarios"),
     "POST /registry/records": platform("review_registry_record"),
-    "POST /registry/records query.action=sync-schedules": platform("sync_scenario_schedules"),
     "POST /registry/records query.action=import-scenes": platform("import_scenarios"),
     "POST /registry/records query.action=a2a-sweep": platform("sweep_a2a_revocations"),
     "POST /registry/records query.action=a2a-gateway-reconcile": platform(

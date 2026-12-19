@@ -18,10 +18,10 @@ The output is a service date derived from a measured slope and checked against a
 documented threshold, with both shown. Two sources, per appliance, cross-referenced
 — which is why it belongs in its own context rather than inline.
 
-Note the two identifiers. Device tools partition on the caller's `sub`; the
-knowledge base scopes by EMAIL. They are not interchangeable, and using the wrong
-one returns another scope's documents or, more often, none — so the KB call passes
-`caller.email` explicitly. See common/gateway_tools.py.
+One identifier for both. The device tools and the knowledge base all partition on
+the caller's `sub`, and the Gateway's Cedar binding refuses any other `user_id`
+(scripts/tool_binding.py). The knowledge base used to scope by email and this module
+passed `caller.email`; after the move to `sub` that value was denied on every call.
 """
 
 from __future__ import annotations
@@ -114,9 +114,7 @@ def build_tools(caller) -> list:
             own figure rather than against a remembered rule of thumb, and cite the
             document. When the manual and the measurement disagree, report both;
             the manual sets the threshold and the measurement sets the date."""
-            # The KB partitions on email, not on the sub the device tools use.
-            return session.call(QUERY_KB, {"query": query},
-                               user_id=caller.email)
+            return session.call(QUERY_KB, {"query": query})
         tools.append(query_knowledge_base)
 
     if not tools:

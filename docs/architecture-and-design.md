@@ -38,7 +38,7 @@
 - [9.14. Code Interpreter — Live Agent Code Execution](#914-code-interpreter--live-agent-code-execution)
 - [9.15. Agent Operations Dashboard](#915-agent-operations-dashboard)
 - [9.16. Simulated End Users (Test Data Generation)](#916-simulated-end-users-test-data-generation)
-- [9.17. Task Management & Scheduled Automations](#917-task-management--scheduled-automations)
+- [9.17. Task Management & Saved Scenes](#917-task-management--saved-scenes)
 - [9.18. The Agents Page (Fleet & Per-Agent Governance)](#918-the-agents-page-fleet--per-agent-governance)
 - [9.19. Simulator Props: Virtual Clock, Screen and Speaker](#919-simulator-props-virtual-clock-screen-and-speaker)
 - [9.20. Discovery and Developer-Facing Surfaces](#920-discovery-and-developer-facing-surfaces)
@@ -66,7 +66,7 @@ The Smart Home Assistant Agent is a full-stack application that demonstrates AI-
 | AI Agent (code) | `code-interpreter` + AgentCore Code Interpreter (`aws.codeinterpreter.v1`) driven by the text agent's `execute_python` Strands tool | Live Python execution for data analysis, optimization, simulation, and charting over smart-home telemetry. Chatbot's right-side panel auto-opens a "CodeInterpreter" tab rendering each block's code + streamed stdout/stderr + inline matplotlib charts; charts land in `/mnt/workspace/<sid>/code/` (see §9.14). |
 | Tool Access | AgentCore Gateway (MCP Server) + Lambda + curated Strands built-ins | Device discovery, command routing, KB query, and device control via MCP. Built-in Strands/AgentCore tools (`http_request`, `file_write`, etc.) also surfaced for admin per-user policy and for reference skills. Guardrail policies on the gateways screen KB queries and results, web searches and A2A delegations for prompt attacks and secrets (§9.5.2). |
 | AI Agents (specialists) | 8 independent AgentCore Runtimes reached over the A2A protocol | Domain specialists the orchestrator delegates to: device control, lighting effects, knowledge QA, task management (stored scenes and routines), security, energy, appliance maintenance, live scene sync. Each carries the caller's verified identity to the same Gateway, so Cedar evaluates the real end user (see §9.13). |
-| Task management | task-management A2A agent + `smarthome-scenarios` table + EventBridge Scheduler + `smarthome-scenario-runner` Lambda | Turns a described routine into a stored scene (trigger + device actions) and executes it on time **as the owner, through the Gateway**, so a scheduled command is authorised exactly like a hand-typed one. Five trigger kinds: clock time in the owner's timezone, sunrise/sunset from their coordinates, device state, sensor threshold, and one-tap manual (see §9.17). |
+| Task management | task-management A2A agent + `smarthome-scenarios` table | Turns a described routine into a stored scene (trigger + device actions). A scene is a definition: nothing executes it automatically, and its actions run when the owner asks for it in a chat, **as that user, through the Gateway**, so a scene-driven command is authorised exactly like a hand-typed one. Five trigger kinds can be stored: clock time, sunrise/sunset, device state, sensor threshold, and one-tap manual (see §9.17). |
 | Live scene sync | scene-sync A2A agent + the simulator's screen/music props | Drives a room in real time — backlight following the picture, lights on the beat — and waits on the reported Bluetooth link instead of assuming a pairing succeeded. Holds device tools and no table, the mirror of task-management (see §9.17). |
 | Admin Console | React + TypeScript + Cloudscape + REST API | Agent Harness Control Center with AWS-Console-style left-nav: Discover (Overview, **Agents**, Integration Registry), Build (Models, Skills, Prompt, Tool Policy, Memories, Knowledge Base, Identity), Deploy (Instance Type, Sessions), Assess (Agent Guardrails, Observability, Evaluations, Optimization). Supports light/dark themes. Platform admins see every page; brand admins see their own brands' pages only (§9.4.4). |
 | Skill ERP | React + TypeScript + Cloudscape + REST API | End-user skill + A2A agent publishing: authors SKILL.md and A2A records, publishes to AWS Agent Registry for curator approval |
@@ -708,7 +708,7 @@ ab-bundles  Browser --HTTP POST--> bundles runtime (separate runtime ARN)
 - Authentication: `Authorization: Bearer <idToken>` on every mode (§7.1). The runtimes and the A/B gateway are `CUSTOM_JWT`, so there is no IAM grant to hold; until 2026-10-02 the browser SigV4-signed these calls with Identity Pool credentials and the `ab-targets` mode needed `bedrock-agentcore:InvokeGateway` on the Cognito role.
 - Session ID: `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: user-session-<crypto.randomUUID()>`, one per page load (§8.9) — also used by the optimization gateway for sticky variant assignment during A/B tests.
 - User ID: **not sent.** The runtime takes the user from the verified token only; a `userId` in the body is ignored (and a mismatch logged).
-- Gateway passthrough: the agent forwards the same verified token as `Bearer` on the **tools** gateway MCP client (per-user Cedar evaluation). The custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` that carried it under AWS_IAM is no longer sent; the container still reads it as a fallback and verifies it the same way.
+- Gateway credential: the agent does **not** forward the user's token. The idToken stops at the Runtime edge; the container exchanges its workload access token for a short-lived access token bound to the tools audience and sends that as `Bearer` on the **tools** gateway MCP client, so Cedar still evaluates the end user (§8.3.1). The custom header `X-Amzn-Bedrock-AgentCore-Runtime-Custom-AuthToken` that carried the token under AWS_IAM is neither sent nor read.
 - CORS: Fully supported.
 
 **Voice path is unchanged** — `wss://bedrock-agentcore.{region}.amazonaws.com/runtimes/{voiceArn}/ws` direct to the voice runtime. AgentCore Gateway proxies HTTP only, not WebSocket.
@@ -838,7 +838,7 @@ instead would discard every stored record.
 # Memory is added to the agentcore project alongside gateway and runtime
 agentcore add memory --name SmartHomeMemory \
   --strategies SEMANTIC,SUMMARIZATION,USER_PREFERENCE,EPISODIC
-agentcore deploy -y --verbose
+agentcore deploy
 # CLI auto-sets MEMORY_SMARTHOMEMEMORY_ID env var on the runtime
 ```
 
@@ -940,7 +940,8 @@ Strands Agent (MCP Client)
     v
 AgentCore Gateway (MCP Server)
     URL: https://{gateway-id}.gateway.bedrock-agentcore.{region}.amazonaws.com/mcp
-    Auth: CUSTOM_JWT (Cognito — user JWT forwarded by agent for per-user policy)
+    Auth: CUSTOM_JWT (Cognito — a token the agent exchanged for on the user's
+          behalf, audience `smarthome-tools`; see 8.3.1)
     Policy Engine: SmartHomeUserPermissions (ENFORCE mode, Cedar permit policies,
                    plus a user_id-binding forbid per per-user tool)
     |
@@ -985,6 +986,150 @@ In addition to MCP tools surfaced by the Gateway, the agent registers a small se
 
 Loaded lazily so the runtime still boots if `strands-agents-tools` is absent. Built-ins default to interactive consent prompts that have no place in a hosted runtime, so `BYPASS_TOOL_CONSENT=true` is set as a runtime environment variable. `agent_core_memory` is **not** auto-registered — it is a provider-style tool (`AgentCoreMemoryToolProvider`) that needs per-session instantiation, and the agent's session manager already persists turns to Memory.
 
+### 8.3.1 Token Exchange: The Agents Never Hold the User's idToken
+
+Until 2026-12-17 the orchestrator received the end user's Cognito idToken (the
+Runtime allowlisted `Authorization`) and forwarded it: to the tools gateway, to the
+A2A gateway, and through that into every sub-agent. One hour of the user's whole
+identity sat in the memory of a process that runs a model over text it does not
+control, and the same token opened every door in the system.
+
+Now the idToken stops at the Runtime edge. Every later hop carries a five-minute
+access token that Cognito minted for exactly one audience, by token exchange
+(RFC 8693, impersonation) through AgentCore Identity:
+
+```
+Browser --idToken--> Runtime edge (CUSTOM_JWT validates it and KEEPS it;
+                     `Authorization` is not on the header allowlist)
+                          |
+                          | workload access token (opaque; names this runtime acting
+                          v  for this user; useless without the runtime's IAM role)
+                     Orchestrator container
+                          |  GetResourceOauth2Token(ON_BEHALF_OF_TOKEN_EXCHANGE)
+                          |  provider smarthome-obo-agent
+          +---------------+-----------------+
+          | aud smarthome-tools             | aud smarthome-a2a
+          v                                 v
+  tools / web-search gateway           A2A gateway
+  (Cedar, unchanged)                        |  per target: OAUTH, grantType TOKEN_EXCHANGE
+                                            |  provider smarthome-obo-a2a-gateway
+                                            v  aud smarthome-agents
+                                       Sub-agent Runtime
+                                       (allowedAudience [smarthome-agents],
+                                        allowedClients  [the gateway's client])
+                                            |  provider smarthome-obo-sub-agent
+                                            v  aud smarthome-tools
+                                       tools gateway, as the same user
+```
+
+| Piece | Where it is defined |
+|---|---|
+| Resource servers (the three audiences), one exchange app client and one AgentCore Identity credential provider per hop, Managed Login, the V2 pre-token trigger | `cdk/lib/smarthome-stack.ts` ("Token exchange (on-behalf-of)") |
+| Names and shapes every writer shares: env, the sub-agent door, target credentials, the role policy | `scripts/token_exchange.py` (pure, tested); AWS calls in `scripts/exchange_ops.py` |
+| Orchestrator runtimes: `OBO_*` env, no `Authorization` on the allowlist, the role's grant | `scripts/restore-text-runtime-config.py` (and `setup-agentcore.py`) |
+| Sub-agents: `OBO_*` env, the door, the role's grant | `a2a-agent-registry/deploy.py` |
+| Gateways: audiences, A2A targets that exchange, locking the doors | `scripts/setup-obo.py` (one direction only) |
+| The exchange itself | `shared/obo.py` (copied to `agent/` and `a2a-agent-registry/common/`) |
+| Reading identity from a derived token, the only verifier there is | `user_identity.verify_exchanged_token`; `agent/caller.py`, `a2a-agent-registry/common/server.py` |
+| Calling a door as an agent would, from an operator's machine | `scripts/operator_exchange.py` (needs IAM rights on the credential providers) |
+| Proving a browser-held token opens nothing behind the entry points | `scripts/probe-front-door.py` (exit 1 if any door answers) |
+
+**What each token can do.** Measured on the live deployment (`scripts/probe-front-door.py`
+for the first row, `.e2e/obo-live/doors.py` for the rest):
+
+| Token | tools and web-search gateways | A2A gateway | sub-agent, called directly |
+|---|---|---|---|
+| the user's idToken, or the access token from the same sign-in | **refused** | **refused** | **refused** |
+| `smarthome-tools` (orchestrator or sub-agent) | accepted | refused | refused |
+| `smarthome-a2a` (orchestrator) | refused | accepted | refused |
+| `smarthome-agents` minted by the orchestrator's client | refused | refused | **refused** (`allowedClients`) |
+| `smarthome-agents` minted by the gateway's client | refused | refused | accepted |
+
+The fourth row is why the door pins the client as well as the audience: any
+exchange client of the pool can ask Cognito for any audience, so the audience alone
+would let the orchestrator mint a sub-agent token itself and call the runtime
+around the gateway, past its Cedar policies, guardrails and audit trail.
+
+**Claims survive the exchange.** The pre-token trigger runs on every exchange
+(`TokenGeneration_TokenExchange`), so a derived token carries the `cognito:groups`
+and `brand` the user has now, and since trigger version 2 it also carries `email`
+and `brand` in the access token. Cedar evaluates a derived token exactly as it did
+the idToken: the same tool list per user and brand, the same `user_id` binding.
+
+**Things the service does that the code is shaped by** (all measured):
+
+- AgentCore Identity caches a derived token until it expires and hands it out
+  again; `forceAuthentication` bypasses the cache. A gateway refuses a token in its
+  last 60 seconds. So `obo.Exchanger.token(aud, min_ttl)` exchanges again, forced,
+  when what it was handed has less life than the call needs.
+- A derived token is a lifetime ceiling for everything derived from it, so a
+  delegation asks for a token with enough life for the whole chain
+  (`obo.A2A_MIN_TTL`).
+- Tokens are attached per request (`httpx.Auth`), not per turn or per session, so
+  an MCP session of a long turn or a voice call outlives any one token.
+- Cognito answers "Unsupported token type" unless `subject_token_type` is sent as
+  a custom parameter. The A2A targets carry it too, and it must name the type the
+  orchestrator sends (`access_token`); a mismatch is a 400 on every delegation.
+- The gateway role needs `bedrock-agentcore:GetWorkloadAccessTokenForJWT`, which
+  the documented gateway policy does not list.
+- A runtime endpoint pins a VERSION, and the header allowlist is part of the
+  version. The A/B endpoints `control` and `treatment` therefore kept forwarding
+  the idToken until they were re-pinned to a version made after the cutover.
+- A sub-agent's own `customClaims` check (the `a2a-<card>` group) still runs on the
+  derived token: a user without the grant is refused at the door even with a token
+  the gateway minted.
+
+**The idToken opens the entry points and nothing behind them.** The three gateways
+the agents call list one audience each (`smarthome-tools`, `smarthome-a2a`) and no
+app client, so a token a browser holds is refused there with 403, whoever presents
+it. A user cannot mint an exchanged token either: the exchange clients are
+confidential and their secrets are held by AgentCore Identity. What a user's own
+token still opens is the
+Runtime edge and the A/B gateway in front of it, which is where a signed-in
+browser has to arrive. Authorization is unchanged and is still Cedar's: it
+evaluates the derived token's `sub`, `brand` and `cognito:groups` exactly as it
+evaluated the idToken's.
+
+The scenario runner (§9.17) was the one caller outside the agents: a Lambda that
+ran saved scenes on a schedule, as the scene's owner, from a Cognito refresh token
+kept in Secrets Manager. It was removed, with its exchange client and the stored
+tokens, because it meant a 30-day user credential at rest and a component acting
+as a user who is not present. Every caller of a gateway is now an agent holding a
+token minted for a conversation the user is in. `scripts/setup-brands.py` leaves a
+gateway that takes exchanged tokens only alone when it adds a brand's app client.
+
+**What it does not change.** While a turn runs, the container can still act as that
+user: the workload access token is in the request, and the runtime's role may
+exchange it. What is gone is a bearer credential that works from anywhere, for an
+hour, at every audience.
+
+**There is no idToken path left, in configuration or in code.** While the live
+deployment was being moved over (2026-12-17/18) every layer could run either way,
+so that nothing was refused on the way and the move could be undone without a
+deploy. Each of those was also a way to put the browser's token back behind the
+entry points, so once the cutover had been verified they were removed:
+
+| What existed | What is there now |
+|---|---|
+| `agent/caller.py` took an idToken from `Authorization` when the header was allowlisted, verified it and forwarded it | Identity comes from the token exchange or the request is refused. A user token that reaches the container is not read, and its arrival is logged as an error |
+| `common/server.py` chose a verifier by the token's `token_use` and accepted an idToken | Every bearer is verified as a derived token for the sub-agents' audience from the gateway's client. An idToken is refused |
+| `user_identity.verify_user_token` and the `COGNITO_APP_CLIENT_IDS` it read | Deleted from the canonical module and both copies; a test pins that it stays gone |
+| `SMARTHOME_FORWARD_IDTOKEN=1` on the runtime writers put `Authorization` back on the allowlist | No such switch. `runtime_inbound` takes the header off every orchestrator runtime and its read-back fails if it is there |
+| `setup-obo.py --accept-idtoken`, `--unlock`, `--targets passthrough\|id_token` | The script converges gateways, targets and doors on exchange and has no flag that moves one back |
+| `deploy.py` left a sub-agent's door open to idTokens while its gateway target was not exchanging yet | The door is always the closed one; a target that does not exchange yet has its delegations refused until `setup-obo.py --apply` |
+| `setup-agentcore.py` created the tools and web-search gateways with the app client as audience | It creates them with the exchange audience |
+| A door that also took idTokens was an `info` finding in the conformance check | It is `open`, the blocking severity for too much access (`shared/a2a_conformance.py`, `a2a_preflight.py`) |
+| Smoke tests and probes signed in and sent the idToken to a gateway or a sub-agent | They exchange it first (`scripts/operator_exchange.py`) and each has a case that requires the idToken itself to be refused |
+| The conformance check, the approval gate and the published manifest read what to expect off the A2A gateway's targets, and fell back to the idToken door when the targets passed tokens through | The expectation is fixed: the sub-agents' audience and the gateway's exchange client, read from the deployment (`_a2a_exchange` in the admin API), whatever the targets are doing. `a2a_conformance.check` and `authorizer_for` raise without them, and the manifest route answers 503 instead of publishing a door it cannot pin |
+| Manifest 3.0 published `tokenUse: id` or `access`, called the gateway optional, and gave cards the scheme `endUserIdToken` ("send the end user's own id token") | Manifest 4.0: `tokenUse` is always `access`, `allowedClients` is always present, `gateway.optional` is `false` (a card that names a runtime is registered and not callable), and the card scheme is `exchangedUserAccessToken`. `a2a_preflight` understands major 4 and names the old scheme as retired |
+| The console's target reconcile created a new A2A gateway target the way its siblings were configured, `JWT_PASSTHROUGH` included | A new target always exchanges; without the gateway's credential provider none is created |
+| `setup-a2a-gateway.py` named the tools gateway by a hardcoded id, copied its authorizer (the tools audience) onto the A2A gateway and created `JWT_PASSTHROUGH` targets, leaving `setup-obo.py` to convert all three | It reads the tools gateway id from `agentcore-state.json`, creates the gateway with the A2A exchange audience, grants the gateway role the exchange, and creates exchanging targets. On a fresh install `setup-obo.py` has nothing left to change |
+| `setup-agentcore.py` ran `agentcore create --defaults`, which from CLI 0.26 creates a harness project with no runtime to carry `agent.py` | It created a runtime project explicitly (on 0.26, `--framework Strands --model-provider Bedrock --memory none --build CodeZip --language Python`). Since the move to CLI 1.7 both it and `a2a-agent-registry/deploy.py` go through `scripts/agentcore_project.py`: `agentcore create --template empty` plus `agentcore add runtime` |
+
+**Going back** is therefore a `git revert` of that change and a redeploy of the
+orchestrator and every sub-agent, followed by reopening the gateways and doors by
+hand. It is meant to be that expensive: it should take a decision, not a flag.
+
 ### 8.4 Agent Directory Structure
 
 ```
@@ -1015,10 +1160,10 @@ agent/
 │   └── code-interpreter/ # Auto-routes data-analysis/charting to `execute_python` (see §9.14)
 ├── tests/                # pytest unit tests (excluded from CodeZip deploy)
 ├── pyproject.toml        # Dependencies for AgentCore CodeZip packaging
-└── Dockerfile            # Optional, for local container testing
+└── Dockerfile            # Optional, for local container testing (never copied into the CLI project)
 ```
 
-The `tests/` directory is intentionally excluded from the CodeZip packaging — `scripts/setup-agentcore.py` filters it out (along with `__pycache__`/`*.pyc`) so the production container never ships test-only imports.
+The `tests/` directory is intentionally excluded from the CodeZip packaging — `scripts/setup-agentcore.py` filters it out (along with `__pycache__`/`*.pyc`) so the production container never ships test-only imports. The `Dockerfile` is excluded too, for a different reason: AgentCore CLI 1.x switches a runtime to a Container build as soon as it finds a Dockerfile in the code location, rewrites `agentcore.json` accordingly and then refuses to deploy, because a deployed runtime's artifact type cannot change (`scripts/agentcore_project.py`, `keep_codezip`).
 
 **Skills** provide on-demand specialized instructions. Skills are loaded dynamically from DynamoDB per invocation (`load_skills_from_dynamodb`), with the `./skills/` directory serving as a fallback when `SKILLS_TABLE_NAME` is not configured. When the agent activates a skill, it loads the full instructions into context:
 
@@ -1824,7 +1969,7 @@ The setup deploys the optimization infrastructure but stops short of producing *
 
 **1. The two endpoints start identical.** `setup-agentcore.py` creates both `control` and `treatment` runtime endpoints pinned to the same `agentRuntimeVersion` (whatever was current at deploy time). An A/B test against this state runs but every evaluator returns p≈1.0 because the variants are byte-identical. To produce a real signal: edit `agent.py` (e.g. change `SYSTEM_PROMPT`, `MODEL_ID`, or any code path), run `agentcore deploy` from `.agentcore-project/smarthome/` to get a new runtime version, then `UpdateAgentRuntimeEndpoint(endpointName="treatment", agentRuntimeVersion=<new>)` to repoint **only** treatment. Control stays on the old version. Revert the local `agent.py` afterward so future deploys don't accidentally promote the treatment prompt to baseline.
 
-**2. `agentcore deploy` resets several runtime fields**, then auto-bumps the version when you call `UpdateAgentRuntime` to restore them. Specifically, `environmentVariables`, `requestHeaderConfiguration` (the `Authorization` allowlist), `protocolConfiguration` and `filesystemConfigurations` are stripped by `agentcore deploy`, and `authorizerConfiguration` is rewritten from `agentcore.json` (which `setup-agentcore.py` now makes declare the CUSTOM_JWT authorizer; CLI 0.26 keeps it). All of them are reapplied by `scripts/restore-text-runtime-config.py`. Each `update_agent_runtime` call creates a **new** version, so the deploy → restore sequence produces v_N (deploy) and then v_{N+1} (restore). Pin treatment to v_{N+1}, since v_N is missing the env vars/header allowlist and its container would see no token. A version also captures the inbound auth it was created under, so a version from before the CUSTOM_JWT move cannot be reached with a bearer at all. The setup script handles this for the initial deploy via `_ensure_optimization_infra`; ad-hoc treatment redeploys must replay the same restore logic.
+**2. `agentcore deploy` resets several runtime fields**, then auto-bumps the version when you call `UpdateAgentRuntime` to restore them. Specifically (CLI 1.7.0, measured on the orchestrator), `requestHeaderConfiguration` (the `Authorization` allowlist) and `filesystemConfigurations` are stripped by `agentcore deploy`; `environmentVariables` is replaced by the five variables the CLI itself sets (the gateway URL among them is the bare URL without `/mcp`, and two `_ARN` variables nothing reads are added); `authorizerConfiguration` is rewritten from `agentcore.json`, which declares the CUSTOM_JWT authorizer with one audience, so the second audience is lost; and the execution role's trust policy is narrowed to the text runtime's own name, which locks out the bundles runtime that shares the role. Protocol, lifecycle and platform version are kept. All of them are reapplied by `scripts/restore-text-runtime-config.py`. Each `update_agent_runtime` call creates a **new** version, so the deploy → restore sequence produces v_N (deploy) and then v_{N+1} (restore). Pin treatment to v_{N+1}, since v_N is missing the env vars/header allowlist and its container would see no token. A version also captures the inbound auth it was created under, so a version from before the CUSTOM_JWT move cannot be reached with a bearer at all. The setup script handles this for the initial deploy via `_ensure_optimization_infra`; ad-hoc treatment redeploys must replay the same restore logic.
 
 **3. The DDB `__prompt_text__` row overrides the runtime's hardcoded `SYSTEM_PROMPT`.** Per §8.10, the agent reads `(__global__, __prompt_text__)` and `({user}, __prompt_text__)` at every invocation and concatenates them with the hardcoded constant. If a previous Apply Recommendation step wrote a `__global__` `__prompt_text__` row, **both** runtime versions read that row instead of their own baked-in prompt — meaning the A/B variants again behave identically regardless of which version each endpoint is pinned to. To isolate the runtime-version difference for an A/B test, delete the `__global__` `__prompt_text__` row (save its contents first if you want to restore later) before driving traffic. Alternatively, edit it so it carries instructions you want to test. Since the introduction of `ab-bundles` mode (§8.13), this row-deletion workaround is only needed for `ab-targets`-mode tests; bundles-mode tests leave it untouched.
 
@@ -2058,9 +2203,9 @@ Optimization gateway + bundles runtime (A/B entry environments, §8.12 / §8.13)
 The `agentcore` CLI solves both by using its own CDK stack with the native `AWS::BedrockAgentCore::Runtime` CloudFormation type and packaging agent code as CodeZip (no Docker required).
 
 **Key `agentcore` CLI quirks discovered during deployment:**
-- `agentcore create --defaults` must be used (not `--no-agent`) to create a deploy target
+- A project needs a runtime to have something to deploy: `agentcore create --template empty` followed by `agentcore add runtime --language python --protocol HTTP|A2A` (CLI 1.x; `scripts/agentcore_project.py`). The `a2a-python-strands` template is not used, it names its runtime `agent` and brings a Memory
 - `aws-targets.json` must be seeded with `[{"name": "default", "region": "...", "account": "..."}]` for non-interactive deploy
-- `agentcore deploy -y --verbose` enables non-interactive mode (the default TUI requires a TTY)
+- `agentcore deploy` with stdin closed (`< /dev/null`) runs unattended. CLI 1.x has no `-y` / `--verbose` on `deploy`; its `--yes` means something else, "remove the stack when the project declares nothing"
 - `--outbound-auth` is not applicable for `lambda-function-arn` targets (Lambda targets don't need credential provider config)
 - Agent code must include `pyproject.toml` for the CLI to package it as CodeZip
 - Gateway `authorizerType` cannot be changed after creation — must delete and recreate the CloudFormation stack
@@ -2103,7 +2248,10 @@ The `agentcore` CLI solves both by using its own CDK stack with the native `AWS:
   `memory_actor`, `skill_policy`, `model_provider` and more; and the newer CLI
   rewrote that project's `agentcore.json` into `runtimes: []` plus a `harnesses`
   entry, so a deploy there would no longer update the runtime and could remove it.
-  (The path is now fixed.) A full provision is the one exception: `setup-agentcore.py`
+  (The path is now fixed, and since the move to CLI 1.x the directory holds an
+  ordinary migrated project. Its template still differs from the live voice
+  runtime: a deploy there would change the artifact, lifecycle and protocol
+  configuration.) A full provision is the one exception: `setup-agentcore.py`
   creates the voice runtime from a freshly created voice project, copied from
   `agent/` at that moment; every later voice change goes through `--voice`.
 - ⚠️ **A warm container keeps running the old code.** Independent of the above: the
@@ -2151,7 +2299,7 @@ deploy.sh (one-click wrapper)
     |           -> IoT Things + endpoint
     |           -> Lambda (iot-control, iot-discovery, iot-query, iot-history-ingest,
     |              nav-deeplink, admin-api, kb-query, user-init, pre-token,
-    |              skill-erp-api, scenario-runner)
+    |              skill-erp-api)
     |           -> DynamoDB smarthome-skills
     |           -> S3 (smarthome-skill-files, smarthome-kb-docs)
     |           (S3 Vector bucket + index created later in step 6 by setup-agentcore.py)
@@ -2168,10 +2316,12 @@ deploy.sh (one-click wrapper)
     |
     +---> [6/7] scripts/06-deploy-agentcore.sh -> scripts/setup-agentcore.py
     |           |
-    |           +---> agentcore create --name smarthome --defaults
+    |           +---> agentcore create --name smarthome --template empty
+    |           |     agentcore add runtime --name smarthome --protocol HTTP
+    |           |     (scripts/agentcore_project.py; refuses a stack CLI 0.x deployed)
     |           +---> Replace default agent code with agent/
-    |           |     Patch agentcore.json (entrypoint, env vars, CUSTOM_JWT authorizer +
-    |           |     Authorization allowlist, so a later `agentcore deploy` keeps them)
+    |           |     Patch agentcore.json (entrypoint, CUSTOM_JWT authorizer; env vars and
+    |           |     the Authorization allowlist are written after the deploy instead)
     |           |     Seed aws-targets.json (required for CLI deploy)
     |           +---> agentcore add memory --name SmartHomeMemory
     |           |     --strategies SEMANTIC,SUMMARIZATION,USER_PREFERENCE,EPISODIC
@@ -2192,7 +2342,7 @@ deploy.sh (one-click wrapper)
     |           |       and read back through shared/tool_grants.py (§9.5)
     |           |     smarthome-websearch-gw (us-east-1) + target SmartHomeWebSearch
     |           +---> agentcore add evaluator + online-eval
-    |           +---> agentcore deploy -y --verbose
+    |           +---> agentcore deploy
     |           |     CloudFormation: AgentCore-smarthome-default
     |           |     -> Runtime, Gateway, Memory, Policy Engine, IAM Role
     |           +---> Fetch resource IDs (from CFN stack outputs)
@@ -2975,7 +3125,7 @@ READY and fails at call time.
 **Each Gateway tool also names its consumers.** A flat checkbox list was right
 when one agent existed; with an orchestrator and eight specialists it hid the thing
 an administrator needs *before* revoking a tool — who breaks. Revoking
-`control_device` stops the user's chat commands, their scheduled scenes (§9.17),
+`control_device` stops the user's chat commands, their saved scenes (§9.17),
 the light-effect specialist and the device-control specialist, and nothing on the
 page said so.
 
@@ -3352,8 +3502,8 @@ behind them, and `claimInjectedByBrand` shows how brands differ; a brand-scope
 reconcile or repair walks only the users bound to that brand.
 
 A one-way materialisation drifts, which is why the page carries a **reconcile**
-action comparing intent against actual membership — the same lesson as
-`sync-schedules` for scenes (§9.17). A sync without a reconcile is not a sync. The
+action comparing intent against actual membership. A sync without a reconcile is
+not a sync. The
 per-grant status column shows that comparison; it replaced the Cedar policy status
 column the earlier design called for, keeping the reason it existed (saving can
 return 200 while the write behind it did not land) with new contents.
@@ -4535,15 +4685,14 @@ rather than getting paths of their own. The full dispatch table:
 | GET | `a2a-grants` | which users hold grants on one record |
 | GET | `skill-list` | approved `SKILL` records + `publishedBy` + which scopes imported them |
 | GET | `fleet` | the Agents page's derived fleet (§9.18) |
-| GET | `scenarios` | every saved scene with its schedule + last-run state (§9.17) |
+| GET | `scenarios` | every saved scene: owner, trigger, device actions (§9.17) |
 | GET | `export-scenes` | one user's scenes as portable JSON (§9.20) |
 | POST | *(none)* | review/approve a skill record |
-| POST | `sync-schedules` | reconcile EventBridge Scheduler against the scenes |
 | POST | `import-scenes` | create scenes from JSON (§9.20) |
 
-The `action` check comes **first** on POST. Without it, `sync-schedules` fell
-through to the skill reviewer and was rejected with "recordId is required" — a
-confusing error for a button that has nothing to do with records.
+The `action` check comes **first** on POST. Without it, an action falls through
+to the skill reviewer and is rejected with "recordId is required" — a confusing
+error for a button that has nothing to do with records.
 
 **Deploy-time seed.** `setup-agentcore.py` idempotently seeds three demo
 records after the registry is ensured to exist — `energy-optimization-agent`,
@@ -4955,14 +5104,18 @@ JSON-RPC `message/send` against AgentCore Runtime's native A2A protocol mode
 (port 9000, `/` mount). The upstream orchestrator and each downstream
 specialist are independent AgentCore Runtimes.
 
-Since 2026-08-12 the call carries **one token — the end user's own idToken** — and
-each specialist's Runtime authorizes it directly.
+The call carries **one credential, an access token exchanged on the end user's
+behalf** (§8.3.1), and each specialist's Runtime authorizes it at its own door. From
+2026-08-12 until token exchange that credential was the user's own idToken.
 
 Since 2026-08-15 it goes **through a dedicated inbound gateway**,
-`smarthome-a2a-gw`, with one A2A `passthrough` target per specialist and
-`JWT_PASSTHROUGH` outbound so the user's token arrives unchanged. The AgentCards
+`smarthome-a2a-gw`, with one A2A `passthrough` target per specialist (at first with
+`JWT_PASSTHROUGH` outbound, so the user's token arrived unchanged). The AgentCards
 carry the gateway URL; the orchestrator routes on `card.url` and knows nothing about
-the topology, so rolling back is `scripts/cutover-a2a-cards.py --to runtime`.
+the topology. (Pointing the cards back at the runtimes was the rollback then;
+`cutover-a2a-cards.py --to runtime` is refused since 2026-12, when the sub-agents'
+doors stopped taking anything but the gateway's derived token, §8.3.1. The targets
+have exchanged rather than passed the token through since the same change.)
 
 Measured over the hop before cutting over (`scripts/probe-a2a-gateway.py`):
 `cognito:groups` is still enforced by each specialist's own authorizer — a user
@@ -5148,9 +5301,12 @@ kept here because it is not obvious and cost real time:
   default to dropping — see the Runtime one below, which bit this design for real.
 - Outbound defaults to `JWT_PASSTHROUGH`. Under the old m2m model that was the one
   option that could not work (the specialists' `allowedClients` held the m2m client,
-  so they answered `401 Missing Authentication Token`); under the current model it
-  is the correct setting, and it is what `smarthome-a2a-gw` uses. The option flipped from wrong to right without the
-  gateway config changing, which is worth remembering before reading old notes.
+  so they answered `401 Missing Authentication Token`); while the specialists took
+  the user's idToken it was the correct setting. It is wrong again under token
+  exchange: `smarthome-a2a-gw`'s targets are `OAUTH` with `grantType TOKEN_EXCHANGE`,
+  and `scripts/setup-a2a-gateway.py` creates them that way (§8.3.1). The option
+  flipped twice without the default changing, which is worth remembering before
+  reading old notes.
 - `CALLER_IAM_CREDENTIALS` is unavailable regardless: it needs an `AWS_IAM` or
   `AUTHENTICATE_ONLY` gateway and this one is `CUSTOM_JWT`.
 
@@ -5459,8 +5615,11 @@ blank or stale value we handed them.
 
 Every sub-agent's card points at the A2A gateway, where the Cedar permit and the
 inbound PromptAttack guardrail (§9.13.2) apply. The runtimes behind it still accept
-the same end-user idToken directly. `scripts/probe-front-door.py` sends one A2A
-`message/send`, with one real user's token, both ways:
+the same end-user idToken directly. `scripts/probe-front-door.py` (as it was then)
+sent one A2A `message/send`, with one real user's token, both ways. This is the
+state as measured on 2026-10-03; it was closed on 2026-12-17 by token exchange
+(§8.3.1), and the script is now the regression gate that requires every door
+behind the entry points to refuse a browser-held token:
 
 | Request to the user-files agent | Direct to the runtime | Through the A2A gateway |
 |---|---|---|
@@ -5793,10 +5952,12 @@ appends every A2A runtime ARN to the admin Lambda's
 
 - **Port 9000, mount `/`** for A2A — differs from HTTP agents (8080,
   `/invocations`) and MCP agents (8000, `/mcp`).
-- **`agentcore deploy` resets custom runtime config.** It clears
-  `environmentVariables`, `protocolConfiguration`, `authorizerConfiguration`,
-  `requestHeaderConfiguration` and `filesystemConfigurations`. Every deploy path
-  captures a baseline first and restores after. Losing the header allowlist is
+- **`agentcore deploy` resets custom runtime config.** On a sub-agent (CLI 1.7.0)
+  the deployed version has no `environmentVariables`, no
+  `authorizerConfiguration` and no `requestHeaderConfiguration`; on the
+  orchestrator it also drops `filesystemConfigurations`, keeps only the CLI's own
+  five variables and one JWT audience, and narrows the role trust (§8.12.1).
+  Every deploy path captures a baseline first and restores after. Losing the header allowlist is
   the dangerous one: the edge silently strips the user's `Authorization`, and a
   container that reads identity only from that token refuses every request (on
   the orchestrator under its former AWS_IAM auth, the same loss showed as a
@@ -5805,9 +5966,15 @@ appends every A2A runtime ARN to the admin Lambda's
   `harnesses` and then demanded a `harness.json` this project has never had.
   CodeZip additionally requires `runtimeVersion` (`PYTHON_3_14`) and a
   `codeLocation`; the working A2A projects are the reference for the right shape.
-- **`agentcore` CLI 0.26.0 rejects a bare `--defaults`** — it needs
-  `--framework Strands --model-provider Bedrock --memory none --build CodeZip
-  --language Python`.
+  CLI 1.x also rewrites it when it finds a `Dockerfile` in the code root: the
+  runtime becomes a Container build and the deploy is then refused, so the
+  Dockerfile is never copied into a project (`scripts/sync-agent-code.py`).
+- **`agentcore` CLI 1.x builds a project in two commands** —
+  `agentcore create --template empty --skip-git`, then `agentcore add runtime
+  --language python --protocol HTTP|A2A` (`scripts/agentcore_project.py`). A
+  stack that CLI 0.x deployed must go through
+  `scripts/migrate-agentcore-projects.py` first; a 1.x deploy over it would
+  delete and recreate the resources.
 - **`a2a-sdk` is pinned below 1.0.** Strands `A2AServer` and
   `bedrock_agentcore.runtime.a2a.build_a2a_app` both expect
   `a2a.server.apps.A2AStarletteApplication`, which only exists on the 0.3.x
@@ -5892,35 +6059,40 @@ as a total outage.
                      ▼
 ┌───── smarthome orchestrator (Strands on AgentCore) ──────────┐
 │ invoke_agent():                                               │
-│   1. grants_from_user_token(): cognito:groups on the user's    │
-│      idToken → {agentCardName: [skillId, …]}  (REGISTRY_ID set)│
+│   1. grants_from_user_token(): cognito:groups on the token the │
+│      container exchanged for → {agentCardName: [skillId, …]}   │
 │   2. cards_by_name(): APPROVED Registry records → AgentCards  │
 │      register a2a_<agent>_<skill>; endpoint = card.url,        │
-│      user token + session id PINNED in the closure            │
+│      exchanged token + session id PINNED in the closure       │
 │      (never model parameters)                                 │
 │   3. routing rules name the tool; LLM calls it                │
 └────────────────────┼─────────────────────────────────────────┘
                      │ A2A JSON-RPC message/send  (one shared loop)
-                     │ Authorization: Bearer <user idToken>   ← the only credential
+                     │ Authorization: Bearer <access token the orchestrator
+                     │   exchanged for, audience smarthome-a2a>  ← the only credential
                      │ X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: <orchestrator sid>
                      │ body metadata.orchestratorSessionId:  <orchestrator sid>
                      ▼
 ┌───── smarthome-a2a-gw (AgentCore Gateway, CUSTOM_JWT) ───────┐
 │  Cedar: broad permit + optional per-agent forbid (kill switch)│
-│  one `passthrough` target per specialist, outbound            │
-│  JWT_PASSTHROUGH → the user's token arrives unchanged         │
+│  one `passthrough` target per specialist; outbound it        │
+│  exchanges, through its own client, for a token that still   │
+│  names the user, audience smarthome-agents                   │
 └────────────────────┼─────────────────────────────────────────┘
                      ▼
 ┌───── light-effect-agent Runtime (protocol=A2A, :9000, /) ────┐
-│  CUSTOM_JWT authorizer: this pool, allowedAudience, and       │
-│    customClaims cognito:groups CONTAINS_ANY [a2a-<cardName>]  │
-│    (no grant → 401 before our code runs)                      │
-│  resolve_caller(): re-verify idToken, derive granted skills   │
+│  CUSTOM_JWT authorizer: this pool, allowedAudience           │
+│    [smarthome-agents], allowedClients [the gateway's         │
+│    exchange client], customClaims cognito:groups             │
+│    CONTAINS_ANY [a2a-<cardName>]                             │
+│    (no grant → 401 before our code runs)                     │
+│  resolve_caller(): re-verify the token, derive granted skills│
 │    from the same claim (a2a-<card>.* = all of this card's),   │
 │    enforce_allowed_skills                                     │
 │  governed_prompt: platform override or shipped prompt,        │
 │    + brand persona + user addendum                            │
-│  tools_factory(caller) → GatewaySession(Bearer caller token)   │
+│  tools_factory(caller) → GatewaySession(Bearer a token       │
+│    exchanged once more, audience smarthome-tools)            │
 │  str(result) = "⟦A2A:light-effect⟧ …"   (marker on the RESULT) │
 └────────────────────┼─────────────────────────────────────────┘
                      │ MCP call_tool, as the USER
@@ -6512,19 +6684,25 @@ recreated). Run logs land in `scripts/sim-results/*.jsonl` (gitignored).
 
 ---
 
-### 9.17 Task Management & Scheduled Automations
+### 9.17 Task Management & Saved Scenes
 
 A **scene** is a trigger plus a list of device actions: *when this happens, put
-these devices in these states*. The task-management A2A agent writes them,
-an EventBridge Scheduler-driven Lambda executes them, and the Admin Console can
-list them. All three share `shared/scenarios.py`, so what gets validated at write
-time is what gets executed. That includes the owner's brand: a trigger or an action
-may name only the brand's devices (§9.4.3), because iot-control refuses any other at
-execution time. This section is the design; the operator view
-(reconciling schedules, testing a scene without waiting for its time, export/import)
-is in the admin manual [§9.6](admin_manual_管理员使用手册.md#96-场景联动与定时自动化),
-whose credential subsection summarises
-[The credential, and why it is a real tradeoff](#the-credential-and-why-it-is-a-real-tradeoff) below.
+these devices in these states*. The task-management A2A agent writes them and the
+Admin Console lists, exports and imports them. Both share `shared/scenarios.py`,
+so a scene is validated by one set of rules whoever stores it. That includes the
+owner's brand: a trigger or an action may name only the brand's devices (§9.4.3),
+because iot-control refuses any other when the actions are applied.
+
+**A saved scene is a definition. Nothing executes it automatically.** The trigger
+is validated and stored so the definition says what the user meant, but no
+component acts on it: there is no schedule per scene, no sunrise computation and
+no sensor sweep. A scene's actions run in exactly one way, on request in a live
+chat (see "The agent plans; it never controls" below). The Lambda that used to run
+scenes on a schedule, and the user credential it had to keep, were removed; the
+reasons are in
+[The credential, and why it is a real tradeoff](#the-credential-and-why-it-is-a-real-tradeoff)
+below. The operator view (the Scenes page, export/import) is in the admin manual
+[§9.6](admin_manual_管理员使用手册.md#96-场景联动与保存场景).
 
 #### Live scenes are a different agent
 
@@ -6560,6 +6738,21 @@ permissions would have been three lines shorter and would have made scenes the
 one device path Cedar never sees. Its IAM confirms the split: two DynamoDB
 grants, no IoT, no Gateway.
 
+`run_scenario(scenarioId)` is the same hand-off for a scene that already exists,
+and it is the **only** execution path: the user says "run my sleep mode", the
+sub-agent returns the stored actions, and the orchestrator calls `control_device`
+once per action through the tools Gateway as the signed-in user. It works for a
+scene of any trigger type, so a scene saved with a 23:00 trigger runs when its
+owner asks for it and at no other time. Because the user is present, the
+orchestrator holds a token minted for this conversation (§8.3.1) and nothing has
+to be stored to act on their behalf.
+
+The sub-agent's prompt, its tool docstrings and the tool results all state that a
+saved scene is not executed automatically, and require the reply that saves a
+`time`, `solar`, `device_state` or `sensor` scene to say so. Without that the
+model reports "it will turn off at 23:00", which is the failure a user discovers
+at 23:00.
+
 Scenes live in a dedicated `smarthome-scenarios` table rather than more prefixes
 on `smarthome-skills`. Not tidiness — the agent needs **write** access, and the
 skills table holds the `__permissions__` and `__prompt_*__` rows that govern this
@@ -6593,76 +6786,46 @@ named 睡眠模式 with no way to tell which one a trigger referred to.
 `sceneType`, which made "temperature above 26" and "the fan turned on" two
 unrelated enum values instead of the same shape with different subjects.
 
-**Which types own a schedule, and why it is not the same question as "has a cron".**
-`cron_for` names an expression for `time` and returns `""` for the other four — but
-for four different reasons, and a reconciler that conflates them deletes working
-schedules:
+**What each type means now.** All five are stored the same way and none is acted
+on by the platform:
 
-| type | schedule | who computes it |
+| type | what is stored | when its actions run |
 |---|---|---|
-| `time` | one per scene | `cron_for`, in the owner's timezone |
-| `solar` | one per scene | the admin API on save AND the runner nightly, from the owner's coordinates |
-| `device_state` / `sensor` | none of its own | the runner's shared 5-minute sweep evaluates the reading |
-| `manual` | none, correctly | nothing; it runs when the user names it |
+| `time` | the `HH:MM` the user said | on request |
+| `solar` | `sunrise` / `sunset` plus an offset in minutes | on request |
+| `device_state` / `sensor` | the device or metric and the comparison | on request |
+| `manual` | no condition | on request; this is the type whose description is literally what happens |
 
-So the reconciler asks `wants_schedule(trigger)`, not `bool(cron_for(trigger))`.
-With the latter, a solar scene's schedule appears in `existing` and not in
-`wanted` — an orphan to delete — so **saving any scene would have silently wiped
-every solar schedule** until the next midnight, and the user would have found out
-at sunset. Both writers deriving the same name (`shared/scenarios.schedule_name`)
-and the same payload (`shared/scenario_schedules_shared.py`) is what makes them
-idempotent with respect to each other rather than fighting on alternate days.
+The trigger stays in the data model on purpose. It is what the user asked for, the
+console shows it, and export/import round-trips it; dropping it would turn
+"every day at 23:00, lights off" into an unlabelled list of commands.
 
-A settings read that FAILS is also kept distinct from a user who has no
-coordinates. Both produce `{}`, and the right response is opposite: the first means
-"we do not know, leave the schedule alone", the second means "this scene cannot be
-scheduled". Conflating them deletes a working schedule on a transient DynamoDB
-error and reports success.
-
-**A time trigger fires on the owner's clock.** The stored `HH:MM` is what the user
-said, and Scheduler's own `ScheduleExpressionTimezone` carries their IANA zone.
-Converting to a UTC cron ourselves was the alternative and is wrong twice: it
-breaks at every DST transition (a 07:30 scene drifting to 06:30 for half the year),
-and it would put a timezone-dependent value inside `cron_for`, which is a pure
-function with three callers that do not all hold the user's settings. A user who
-has set no timezone gets `UTC`, which is exactly where their schedules already
-were.
-
-**Solar times are computed, not fetched** (`shared/solar.py`, the NOAA equations).
-An external service would be one more thing that can be down at 05:00, and the
-Lambda has no other reason to reach the internet. Approximating it on the 5-minute
-sweep would give ±5 minutes for the trigger users would reasonably expect to be
-the *more* precise of the two. Above roughly 66° the sun may not cross the horizon
-at all, and then there is no answer: the function returns `None` and the caller
-reports that rather than inventing a time.
-
-The coordinates live on the user's `__settings__` row, so the check for them
-happens at the **tool** layer, not in `validate_trigger` — `shared/scenarios.py`
-deliberately never reads DynamoDB, which is what keeps every rule in it testable
-without a table or a mock. Missing coordinates **refuse** the scene and say where
-to set them; a guessed location turns the lights on at the wrong time in a way
-nobody thinks to check.
-
-> Scene rows, the per-user scheduling secret and the settings row are all keyed by
-> Cognito **sub**. The settings row used to be keyed by email, and
-> `shared/user_settings.py` crossed from a scene's sub to it through Cognito; that
-> crossing was removed when per-user rows moved to `sub` (users of different brands
-> can share an email, so sub → email → row could read another person's location).
-> Both processes that read a scene owner's place still share that one module.
+**A solar scene needs no location.** It used to: the scheduler computed a firing
+time from the owner's coordinates, so the task-management tools refused a
+`solar` scene for a user with none on file, and the Identity page carried a
+per-user timezone and latitude/longitude on the `__settings__` row. With
+scheduled execution removed nothing computes a sunrise, so the requirement was a
+refusal with no purpose: a user asking for "lights on at sunset" was sent to an
+administrator for a value no component would read. The check, the settings
+fields, their validation in the admin API and the console editor are gone, and a
+`solar` trigger is validated like the others (`subject` is `sunrise` or `sunset`,
+the offset is whole minutes within ±240) and stored as part of the definition. A
+`__settings__` row now holds model choices only; a timezone or coordinates left on
+an older row are dropped the next time that row is saved.
 
 **Sensor thresholds are real triggers.** The predecessor design ruled them out
 because its sensors were a random-number generator; `living-sensor-1` now reports
-over MQTT and the readings land in DynamoDB, so a threshold can actually fire. A
-sensor trigger **refuses to default** its comparison — "above 26" and "below 26"
-build opposite scenes, and guessing makes one fire at exactly the wrong times.
-The other two types do default, and every inferred field comes back in
-`autoInferredFields` so the agent can tell the user: a scene that fires at a time
+over MQTT and the readings land in DynamoDB, so a threshold names something that
+exists. A sensor trigger **refuses to default** its comparison — "above 26" and
+"below 26" build opposite scenes, and guessing stores the opposite of what the
+user meant. The other types do default, and every inferred field comes back in
+`autoInferredFields` so the agent can tell the user: a scene stored with a time
 they never named is worse than one that asked a question.
 
-Validation happens at **write** time as well as execution time, on purpose. The
-execution path validates because it must; write-time validation is the only check
-that happens while a human is still in the conversation to correct it. Clamped
-values are what get **stored**, so the stored scene and the executed one cannot
+Validation happens at **write** time as well as when the actions are applied, on
+purpose. `control_device` validates because it must; write-time validation is the
+only check that happens while the user is still describing the scene. Clamped
+values are what get **stored**, so the stored scene and the applied one cannot
 differ.
 
 > DynamoDB rejects Python floats. A threshold coerced with `float()` passed
@@ -6672,45 +6835,34 @@ differ.
 > with a test that walks the whole row for any float, and the prompt now forbids
 > claiming a save after an `error` result.
 
-#### Execution: Scheduler → Lambda → Gateway → Cedar
+#### Execution: on request only
 
 ```
-EventBridge Scheduler
-  ├── one cron(m H * * ? *) schedule per time-triggered scene
-  └── one rate(5 minutes) sweep for sensor / device_state conditions
-        │  (a threshold has no clock to fire on)
+user, signed in:  "run my sleep mode"
         ▼
-  smarthome-scenario-runner  (NO IoT permission at all)
-        │  exchange the owner's refresh token → idToken
+  orchestrator ──A2A──▶ task-management-agent
+        │                   run_scenario(id) → pendingActions   (no device access)
         ▼
-  tools Gateway  (as the user)  →  Cedar  →  iot-control  →  MQTT
+  control_device, once per action
+        ▼
+  tools Gateway  (exchanged token for this user, §8.3.1)  →  Cedar  →  iot-control  →  MQTT
 ```
 
-The predecessor design called `iot-control` directly. That would have made
-scheduled scenes the one device path Cedar never sees — an administrator revoking
-a user's `control_device` would stop their chat commands and **not** their 07:30
-automation. Cedar hides a tool it does not permit, so the *absence* of
-`control_device` in `tools/list` is the authorisation answer; treating it as a
-transient error to retry past would quietly reopen the hole.
-
-Verified end to end rather than argued: revoked `control_device` in the console,
-confirmed the Cedar policy reached `ACTIVE` (not just a 200), fired the schedule
-— refused, no device touched, refusal recorded on the row. Restored the grant,
-fired again, both devices moved.
-
-**Conditions fire on the edge, not the level.** `lastReading` on the row is what
-makes "temperature above 27" run once on the crossing instead of every five
-minutes all afternoon.
-
-**Schedules are reconciled, not incrementally updated.** `sync_schedules` lists
-what Scheduler holds, works out what the table says it should hold, and fixes the
-difference — so a scene deleted while the admin API was erroring cannot leave an
-orphan schedule firing forever for a row that no longer exists. Time triggers
-carry the owner's IANA zone in `ScheduleExpressionTimezone` (see the trigger
-five-tuple above); only solar schedules are pinned to UTC, because their cron is
-already an absolute UTC instant.
+There is no second path. A scene-driven command is authorised exactly like a
+hand-typed one because it *is* one: revoking a user's `control_device` in Tool
+Policy stops their scenes along with their chat commands, with nothing separate
+to keep in step. Cedar hides a tool it does not permit, so the *absence* of
+`control_device` in `tools/list` is the authorisation answer.
 
 #### The credential, and why it is a real tradeoff
+
+Until 2026-12-18 this section described a `smarthome-scenario-runner` Lambda:
+EventBridge Scheduler invoked it (one schedule per `time` or `solar` scene, plus a
+five-minute sweep for `device_state` and `sensor` conditions) and it called the
+tools Gateway as the scene's owner. **It was removed**, together with its
+schedules, its Scheduler role, its token-exchange client and the stored
+credentials. The design worked; the price of it did not fit the rest of the
+system.
 
 Acting as an absent user needs a credential, and the options were **measured**:
 
@@ -6718,21 +6870,38 @@ Acting as an absent user needs a credential, and the options were **measured**:
 |--------|--------|
 | `GetWorkloadAccessTokenForUserId` | mints a token for a user id with nobody present — the right *shape*, but the Gateway rejects it with **401 `Invalid Bearer token`**: it is an opaque KMS-encrypted AgentCore token, not a JWT with the expected audience |
 | Ask Cedar directly | no public API — Verified Permissions is a different service and AgentCore's `AuthorizeAction` is Gateway-internal |
-| Cognito refresh token → `REFRESH_TOKEN_AUTH` | yields a real idToken the Gateway accepts (verified: 200, six Cedar-filtered tools) |
+| Cognito refresh token → `REFRESH_TOKEN_AUTH` → token exchange | works: the refresh token yields an idToken, which Cognito's token endpoint trades for a five-minute token bound to the tools gateway's audience (§8.3.1) |
 
-So a refresh token is what gets stored, and **this is a genuine new attack
-surface** — a 30-day user credential at rest. It is therefore kept in Secrets
-Manager under a dedicated customer-managed KMS key with rotation enabled, one
-secret per user (`smarthome/scenario-tokens/{sub}`) so a single credential can be
-revoked without touching others, readable only by the runner's role, and never
-logged. A user with no stored token simply has no scheduled scenes execute, which
-fails closed.
+Only the third option worked, and it is what the runner used. It has two costs
+that no mitigation removes:
 
-> The Secrets Manager grant alone is not sufficient with a customer-managed key —
-> `GetSecretValue` fails with an AccessDenied *from KMS*, which surfaces as "no
-> usable scheduling credential" and looks like a missing secret rather than a
-> missing permission. The role also needs `kms:Decrypt` scoped by
-> `kms:ViaService`.
+1. **A 30-day user credential at rest.** One Secrets Manager secret per user
+   (`smarthome/scenario-tokens/{sub}`) held that user's Cognito refresh token.
+   Encryption, a per-user secret and a single reader narrow who can get at it;
+   they do not change what it is. Whoever reads it is that user, for every
+   audience the user can reach, until the token expires or is revoked.
+2. **A component that acts as a user who is not there.** Every other caller of a
+   gateway holds a token minted for a conversation the user is in, and the
+   browser-held token never travels past the entry point (§8.3.1). The runner was
+   the one exception: a standing ability to become any user with a stored token,
+   with no user action to tie a given call to.
+
+The token exchange closed the paths where a user's own token reached a gateway.
+Keeping the runner would have kept the one place where a longer-lived user
+credential than any of them sat in storage, so it went. What is left is §9.17's
+first statement: scenes are stored, and they run when their owner asks.
+
+Unattended execution would need a different identity model, for example an
+automation principal of its own with a Cedar policy that names it and the scenes
+it may run, rather than a user's credential. That is not built.
+
+> Removing the stack resources does not remove everything. The per-scene
+> `scn-*` schedules were created at runtime by the admin API, and the
+> `smarthome/scenario-tokens/*` secrets by hand, so CloudFormation does not know
+> about either; an environment that ran the runner has to delete them
+> explicitly. The `smarthome-scenarios` schedule group stays, because the A2A
+> grant sweep (`smarthome-a2a-grant-sweep`, the admin API's safety net for A2A group
+> membership) runs in it.
 
 ---
 
@@ -6790,7 +6959,7 @@ usage, and what to do about a `No runtime` row, are in the admin manual
 
 ### 9.19 Simulator Props: Virtual Clock, Screen and Speaker
 
-Scenes can now be saved and scheduled, which made three things in the simulator
+Scenes can be saved and run on request, which made three things in the simulator
 worth building — they are what a scene *syncs to*.
 
 **Virtual clock** (`devices/virtualClock.ts`). Up to 3600x, and the single time
@@ -6804,8 +6973,8 @@ The sensor's sampling interval scales with the multiplier: on a fixed 30s
 real-time tick at 60x the timestamps advance five virtual hours between samples,
 and the series a threshold trigger reads would be almost empty.
 
-It deliberately does **not** move an EventBridge schedule — that fires on real
-time inside AWS, and the panel says so. What accelerating buys is the *observable
+It moves nothing in AWS: the clock is the simulator's own, and no saved scene is
+run on a schedule (§9.17). What accelerating buys is the *observable
 context*: the diurnal sensor curve a threshold reads, and a visible clock that
 makes "every day at 23:00" concrete. UTC only, because that is the zone a stored
 trigger uses; showing local time would have the clock and the scene disagree for
@@ -6967,21 +7136,20 @@ worse scene editor competing with the agent that owns authoring.
 
 Import goes through `scenarios.build_scenario`, **the same validator the A2A agent
 uses**. A separate import validator would be a second definition of "valid" and it
-would drift, which in practice means storing a device action the execution path
-then refuses — an automation that saves cleanly and silently never fires.
+would drift, which in practice means storing a device action `control_device`
+then refuses — a scene that saves cleanly and fails when its owner runs it.
 Per-scene outcomes rather than all-or-nothing, since one bad trigger should not
-cost the user their other five. Import stores but does **not** schedule; Reconcile
-does that, so parsing a document can never start firing automations as a side
-effect.
+cost the user their other five. An imported scene is stored as a definition,
+like any other; nothing runs it automatically (§9.17).
 
 Two findings from the live test:
 
 - **Scene rows are keyed by Cognito `sub`, not email** — that is what the A2A
-  agent writes and what the runner reads (every other per-user row has since moved
+  agent writes and reads (every other per-user row has since moved
   to `sub` too). The first export returned 0 scenes for a user with six. Export now
   tries both; import *resolves* to a sub and refuses if it cannot, because storing
   under an email would "succeed" and produce a scene that shows on the page and
-  never runs.
+  that its owner cannot find or run.
 - **The admin Lambda had read-only access to the scenarios table.** All six scenes
   validated and then every `PutItem` failed with `AccessDenied`. Read-only was
   right while the agent was the only author; JSON import makes the console one too.

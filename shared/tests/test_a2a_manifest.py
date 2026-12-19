@@ -32,9 +32,15 @@ GATEWAY = ("https://smarthome-a2a-gw-abc123.gateway.bedrock-agentcore."
            "us-west-2.amazonaws.com")
 
 
+# What the A2A gateway mints for sub-agents, and the client it mints it through.
+# CLIENT above is an APP client (what a browser signs in through) and must never
+# show up in a published door.
+EXCHANGE = {"audience": "smarthome-agents", "client": "gw-exchange-client"}
+
+
 def _build(**over):
     kwargs = dict(region="us-west-2", registry_id="Zuy3YNKrPQ5uwE9t",
-                  user_pool_id=POOL, app_client_id=CLIENT, discovery_url=DISCOVERY)
+                  user_pool_id=POOL, discovery_url=DISCOVERY, exchange=EXCHANGE)
     kwargs.update(over)
     return a2a_manifest.build(**kwargs)
 
@@ -58,7 +64,8 @@ def test_the_deployment_identifiers_are_echoed_verbatim():
     assert m["deployment"]["registryId"] == "Zuy3YNKrPQ5uwE9t"
     assert m["deployment"]["userPoolId"] == POOL
     assert m["authorizer"]["discoveryUrl"] == DISCOVERY
-    assert m["authorizer"]["allowedAudience"] == [CLIENT]
+    assert m["authorizer"]["allowedAudience"] == [EXCHANGE["audience"]]
+    assert m["authorizer"]["allowedClients"] == [EXCHANGE["client"]]
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +89,7 @@ def test_the_published_template_passes_the_real_conformance_check():
             "skills": [{"id": "do_a_thing"}, {"id": "do_another"}]}
     template = json.dumps(_build()["authorizer"]["template"])
     filled = json.loads(template.replace("{cardName}", card["name"]))
-    assert conf.check(card, filled, DISCOVERY, CLIENT) == []
+    assert conf.check(card, filled, DISCOVERY, CLIENT, EXCHANGE) == []
 
 
 def test_the_group_templates_match_the_group_module():
@@ -112,7 +119,53 @@ def test_the_wildcard_template_matches_the_group_module():
 def test_the_wildcard_is_published_as_a_rule_change_not_an_added_field():
     """A container that ignores it refuses its best-granted callers, which is what a
     major bump exists to make a pinned CI notice."""
-    assert a2a_manifest.MANIFEST_VERSION.split(".")[0] == "2"
+    assert int(a2a_manifest.MANIFEST_VERSION.split(".")[0]) >= 2
+
+
+# ---------------------------------------------------------------------------
+# Token exchange: the door for the token the A2A gateway mints
+# ---------------------------------------------------------------------------
+
+def test_exchange_only_is_published_as_a_rule_change():
+    """3 published an idToken door OR an exchange door. 4 has one door, and a card
+    copied from a 3.0 manifest declares a credential nothing admits."""
+    assert a2a_manifest.MANIFEST_VERSION.split(".")[0] == "4"
+
+
+def test_there_is_no_manifest_without_the_exchange_door():
+    """It used to fall back to describing the idToken door. Publishing that now
+    would have a third party configure exactly what we said and admit a token a
+    browser holds; publishing a door without the client admits any exchanger."""
+    import pytest
+    for broken in (None, {}, {"audience": "smarthome-agents"},
+                   {"audience": "smarthome-agents", "client": ""},
+                   {"client": "gw-exchange-client"}):
+        with pytest.raises(ValueError):
+            _build(exchange=broken)
+
+
+def test_no_app_client_and_no_idtoken_appear_anywhere_in_the_contract():
+    text = json.dumps(_build(gateway_url=GATEWAY))
+    assert CLIENT not in text
+    assert '"tokenUse": "id"' not in text
+    assert "endUserIdToken" not in text
+    # The only mentions left are the ones saying it is refused / never forwarded.
+    for sentence in (s for s in text.split(". ") if "idToken" in s or "id token" in s):
+        assert any(w in sentence for w in ("refused", "never", "not ")), sentence
+
+
+def test_the_manifest_publishes_the_closed_door():
+    m = _build()
+    a = m["authorizer"]
+    assert a["tokenUse"] == "access"
+    assert a["allowedAudience"] == ["smarthome-agents"]
+    assert a["allowedClients"] == ["gw-exchange-client"]
+    assert "around the gateway" in a["allowedClientsNote"]
+    jwt = a["template"]["customJWTAuthorizer"]
+    assert jwt["allowedAudience"] == ["smarthome-agents"]
+    assert jwt["allowedClients"] == ["gw-exchange-client"]
+    assert "access token" in m["invocation"]["authorization"]
+    assert CLIENT not in json.dumps(a)
 
 
 def test_the_authorizer_note_says_skill_groups_at_the_door_refuse_full_grants():
@@ -180,17 +233,26 @@ def test_the_skill_groups_are_published_as_NOT_for_the_authorizer():
 
 
 # ---------------------------------------------------------------------------
-# The optional gateway section
+# The gateway section
 # ---------------------------------------------------------------------------
 
 def test_the_gateway_section_is_absent_when_there_is_no_gateway():
-    """A blank field would read as a broken deployment rather than an unused option."""
+    """A blank field would read as a broken deployment rather than a missing one."""
     assert "gateway" not in _build()
+
+
+def test_the_gateway_is_published_as_required_for_delegation():
+    """The orchestrator's token is minted for the gateway and only the gateway mints
+    what a sub-agent admits, so "register your runtime URL, it works" is no longer
+    true and the manifest must not say it."""
+    gw = _build(gateway_url=GATEWAY)["gateway"]
+    assert gw["optional"] is False
+    assert "Required for delegation" in gw["note"]
+    assert "fully supported" not in gw["note"]
 
 
 def test_the_gateway_target_url_is_derivable_from_the_card_name():
     gw = _build(gateway_url=GATEWAY)["gateway"]
-    assert gw["optional"] is True
     filled = (gw["targetUrlTemplate"]
               .replace("{targetName}",
                        gw["targetNameTemplate"].replace("{cardName}", "my-agent")))

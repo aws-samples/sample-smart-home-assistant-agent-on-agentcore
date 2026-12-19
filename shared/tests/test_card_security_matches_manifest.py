@@ -83,7 +83,8 @@ def subagent_card_package():
 def manifest():
     return a2a_manifest.build(
         region="us-west-2", registry_id="Zuy3YNKrPQ5uwE9t", user_pool_id=POOL,
-        app_client_id=CLIENT, discovery_url=DISCOVERY)
+        discovery_url=DISCOVERY,
+        exchange={"audience": "smarthome-agents", "client": "gw-exchange-client"})
 
 
 # ---------------------------------------------------------------------------

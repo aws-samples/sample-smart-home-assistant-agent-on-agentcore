@@ -75,6 +75,22 @@ voice, which refuses one over 4096 encoded characters; a large claim is logged a
 warning here, the only place that sees it before a user does (`GROUPS_CLAIM_WARN_BYTES`).
 
 `A2A_CLAIM_INJECTION=off` disables the whole thing without a deploy.
+
+Both trigger versions, and token exchange
+-----------------------------------------
+Everything above is decided once, in the V1 response shape (`_decide`), and `handler`
+re-shapes it for the version the event carries. A V2 pool that receives a V1-shaped
+answer does not fail: sign-in succeeds and the tokens simply carry no brand and none
+of the computed groups (measured 2026-12-17), so the shape must follow the EVENT, not
+a deploy-time constant, or flipping the pool's trigger version in either direction
+strips every user's claims without one error.
+
+V2 is what lets `brand` (and `email`) reach an ACCESS token. The agents no longer hold
+the user's idToken: AgentCore Identity exchanges it (RFC 8693, `triggerSource`
+`TokenGeneration_TokenExchange`) for a short-lived access token bound to one audience,
+and this trigger runs again on every exchange, reading the same grant layers. So the
+derived token carries the same `cognito:groups` and `brand` a fresh sign-in would, and
+a revoked grant is gone from the next exchange rather than at the idToken's expiry.
 """
 
 from __future__ import annotations
@@ -349,13 +365,82 @@ def apply_brand_claim(event) -> str | None:
     return brand
 
 
+# Claims copied from the ID token's overrides into the ACCESS token under V2. An
+# access token is what a token exchange issues for a gateway or a sub-agent, and Cedar
+# (`getTag("brand")`), the memory actor and the brand-layered config all read `brand`
+# from whatever token they are handed.
+ACCESS_TOKEN_CLAIMS = (brands.CLAIM,)
+
+
+def _is_v2(event) -> bool:
+    """True when the pool invoked this trigger as V2_0 or V3_0.
+
+    The event says so itself (`version` is "1", "2" or "3"), which is the only
+    reliable source: the pool's setting can change without this function redeploying.
+    """
+    return isinstance(event, dict) and str(event.get("version") or "1").strip()[:1] in ("2", "3")
+
+
+def shape_for_version(event):
+    """Move a V1-shaped decision into the V2 response shape when the event is V2.
+
+    V1 answers in `response.claimsOverrideDetails`; V2 and V3 read ONLY
+    `response.claimsAndScopeOverrideDetails` and ignore the V1 key without an error.
+    The group override is the same object in both. ID-token claims move to
+    `idTokenGeneration`; `ACCESS_TOKEN_CLAIMS` and the user's email are also written
+    to `accessTokenGeneration`. An event with no decision in it is returned as is.
+    """
+    if not _is_v2(event):
+        return event
+    response = event.get("response")
+    if not isinstance(response, dict):
+        return event
+    v1 = response.pop("claimsOverrideDetails", None)
+    if not isinstance(v1, dict) or not v1:
+        return event
+    v2: dict = {}
+    id_claims = dict(v1.get("claimsToAddOrOverride") or {})
+    if id_claims:
+        v2["idTokenGeneration"] = {"claimsToAddOrOverride": id_claims}
+    access_claims = {k: id_claims[k] for k in ACCESS_TOKEN_CLAIMS if id_claims.get(k)}
+    email = str(((event.get("request") or {}).get("userAttributes") or {})
+                .get("email") or "").strip()
+    if email:
+        # An access token has no `email` of its own. The agents record it against the
+        # session rows an operator reads; identity itself is always the `sub`.
+        access_claims["email"] = email
+    if access_claims:
+        v2["accessTokenGeneration"] = {"claimsToAddOrOverride": access_claims}
+    if v1.get("groupOverrideDetails"):
+        v2["groupOverrideDetails"] = v1["groupOverrideDetails"]
+    response["claimsAndScopeOverrideDetails"] = v2
+    return event
+
+
 def handler(event, _context=None):
-    """Cognito pre-token-generation V1_0. Never raises.
+    """Cognito pre-token-generation, V1_0 and V2_0. Never raises.
+
+    Fires on sign-in, on `TokenGeneration_RefreshTokens` and on
+    `TokenGeneration_TokenExchange`, so a change to grant intent — or a record leaving
+    the grantable set — takes effect on the user's next token or next exchange rather
+    than needing a sign-out no one could afford at scale.
+    """
+    decided = _decide(event)
+    try:
+        return shape_for_version(decided)
+    except Exception as exc:  # noqa: BLE001
+        # Same promise as everywhere else in this file: never fail authentication.
+        logger.exception("could not shape the response for trigger version %r (%s)",
+                         (event or {}).get("version") if isinstance(event, dict) else None,
+                         exc)
+        return decided
+
+
+def _decide(event):
+    """The decision, in the V1 response shape. Never raises.
 
     Returns the event with `response.claimsOverrideDetails.groupOverrideDetails`
-    set. Fires on sign-in AND on `TokenGeneration_RefreshTokens`, so a change to
-    global intent — or a record leaving the grantable set — takes effect on the
-    user's next token rather than needing a sign-out no one could afford at scale.
+    set (and `claimsToAddOrOverride.brand`); `handler` re-shapes it for V2.
     """
     brand_known = True
     brand = None

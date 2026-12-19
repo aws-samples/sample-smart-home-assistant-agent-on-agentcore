@@ -6,8 +6,9 @@ rather than a module-level list: the tools carry the calling user's identity, so
 list built once would pin the first caller and act as them for everyone after.
 
 Every tool here goes through the SAME AgentCore Gateway the orchestrator uses,
-authenticated with the end user's own idToken. That is the whole point of
-forwarding the token instead of giving this runtime its own IoT permissions:
+authenticated with a token exchanged for the end user (never the idToken, which
+this runtime does not receive). That is the whole point of acting on the user's
+behalf instead of giving this runtime its own IoT permissions:
 
   - the Gateway validates the user's JWT (CUSTOM_JWT)
   - Cedar evaluates that user against the per-tool policies, so revoking

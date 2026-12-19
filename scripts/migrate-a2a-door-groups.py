@@ -208,7 +208,10 @@ def main(argv=None) -> int:
 
         new_jwt = dict(jwt)
         new_jwt["discoveryUrl"] = dep["discoveryUrl"]
-        new_jwt["allowedAudience"] = [dep["appClientId"]]
+        # The audience and client are NOT rewritten. They are the token-exchange door
+        # (scripts/token_exchange.sub_agent_authorizer) and this script only moves the
+        # claim list; it used to reset the audience to the app client, which with the
+        # exchange client still pinned admits nobody.
         new_jwt["customClaims"] = [{
             "inboundTokenClaimName": conf.CLAIM_NAME,
             "inboundTokenClaimValueType": conf.CLAIM_VALUE_TYPE,

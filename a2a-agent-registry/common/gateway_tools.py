@@ -4,17 +4,18 @@ Every tool-using sub-agent needs the same four things, and getting any of them
 wrong is a security bug rather than a bug:
 
   - the Gateway URL, whose env var name embeds the gateway's own name
-  - an MCP client authenticated with the CALLER's idToken, not this runtime's
-    service identity, so the Gateway's CUSTOM_JWT check and Cedar both evaluate
-    the real end user
+  - an MCP client authenticated AS THE CALLER, not with this runtime's service
+    identity, so the Gateway's CUSTOM_JWT check and Cedar both evaluate the real
+    end user. The credential is a token exchanged for the tools gateway's audience
+    (common/obo.py), since the token this sub-agent receives is bound to its own
   - `user_id` injected from the verified identity and absent from every
     model-facing signature
   - a tool result flattened out of the MCPToolResult TypedDict
 
 The alternative — each agent's `tools.py` repeating it — means each new agent is
 another chance to hand the model a `user_id` parameter or to give the runtime its
-own IoT permissions. The point of forwarding the token is that a sub-agent holds
-no device permissions of its own; this module is where that holds.
+own IoT permissions. The point of acting on the user's behalf is that a sub-agent
+holds no device permissions of its own; this module is where that holds.
 """
 
 from __future__ import annotations
@@ -55,11 +56,22 @@ def gateway_url() -> str:
     """
     direct = os.environ.get("AGENTCORE_GATEWAY_URL", "")
     if direct:
-        return direct
+        return _mcp_endpoint(direct)
     for key, value in os.environ.items():
         if key.startswith("AGENTCORE_GATEWAY_") and key.endswith("_URL"):
-            return value
+            return _mcp_endpoint(value)
     return ""
+
+
+def _mcp_endpoint(url: str) -> str:
+    """The gateway's MCP endpoint, from its URL with or without the `/mcp` path.
+
+    agentcore CLI 1.x sets the bare gateway URL on the orchestrator (the tools
+    gateway is declared with protocolType None) where 0.x set the MCP endpoint, and
+    this agent's variable is a copy of that one.
+    """
+    url = url.rstrip("/")
+    return url if not url or url.endswith("/mcp") else url + "/mcp"
 
 
 def websearch_gateway_url() -> str:
@@ -128,9 +140,11 @@ class GatewaySession:
                 "no verified user identity — refusing to open a gateway session")
 
         self.caller = caller
-        # The user's own token, so the Gateway and Cedar see the real end user.
-        self.client = MCPClient(
-            url=url, headers={"Authorization": f"Bearer {caller.raw_token}"})
+        # A credential that speaks for the end user, so the Gateway and Cedar see
+        # the real one: a token exchanged for the tools gateway's audience, asked
+        # for per request. `gateway_client_auth` raises when no exchange is
+        # available, which beats a 403 on every tool.
+        self.client = MCPClient(url=url, **caller.gateway_client_auth())
         # The background pump has to stay alive for as long as the tools might be
         # called. The per-request Agent is discarded when the request ends, and
         # this client with it.
@@ -159,9 +173,7 @@ class GatewaySession:
                 logger.info("no WEBSEARCH_GATEWAY_URL — web search unavailable")
             else:
                 try:
-                    ws_client = MCPClient(
-                        url=ws_url,
-                        headers={"Authorization": f"Bearer {caller.raw_token}"})
+                    ws_client = MCPClient(url=ws_url, **caller.gateway_client_auth())
                     ws_client.start()
                     self._extra_clients.append(ws_client)
                     self._discover(ws_client, (WEB_SEARCH,))

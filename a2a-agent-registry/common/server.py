@@ -56,8 +56,9 @@ The previous design read a skills header the *client* set, which made the grant
 client-asserted: anything holding the shared service token could widen its own
 access simply by sending a longer header. A claim signed by Cognito cannot be
 widened by the caller, and it is checked by the platform rather than by us. That
-two-token model is retired; ``Authorization`` carrying a verified user idToken is
-the only way in, and no other header is read as a credential or a grant.
+two-token model is retired; ``Authorization`` carrying a verified access token the
+A2A gateway derived for this user is the only way in (never the user's own idToken,
+see ``resolve_caller``), and no other header is read as a credential or a grant.
 """
 
 from __future__ import annotations
@@ -89,13 +90,14 @@ _AGENT_NAME: str = ""
 class CallerIdentity:
     """What this request proved about its caller.
 
-    ``sub`` and ``email`` come from a fully verified idToken, so a tool can use
-    them to scope a backend call. ``raw_token`` is the token itself, which the
-    Gateway needs as a Bearer credential so Cedar sees the real end user.
+    ``sub`` and ``email`` come from a fully verified derived token, so a tool can
+    use them to scope a backend call. ``raw_token`` is that token: bound to the
+    sub-agents' audience, so it is no use at the tools gateway, which gets one of
+    its own from ``exchanger`` so Cedar sees the real end user.
 
     Deliberately not a dataclass with a generated repr: ``raw_token`` is a live
-    user credential, and a default repr would put it into any log line that
-    formats the object.
+    credential, and a default repr would put it into any log line that formats the
+    object.
 
     ``user_utterance`` is the one field that is NOT proved: it is what the
     orchestrator says the user typed this turn (``common/a2a_session.py``), set per
@@ -106,11 +108,11 @@ class CallerIdentity:
     """
 
     __slots__ = ("sub", "email", "raw_token", "allowed_skills", "brand",
-                 "user_utterance")
+                 "user_utterance", "exchanger")
 
     def __init__(self, sub: str, email: str, raw_token: str,
                  allowed_skills: frozenset[str], brand: str = "",
-                 user_utterance: str = ""):
+                 user_utterance: str = "", exchanger=None):
         self.sub = sub
         self.email = email
         self.raw_token = raw_token
@@ -118,6 +120,28 @@ class CallerIdentity:
         # The brand claim on the verified token; scopes this user's Memory actor.
         self.brand = brand
         self.user_utterance = user_utterance
+        # `raw_token` is bound to this sub-agent's audience and the tools gateway
+        # refuses it, so a gateway call asks this for a token of its own
+        # (common/obo.py). None when no exchange is available on this request: then
+        # there is no way to call the tools gateway, see `gateway_client_auth`.
+        self.exchanger = exchanger
+
+    def gateway_client_auth(self) -> dict:
+        """How an MCP client authenticates to a gateway as this caller.
+
+        Keyword arguments for `MCPClient(url=..., **auth)`: the inbound token is
+        exchanged again for the tools gateway's audience, per request. There is no
+        other credential to offer. The inbound token is refused there (wrong
+        audience) and is never sent, so without an exchanger this raises instead of
+        producing a client that gets a 403 on every tool.
+        """
+        if self.exchanger is None:
+            raise RuntimeError(
+                "no token exchange is available on this request (no workload "
+                "access token, or OBO_PROVIDER is not set), so the tools gateway "
+                "cannot be called as this user")
+        from common import obo
+        return {"auth_provider": self.exchanger.httpx_auth(obo.audience("tools"))}
 
     @property
     def memory_actor(self) -> str:
@@ -298,11 +322,18 @@ def skills_from_claims(claims: dict, agent_name: str,
 def resolve_caller(a2a_context, require_user_identity: bool) -> CallerIdentity:
     """Verify the request's identity and skill grant. Raises on refusal.
 
-    ``Authorization`` carries the end user's own idToken. It has already been
+    ``Authorization`` carries a token that speaks for the end user: an access token
+    the A2A gateway derived for this sub-agent's audience. It has already been
     validated by this Runtime's authorizer, including the ``cognito:groups`` match
     that proves a grant on this agent exists, but it is verified again here — the
-    same reasoning that has always applied to a forwarded token, and it is how we
-    get the claims to derive the skill subset from.
+    same reasoning that has always applied to a token another hop handed over, and
+    it is how we get the claims to derive the skill subset from.
+
+    Nothing else is accepted. The user's own idToken, which this function took
+    until 2026-12-18 so that a rollback of the gateway targets needed no redeploy
+    here, is refused like any other token that is not a derived one: a credential
+    the browser holds must not be able to reach a sub-agent, around the gateway or
+    through it.
 
     A token that fails verification is a refusal, not a fall-through to some weaker
     check. No token at all is refused too, unless this agent publishes no skills and
@@ -310,24 +341,41 @@ def resolve_caller(a2a_context, require_user_identity: bool) -> CallerIdentity:
     nothing to gate and nobody to act as.
     """
     headers = _headers_from_context(a2a_context)
-    from common.user_identity import UserTokenError, verify_user_token
+    from common import obo
+    from common.user_identity import UserTokenError, verify_exchanged_token
 
     bearer = _strip_bearer(headers.get("authorization", ""))
     if bearer:
+        # One kind of token, verified as that kind: an access token the A2A gateway
+        # exchanged for the sub-agents' audience, accepted only from the gateway's
+        # exchange client, so a token minted for this audience by anyone else (the
+        # orchestrator going around the gateway, say) does not get in. An unset
+        # audience or client list is refused by the verifier, not read as "any".
         try:
-            claims = verify_user_token(bearer)
+            claims = verify_exchanged_token(
+                bearer, os.environ.get("OBO_AUD_SELF", ""), obo.accepted_clients())
         except UserTokenError as exc:
             # Log the reason, never the token.
-            logger.info("Authorization did not verify as a user idToken: %s", exc)
+            logger.info("Authorization did not verify as a derived user token: %s", exc)
             raise PermissionError(f"user token rejected: {exc}") from exc
         allowed = skills_from_claims(claims, _agent_name())
         enforce_allowed_skills(allowed, _SKILL_IDS)
+        exchanger = None
+        try:
+            exchanger = obo.Exchanger(obo.workload_token_from_headers(headers),
+                                      subject=obo.SUBJECT_ACCESS_TOKEN)
+        except obo.TokenExchangeError as exc:
+            # Identity is proven; only the onward call to the tools gateway is
+            # not possible. A prompt-only agent never makes one, and a
+            # tool-using one reports it when it opens its gateway session.
+            logger.warning("no token exchange for onward gateway calls: %s", exc)
         return CallerIdentity(
             sub=claims["sub"],
             email=claims.get("email", ""),
             raw_token=bearer,
             allowed_skills=allowed,
             brand=str(claims.get("brand") or ""),
+            exchanger=exchanger,
         )
 
     # No credential. Refused by the skill gate whenever this agent publishes a

@@ -15,7 +15,8 @@ Each tool:
     The LLM-facing signature is ``_invoke(message: str)`` and nothing else —
     identity is never a parameter.
   - Sends an A2A JSON-RPC ``message/send`` with one credential header:
-      Authorization: Bearer <the end user's own idToken>
+      Authorization: Bearer <an access token exchanged for the end user, minted
+                             for the A2A gateway's audience>
     plus this turn's runtime session id, which is not a credential — see
     shared/a2a_session.py for why it travels on a header AND in the message
     metadata — and, in the metadata only, the user's own words for this turn.
@@ -666,12 +667,15 @@ def _local_agent_card(card_dict: dict, endpoint_url: str):
 def _send_a2a_message(
     endpoint_url: str,
     message: str,
-    user_token: str | None = None,
+    user_token=None,
     card_dict: dict | None = None,
     session_id: str = "",
     user_utterance: str = "",
 ) -> str:
     """Send one A2A ``message/send`` and collect the reply text.
+
+    ``user_token`` is the bearer, or a zero-argument callable returning it (see
+    ``caller.Caller.a2a_bearer``), called once per send.
 
     streaming=False so the server emits a single Task with artifacts; the reply
     text comes out of artifacts[0].parts. Left non-streaming deliberately — the
@@ -689,12 +693,14 @@ def _send_a2a_message(
             "this specialist has failed repeatedly and is being skipped for a "
             "short cooldown; report it as unavailable rather than retrying")
 
-    async def _run() -> str:
-        # One token, and it is the end user's own. The sub-agent's Runtime authorizer
-        # validates it and checks its `cognito:groups` claim for a grant on itself,
-        # so there is no service token to mint and no second header to allowlist.
-        # The sub-agent verifies it again independently rather than trusting this hop.
-        token = (user_token or "").strip()
+    async def _run(bearer: str | None) -> str:
+        # One token, and it speaks for the end user: an access token minted for
+        # the A2A gateway's audience, which the gateway exchanges again for the
+        # sub-agent. The sub-agent's Runtime authorizer checks that one's
+        # `cognito:groups` claim for a grant on itself, and the sub-agent verifies
+        # it again independently rather than trusting this hop. The user's own
+        # idToken is not in this container and is refused at the gateway anyway.
+        token = (bearer or "").strip()
         if token.lower().startswith("bearer "):
             token = token.split(" ", 1)[1].strip()
         if not token:
@@ -769,7 +775,12 @@ def _send_a2a_message(
         # specialist got one answer and three 409s (measured 2026-10-02). Calls to
         # DIFFERENT specialists still run in parallel.
         with _session_lock(endpoint_url, session_id):
-            result = _run_on_loop(_run(), timeout=_READ_TIMEOUT + _CONNECT_TIMEOUT + 5)
+            # Resolved here, inside the lock and off the shared loop: a callable
+            # asks AgentCore Identity for a token with a whole delegation's life
+            # left, and time spent queued behind another call must not eat into it.
+            bearer = user_token() if callable(user_token) else user_token
+            result = _run_on_loop(_run(bearer),
+                                  timeout=_READ_TIMEOUT + _CONNECT_TIMEOUT + 5)
     except Exception:
         _record_failure(endpoint_url)
         raise

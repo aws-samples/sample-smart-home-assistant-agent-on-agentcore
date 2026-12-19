@@ -3,7 +3,7 @@
 The Tool Policy page lists the Gateway's tools as a flat set of checkboxes. That
 was right when one agent existed. With an orchestrator and six specialists it
 hides what an administrator needs before revoking a tool: *who breaks*. Revoking
-`control_device` stops the user's chat commands, their scheduled scenes, the
+`control_device` stops the user's chat commands, the scenes they run from the chat, the
 light-effect specialist and the device-control specialist — and nothing on that
 page said so.
 

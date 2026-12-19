@@ -43,7 +43,7 @@ def _granted_claims(sub="sub-alice", brand="aws-a"):
 def _fake_identity(claims):
     fake = types.ModuleType("common.user_identity")
     fake.UserTokenError = type("UserTokenError", (Exception,), {})
-    fake.verify_user_token = lambda tok: dict(claims)
+    fake.verify_exchanged_token = lambda tok, audiences, client_ids: dict(claims)
     return fake
 
 

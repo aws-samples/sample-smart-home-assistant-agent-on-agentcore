@@ -71,9 +71,17 @@ def test_update_passes_through_untouched_fields():
     assert sent["authorizerConfiguration"] == AUTH
 
 
-def test_allowlist_gains_authorization_and_drops_legacy_header():
+def test_an_orchestrator_update_drops_every_user_token_header():
+    """The legacy header goes, and `Authorization` is not put in its place: the
+    idToken stops at the edge. An empty allowlist is left out, not sent as []."""
     ac = _FakeAc(_info())
     ri.update_runtime(ac, "rt-1", authorizer=AUTH)
+    assert "requestHeaderConfiguration" not in ac.sent
+
+
+def test_only_a_sub_agent_update_allowlists_authorization():
+    ac = _FakeAc(_info())
+    ri.update_runtime(ac, "rt-1", authorizer=AUTH, receives_bearer=True)
     assert ac.sent["requestHeaderConfiguration"] == {
         "requestHeaderAllowlist": ["Authorization"]}
 
@@ -89,13 +97,21 @@ def test_no_authorizer_leaves_inbound_alone():
 def test_read_back_flags_a_runtime_that_reverted_to_iam():
     problems = ri.inbound_problems(_info(), AUTH)
     assert any("AWS_IAM" in p for p in problems)
-    assert any("Authorization" in p for p in problems)
+    # ...and the AWS_IAM-era token header it still allowlists is reported too.
+    assert any("idToken" in p for p in problems)
 
 
 def test_read_back_accepts_the_config_it_set():
-    good = _info(authorizerConfiguration=AUTH, requestHeaderConfiguration={
-        "requestHeaderAllowlist": ["Authorization"]})
+    good = _info(authorizerConfiguration=AUTH)
+    good.pop("requestHeaderConfiguration", None)
     assert ri.inbound_problems(good, AUTH) == []
+
+
+def test_read_back_refuses_a_runtime_that_is_handed_the_idtoken():
+    bad = _info(authorizerConfiguration=AUTH, requestHeaderConfiguration={
+        "requestHeaderAllowlist": ["Authorization"]})
+    problems = ri.inbound_problems(bad, AUTH)
+    assert len(problems) == 1 and "idToken" in problems[0]
 
 
 def test_read_back_catches_a_wrong_audience_or_clients():

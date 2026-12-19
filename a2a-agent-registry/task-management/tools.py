@@ -5,8 +5,8 @@ a scene is this agent's own data, not a device command, so there is nothing for
 Cedar to authorise about writing one. What that costs is the Gateway's identity
 plumbing, so the partition key has to be handled carefully here instead:
 
-  - `user_id` is closed over from `caller.sub`, verified from the forwarded
-    idToken, and appears in NO model-facing signature. A tool parameter the model
+  - `user_id` is closed over from `caller.sub`, verified from the token the A2A
+    gateway derived for this user, and appears in NO model-facing signature. A tool parameter the model
     can fill in is a tool parameter a prompt injection can fill in, and this one
     would read and write another user's scenes.
   - The table is the scenarios table and nothing else. The runtime's IAM grant
@@ -17,6 +17,12 @@ The agent stores actions; it never applies them. `create_scenario` returns the
 scene's `pendingActions` for the orchestrator to execute through `control_device`,
 under the user's own identity. That is what keeps a scene-driven command subject to
 exactly the same Cedar policy as a hand-typed one — see shared/scenarios.py.
+
+That is also the ONLY way a scene's actions run. A scene with a time, sunrise or
+sensor trigger is stored as a definition and nothing executes it on that trigger:
+the scheduled runner was removed (docs/architecture-and-design.md §9.17). The
+tool docstrings and result notes say so, because the model otherwise tells the
+user "it will turn off at 23:00".
 """
 
 from __future__ import annotations
@@ -30,9 +36,9 @@ logger = logging.getLogger(__name__)
 
 TABLE_ENV = "SCENARIOS_TABLE_NAME"
 DEFAULT_TABLE = "smarthome-scenarios"
-# Read for exactly one field: whether this user has coordinates, which a sunrise or
-# sunset trigger cannot do without. The runtime already has GetItem on this table
-# for prompt governance, so no new grant is involved.
+# Read for exactly one row: the caller's brand, which bounds the devices a scene may
+# name (`_brand_row`). The runtime already has GetItem on this table for prompt
+# governance, so no new grant is involved.
 SKILLS_TABLE_ENV = "SKILLS_TABLE_NAME"
 
 # How many templates find_template considers. The library is small and shared, so
@@ -152,43 +158,17 @@ def build_tools(caller) -> list:
     user_id = caller.sub  # closed over; never a tool parameter
     table = _table()
 
-    # Whether this user has coordinates on file, which a solar trigger needs. Keyed
-    # by the sub like every per-user row — never the email, which a user of another
-    # brand can share (the admin API resolves whatever the console sends to it).
-    settings_key = caller.sub
-
     # The caller's brand bounds which devices a scene may name, exactly as
     # iot-control bounds what it will run (shared/device_catalog.brand_row_for):
     # no brand is the whole catalog, a brand without a readable active row is
     # refused. Refused here means no scene tools at all, rather than saving scenes
-    # that name another brand's appliances and fail only when they fire.
+    # that name another brand's appliances and fail only when they are run.
     try:
         brand_row = _brand_row(caller.brand)
     except Exception as exc:  # noqa: BLE001
         logger.error("cannot scope scenes to brand %r (%s) — refusing to build "
                      "scene tools", caller.brand, type(exc).__name__)
         return []
-
-    def _has_location() -> bool:
-        name = os.environ.get(SKILLS_TABLE_ENV, "")
-        if not name:
-            # No grant, no table name. Treated as "cannot confirm a location",
-            # which refuses the solar scene — the alternative is saving one that
-            # will never fire and saying it worked.
-            logger.warning("no skills table configured; cannot confirm a location")
-            return False
-        try:
-            import boto3
-
-            item = boto3.resource(
-                "dynamodb", region_name=os.environ.get("AWS_REGION", "us-west-2"),
-            ).Table(name).get_item(
-                Key={"userId": settings_key, "skillName": "__settings__"}
-            ).get("Item") or {}
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("could not read settings: %s", type(exc).__name__)
-            return False
-        return item.get("latitude") is not None and item.get("longitude") is not None
 
     from strands import tool as strands_tool
 
@@ -203,11 +183,17 @@ def build_tools(caller) -> list:
         description of it, and the names of any fields it filled in for you, which
         you must pass on to the user.
 
-        sceneType is 'time', 'device_state' or 'sensor'. A time needs
-        conditionValue as 24-hour HH:MM. A device_state needs subject set to a
-        device id. A sensor needs subject set to a metric (temperature, humidity,
-        pm25, co2), a numeric conditionValue, and calculationType 'above' or
-        'below' — there is no default for a threshold.
+        sceneType is 'time', 'solar', 'device_state', 'sensor' or 'manual'. A time
+        needs conditionValue as 24-hour HH:MM. A solar trigger needs subject
+        'sunrise' or 'sunset' and conditionValue as an offset in whole minutes
+        (0 for exactly at, negative for before). A device_state needs subject set
+        to a device id. A sensor needs subject set to a metric (temperature,
+        humidity, pm25, co2), a numeric conditionValue, and calculationType 'above'
+        or 'below' — there is no default for a threshold.
+
+        A valid trigger describes a stored definition. It is not a promise that
+        anything will run on it, and a sunrise or sunset trigger needs nothing
+        about where the user is: no component computes that time.
         """
         try:
             trigger, auto = sc.validate_trigger({
@@ -275,17 +261,12 @@ def build_tools(caller) -> list:
         Returns `pendingActions` — the actions for the CALLER to apply now if the
         user wanted the scene to take effect immediately. This agent does not
         control devices; do not claim any device changed state.
+
+        Saving stores a DEFINITION. A scene with a time, solar, device_state or
+        sensor trigger is NOT executed automatically when that trigger comes true:
+        nothing schedules or watches it. Tell the user so in the same reply, and
+        that they can run it on request (run_scenario).
         """
-        if sceneType == sc.SCENE_SOLAR and not _has_location():
-            # Checked here rather than in validate_trigger, which is a pure
-            # function that never reads DynamoDB — and the user's coordinates live
-            # on their settings row. Refused rather than defaulted: a guessed
-            # location turns the lights on at the wrong time, in a way nobody
-            # thinks to check.
-            return _err(
-                "a sunrise or sunset scene needs this user's location, and none is "
-                "set. Ask an administrator to set the latitude and longitude on "
-                "Identity in the Admin Console, or use a fixed clock time instead.")
         try:
             built = sc.build_scenario(
                 user_id=user_id, name=name,
@@ -310,8 +291,11 @@ def build_tools(caller) -> list:
             "pendingActions": sc.pending_actions(item),
             "autoInferredFields": built["autoInferredFields"],
             "warnings": built["warnings"],
-            "note": "Saved. pendingActions are for the caller to execute; this "
-                    "agent has not changed any device.",
+            "note": "Saved as a definition. pendingActions are for the caller to "
+                    "execute; this agent has not changed any device. Nothing "
+                    "runs a saved scene automatically on its trigger: it runs "
+                    "only when the user asks for it. Tell the user this if the "
+                    "trigger is not 'manual'.",
         })
 
     @strands_tool
@@ -346,8 +330,9 @@ def build_tools(caller) -> list:
         agent still does not control devices, so do not claim anything changed
         state; report the actions you are handing back.
 
-        Works for any saved scene, not only manual ones: "run my sleep mode now"
-        is a reasonable thing to ask of a scene that normally fires at 23:00.
+        Works for any saved scene, not only manual ones. It is the only way a
+        scene runs: one saved with a 23:00 trigger is not executed at 23:00, so
+        "run my sleep mode now" is how its actions are applied.
         """
         key = {"userId": user_id, "scenarioKey": sc.strategy_key(scenarioId)}
         try:
@@ -373,7 +358,8 @@ def build_tools(caller) -> list:
             "isActive": bool(item.get("isActive")),
             "note": "pendingActions are for the caller to execute; this agent has "
                     "not changed any device. An inactive scene can still be run on "
-                    "request — isActive only governs whether it fires by itself.",
+                    "request — isActive is a stored flag, and no scene fires by "
+                    "itself whether it is active or not.",
         })
 
     @strands_tool
@@ -389,7 +375,11 @@ def build_tools(caller) -> list:
 
         Retiming means passing the trigger fields again — a trigger is validated as
         a whole, because a half-changed one (a sensor threshold with the old
-        comparison) would be accepted and then behave unexpectedly.
+        comparison) would be accepted and then describe the wrong thing.
+
+        Retiming changes the stored definition only. A scene is not executed
+        automatically on its trigger, so do not tell the user it will now run at
+        the new time; enabling or disabling one likewise changes a stored flag.
         """
         from boto3.dynamodb.conditions import Key  # noqa: F401  (parity with above)
 
@@ -414,15 +404,6 @@ def build_tools(caller) -> list:
             if lowered not in ("true", "false"):
                 return _err("isActive must be \"true\" or \"false\"")
             item["isActive"] = lowered == "true"
-
-        if sceneType == sc.SCENE_SOLAR and not _has_location():
-            # Retiming an existing scene to sunset needs a location just as much as
-            # creating one does. Missing this check would leave the one path that
-            # can produce an unschedulable scene.
-            return _err(
-                "a sunrise or sunset scene needs this user's location, and none is "
-                "set. Ask an administrator to set the latitude and longitude on "
-                "Identity in the Admin Console, or use a fixed clock time instead.")
 
         if sceneType:
             try:
@@ -449,7 +430,7 @@ def build_tools(caller) -> list:
         item["updatedAt"] = _now()
         # The id and key are derived from the ORIGINAL name on purpose: renaming a
         # scene must not silently create a second row and leave the first one
-        # still firing.
+        # behind under the old name.
         item["scenarioKey"] = key["scenarioKey"]
         item["scenarioId"] = existing.get("scenarioId") or scenarioId
         try:

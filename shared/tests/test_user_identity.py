@@ -1,7 +1,8 @@
-"""The verifier accepts exactly the configured app clients' idTokens.
+"""The verifier accepts a derived access token for this unit, and nothing else.
 
 Signed with a throwaway RSA key and a monkeypatched JWKS, so the real decode path
-runs: signature, issuer, expiry, token_use and the audience LIST.
+runs: signature, issuer, expiry, token_use, the audience and the exchange client.
+An idToken (`_token`'s default shape) is what must NOT pass.
 """
 import json
 import os
@@ -50,52 +51,64 @@ def _token(signer, **over):
     return jwt.encode(claims, signer[0], algorithm="RS256", headers={"kid": "k1"})
 
 
-def _verify(token, clients):
-    return user_identity.verify_user_token(token, region=REGION, pool_id=POOL,
-                                           client_id=clients)
+def _access(signer, **over):
+    claims = {"token_use": "access", "aud": "smarthome-agents", "client_id": "gw-client",
+              "cognito:groups": ["a2a-x"], "brand": "aws-a"}
+    claims.update(over)
+    return _token(signer, **claims)
 
 
-def test_accepts_any_listed_client(signer):
-    assert _verify(_token(signer, aud="client-b"), "client-a,client-b")["sub"] == "s-1"
-    assert _verify(_token(signer), ["client-a"])["email"] == "a@example.com"
+def _verify_exchanged(token, audiences="smarthome-agents", clients="gw-client"):
+    return user_identity.verify_exchanged_token(token, audiences, clients,
+                                                region=REGION, pool_id=POOL)
 
 
-def test_refuses_unlisted_client(signer):
+def test_a_derived_token_for_this_audience_from_the_expected_client_passes(signer):
+    claims = _verify_exchanged(_access(signer))
+    assert claims["sub"] == "s-1" and claims["brand"] == "aws-a"
+
+
+def test_a_derived_token_for_another_audience_is_refused(signer):
     with pytest.raises(user_identity.UserTokenError, match="audience"):
-        _verify(_token(signer, aud="client-x"), "client-a,client-b")
+        _verify_exchanged(_access(signer, aud="smarthome-a2a"))
 
 
-def test_no_configured_audience_refuses_rather_than_opens(signer, monkeypatch):
-    monkeypatch.delenv("COGNITO_APP_CLIENT_IDS", raising=False)
-    monkeypatch.delenv("COGNITO_APP_CLIENT_ID", raising=False)
-    with pytest.raises(user_identity.UserTokenError, match="not configured"):
-        _verify(_token(signer), None)
+def test_a_token_minted_by_another_exchange_client_is_refused(signer):
+    """The orchestrator can mint the sub-agent's audience itself; that must not pass."""
+    with pytest.raises(user_identity.UserTokenError, match="minted by client"):
+        _verify_exchanged(_access(signer, client_id="agent-client"))
 
 
-def test_env_list_wins_over_legacy_single(monkeypatch):
-    monkeypatch.setenv("COGNITO_APP_CLIENT_IDS", "a, b ,")
-    monkeypatch.setenv("COGNITO_APP_CLIENT_ID", "legacy")
-    assert user_identity.allowed_audiences() == ["a", "b"]
-    monkeypatch.delenv("COGNITO_APP_CLIENT_IDS")
-    assert user_identity.allowed_audiences() == ["legacy"]
-
-
-def test_access_token_is_not_an_identity(signer):
+def test_an_idtoken_is_refused_even_with_the_right_audience_and_client(signer):
     with pytest.raises(user_identity.UserTokenError, match="token_use"):
-        _verify(_token(signer, token_use="access"), "client-a")
+        _verify_exchanged(_token(signer, aud="smarthome-agents", client_id="gw-client"))
 
 
-def test_expired_and_foreign_issuer_refused(signer):
-    old = int(time.time()) - 3600
+def test_a_managed_login_idtoken_is_refused_for_its_type_not_its_at_hash(signer):
+    """Authorization-code idTokens carry at_hash; the refusal must still name token_use."""
+    with pytest.raises(user_identity.UserTokenError, match="token_use"):
+        _verify_exchanged(_token(signer, aud="smarthome-agents", client_id="gw-client",
+                                 at_hash="nJ9mXr5jHd0yRjVvYbTt-w"))
+
+
+def test_the_module_has_no_idtoken_verifier():
+    """The switch back to idTokens was a function. It stays gone."""
+    assert not hasattr(user_identity, "verify_user_token")
+    assert not hasattr(user_identity, "allowed_audiences")
+
+
+def test_a_foreign_issuer_is_refused(signer):
     with pytest.raises(user_identity.UserTokenError):
-        _verify(_token(signer, iat=old - 600, exp=old), "client-a")
+        _verify_exchanged(_access(signer, iss="https://evil.example.com"))
+
+
+def test_an_unconfigured_audience_or_client_refuses_rather_than_accepts(signer):
+    for audiences, clients in (("", "gw-client"), ("smarthome-agents", ""), (None, None)):
+        with pytest.raises(user_identity.UserTokenError, match="not configured"):
+            _verify_exchanged(_access(signer), audiences, clients)
+
+
+def test_an_expired_derived_token_is_refused(signer):
+    old = int(time.time()) - 600
     with pytest.raises(user_identity.UserTokenError):
-        _verify(_token(signer, iss="https://evil.example.com"), "client-a")
-
-
-def test_a_managed_login_token_with_at_hash_is_accepted(signer):
-    """Authorization-code idTokens carry at_hash; the access token is never sent here."""
-    claims = user_identity.verify_user_token(
-        _token(signer, at_hash="nJ9mXr5jHd0yRjVvYbTt-w"), region=REGION, pool_id=POOL,
-        client_id="client-a")
-    assert claims["sub"] == "s-1"
+        _verify_exchanged(_access(signer, iat=old - 300, exp=old))

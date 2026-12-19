@@ -33,6 +33,16 @@ runtime itself (IAM, or an OAuth credential provider), and that replaces the end
 user's idToken, which is what every sub-agent authorizes on (door group, skills,
 per-user Gateway calls). So `--apply` is refused for any agent whose A2A target
 uses JWT_PASSTHROUGH; the choices are in docs/architecture-and-design.md §9.13.5.
+
+**Since 2026-12-17 the doors are closed another way, and this script is not what
+closes them.** Under token exchange (scripts/token_exchange.py) each A2A target
+exchanges the caller's token for an access token minted for the sub-agents'
+audience through the gateway's own client, and `scripts/setup-obo.py --apply` (and
+every a2a-agent-registry/deploy.py run) sets each runtime's authorizer to that
+audience from that client only. The user's
+idToken, and a token any other workload mints for the audience, are refused at the
+door (measured). That restriction needs no transaction token and keeps the end
+user in the token, which is exactly what this one could not do.
 """
 
 from __future__ import annotations
@@ -114,8 +124,9 @@ def main() -> int:
         print(f"  {a['agent']:24s} -> {state}")
         changed += 1
         if args.apply:
+            # receives_bearer: a sub-agent's container reads the gateway's derived token.
             runtime_inbound.update_runtime(ac, a["runtimeId"], authorizer={"customJWTAuthorizer": want},
-                                           info=info)
+                                           info=info, receives_bearer=True)
     if changed and not args.apply:
         print("report only; rerun with --apply")
     elif changed:

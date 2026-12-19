@@ -151,8 +151,9 @@ def _read_env() -> dict:
         "userPoolId": stack["UserPoolId"],
         "userPoolClientId": stack["UserPoolClientId"],
         # No cognitoTokenUrl / scope. They belonged to the client_credentials m2m hop
-        # this platform retired: the credential is the end user's own idToken and the
-        # grant is its `cognito:groups` claim. The pool id + region above are what a
+        # this platform retired: the credential is an access token the platform
+        # exchanges for on the end user's behalf, and the grant is its
+        # `cognito:groups` claim. The pool id + region above are what a
         # card needs to name its issuer, and the deploy scripts no longer read the
         # other two — a required-looking config key that nothing reads is how the
         # retired mechanism kept looking live.

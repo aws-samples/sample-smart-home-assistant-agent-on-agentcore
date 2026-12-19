@@ -159,7 +159,7 @@ const en: Record<string, string> = {
   'clock.skipHour': '+1 hour',
   'clock.skip6Hours': '+6 hours',
   'clock.reset': 'Reset',
-  'clock.note': 'Speeds up the simulator\'s own time — the sensor curve a threshold scene reads, and this clock. A scheduled scene still fires on real time in AWS.',
+  'clock.note': 'Speeds up the simulator\'s own time — the sensor curve a threshold scene reads, and this clock. It does not run any scene: saved scenes are not executed automatically.',
   'media.title': 'Screen & speaker',
   'media.desc': 'The source a scene syncs the backlight to. The four swatches are the screen edges, in the order the backlight\'s segments run.',
   'media.off': 'Off',

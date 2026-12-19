@@ -16,6 +16,12 @@ working once a hop is inserted, and each one has a specific failure signature:
      separately on the platform still adopting the session header.
   5. Latency delta against a direct call, measured rather than assumed.
 
+Tokens: neither door takes a user's idToken. The gateway is called with the token
+the orchestrator would send it and the runtime (check 5 only) with the token the
+gateway would send it, both exchanged here as an operator
+(scripts/operator_exchange.py). Check 0 sends the idToken itself to both and
+requires a refusal.
+
 Usage:
     ./venv/bin/python scripts/probe-a2a-gateway.py
     ./venv/bin/python scripts/probe-a2a-gateway.py --agent energy-optimization
@@ -35,6 +41,7 @@ from pathlib import Path
 
 import boto3
 
+import operator_exchange
 from admin_credentials import admin_login
 
 REPO = Path(__file__).resolve().parent.parent
@@ -140,7 +147,9 @@ def main(argv=None) -> int:
     direct = runtime_url(args.agent)
     # The admin's sign-in, read at run time (scripts/admin_credentials.py). No stack
     # outputs are read here, so it falls back to the default username and secret.
-    tok = token(*admin_login({}, REGION))
+    id_tok = token(*admin_login({}, REGION))
+    tok = operator_exchange.derived(id_tok, "a2a")            # what the orchestrator sends
+    direct_tok = operator_exchange.derived(id_tok, "agents")  # what the gateway sends
     session_id = f"probe-session-{uuid.uuid4().hex}{uuid.uuid4().hex}"[:80]
     results: dict[str, object] = {}
     verdicts: list[tuple[str, bool, str]] = []
@@ -148,6 +157,13 @@ def main(argv=None) -> int:
     print(f"gateway : {gw}")
     print(f"direct  : {direct[:80]}…")
     print(f"session : {session_id}\n")
+
+    # 0. The user's own idToken opens neither door.
+    refused = {name: send(url, id_tok, "hello", session_id, timeout=60)["status"]
+               for name, url in (("gateway", gw), ("runtime", direct))}
+    verdicts.append(("0. the user's own idToken is refused at both doors",
+                     all(code in (401, 403) for code in refused.values()),
+                     ", ".join(f"{k} HTTP {v}" for k, v in refused.items())))
 
     # 1 + 3. A granted caller gets a real answer, and it is about THEIR home.
     ask = "How much could I save on the living room light? Name the device you used."
@@ -219,7 +235,7 @@ def main(argv=None) -> int:
             # The trigger caches the record catalog for 60s; a fresh token is only
             # narrowed once that expires or a cold container answers.
             time.sleep(65)
-        untok = token(probe_email, probe_password)
+        untok = operator_exchange.derived(token(probe_email, probe_password), "a2a")
         # If the pre-token trigger injected global grants, this user legitimately IS
         # granted and the check cannot prove anything — say so rather than pass.
         import base64 as _b64
@@ -280,15 +296,15 @@ def main(argv=None) -> int:
                      f"log group {group.split('/')[-1]}"))
 
     # 5. Latency, gateway versus direct.
-    def timed(url: str) -> list[float]:
+    def timed(url: str, bearer: str) -> list[float]:
         seen = []
         for _ in range(args.runs):
-            r = send(url, tok, "In one sentence: any quick energy win?", session_id)
+            r = send(url, bearer, "In one sentence: any quick energy win?", session_id)
             if r["status"] == 200:
                 seen.append(r["seconds"])
         return seen
 
-    gw_times, direct_times = timed(gw), timed(direct)
+    gw_times, direct_times = timed(gw, tok), timed(direct, direct_tok)
     if gw_times and direct_times:
         delta = statistics.median(gw_times) - statistics.median(direct_times)
         verdicts.append((

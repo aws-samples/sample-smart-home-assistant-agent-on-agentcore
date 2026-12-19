@@ -144,6 +144,10 @@ if not GATEWAY_URL:
         if _k.startswith("AGENTCORE_GATEWAY_") and _k.endswith("_URL"):
             GATEWAY_URL = _v
             break
+# Either form: agentcore CLI 1.x sets the bare gateway URL, 0.x set the MCP endpoint
+# (see agent.py).
+if GATEWAY_URL and not GATEWAY_URL.rstrip("/").endswith("/mcp"):
+    GATEWAY_URL = GATEWAY_URL.rstrip("/") + "/mcp"
 
 
 # Map unprefixed tool names (as used in skill markdown) to the MCP-gateway-
@@ -460,8 +464,8 @@ def _wrap_scoped_voice_tool(mcp_client, tool, user_sub):
     `user_sub` is the caller's verified sub, which every scoped tool, the knowledge
     base included, partitions on.
 
-    Same guarantee as the text path: identity comes from the runtime-validated
-    idToken via a closure, never from the model's arguments, and any `user_id`
+    Same guarantee as the text path: identity comes from the verified derived
+    token via a closure, never from the model's arguments, and any `user_id`
     the model manages to emit is overwritten rather than merged.
 
     A `PythonAgentTool` with the gateway's own spec, not a `@tool` over
@@ -766,10 +770,15 @@ async def handle_voice_session(
     # invalidation can target the voice-runtime ARN (different from text).
     _record_voice_session(user_key, session_id, email=who.email, brand=who.brand)
 
-    # The same verified token, forwarded as the bearer to the CUSTOM_JWT gateway
-    # so Cedar evaluates this user.
-    gw_headers = {"Authorization": who.auth_header}
-    logger.info("Voice WS: forwarding user JWT to gateway for per-user Cedar policy")
+    # The bearer for the CUSTOM_JWT gateway, so Cedar evaluates this user. It is
+    # asked for on every request (`gateway_auth`): a voice call outlasts a
+    # five-minute derived token many times over. The fixed header is the
+    # no-exchanger case, which only a unit test produces.
+    gateway_auth = who.gateway_auth()
+    gw_headers = {} if gateway_auth is not None else {"Authorization": who.auth_header}
+    logger.info("Voice WS: gateway calls carry %s",
+                "a token exchanged for this user, per request" if gateway_auth is not None
+                else "this session's exchanged token as a fixed header")
 
     # Parallelize the three IO-bound startup tasks that have no mutual
     # dependency:
@@ -848,7 +857,9 @@ async def handle_voice_session(
     mcp_client = None
     tools_list = []
     if GATEWAY_URL:
-        mcp_client = MCPClient(url=GATEWAY_URL, headers=gw_headers or None)
+        mcp_client = (MCPClient(url=GATEWAY_URL, auth_provider=gateway_auth)
+                      if gateway_auth is not None
+                      else MCPClient(url=GATEWAY_URL, headers=gw_headers or None))
 
     def _load_tools_sync() -> list:
         """Enter MCPClient and paginate list_tools. Sync helper so we can call
@@ -885,7 +896,7 @@ async def handle_voice_session(
                     logger.info(f"Voice WS: using per-user/global voice prompt override for actor={actor_id}")
                 logger.info(f"Voice WS: inlined {len(skill_blocks)} skill(s) for actor={actor_id}")
                 # Wrap every user-scoped gateway tool so the sub is injected from
-                # the validated idToken, and strip `user_id` from the spec Nova
+                # the verified derived token, and strip `user_id` from the spec Nova
                 # Sonic is shown if a schema still carries it. See
                 # _VOICE_SCOPED_SUFFIXES for why this runs even though the
                 # registered schemas no longer declare the field.

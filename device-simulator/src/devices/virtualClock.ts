@@ -2,19 +2,17 @@
  * A virtual clock with a speed multiplier, and the single time source the
  * simulator reads.
  *
- * Scheduled scenes are now real: a scene saved for 07:30 is a cron schedule in
- * EventBridge Scheduler and it fires at 07:30 UTC. That is correct and
- * undemonstrable — nobody watches a demo until tomorrow morning. The clock here
- * lets the simulator's own time run fast, so the diurnal sensor curve and the
- * on-screen time advance at 60x and a scene's effect can be seen within a minute.
+ * A saved scene carries a trigger such as "every day at 07:30" or "temperature
+ * above 27". The clock here lets the simulator's own time run fast, so the
+ * diurnal sensor curve and the on-screen time advance at 60x and the context a
+ * scene describes can be seen within a minute.
  *
- * What it deliberately does NOT do is move the trigger. EventBridge fires on real
- * time, in AWS, and nothing in a browser can change that; pretending otherwise
- * would be the demo lying about the feature. What accelerating buys is the
- * *observable context*: the sensor history that a threshold trigger reads, and a
- * visible clock that makes "every day at 23:00" concrete. To fire a time-triggered
- * scene now, invoke it — the runner is idempotent and takes the same payload
- * Scheduler sends.
+ * It triggers nothing. No saved scene is run on a schedule: a scene is a stored
+ * definition whose actions are applied when its owner asks for it in a chat, and
+ * implying that the clock fires one would be the demo lying about the feature.
+ * What accelerating buys is the *observable context*: the sensor history a
+ * threshold describes, and a visible clock that makes "every day at 23:00"
+ * concrete.
  *
  * Time is read through `now()` rather than `Date.now()` everywhere in the
  * simulator, so a single multiplier change moves every consumer together. A

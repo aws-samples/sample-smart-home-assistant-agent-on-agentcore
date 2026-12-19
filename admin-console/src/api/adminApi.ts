@@ -335,15 +335,6 @@ export interface UserSettings {
   /** Optional per-user Bedrock multimodal model used by the vision captioning
    *  pipeline. Empty string = use the global default. */
   visionModelId?: string;
-  /** IANA name, e.g. `Asia/Shanghai`. Empty means UTC, which is what every
-   *  time-triggered scene used before this field existed. Handed to EventBridge
-   *  Scheduler as `ScheduleExpressionTimezone`, so DST is the service's problem
-   *  rather than ours. */
-  timezone?: string;
-  /** Decimal degrees, or null when unset. Required together — the sunrise /
-   *  sunset trigger cannot be computed from one of them. */
-  latitude?: number | null;
-  longitude?: number | null;
 }
 
 /** One selectable model, as the live catalog describes it. */
@@ -405,15 +396,11 @@ export async function getSettings(userId: string): Promise<UserSettings> {
 
 export async function updateSettings(
   userId: string,
-  // Only the fields present are written; the rest keep their stored value. Pass
-  // null for a coordinate to clear it.
+  // Only the fields present are written; the rest keep their stored value.
   settings: {
     modelId?: string;
     modelEndpoint?: string;
     visionModelId?: string;
-    timezone?: string;
-    latitude?: number | null;
-    longitude?: number | null;
   }
 ): Promise<void> {
   const headers = await authHeaders();
@@ -608,8 +595,7 @@ export interface GatewayTool {
   /**
    * Agent ids that call this tool, derived from each agent's declared tool list.
    * Shown next to the checkbox so revoking a tool says who it breaks — the flat
-   * list gave no hint that `control_device` also carries the scheduled scenes and
-   * two specialists.
+   * list gave no hint that `control_device` also carries two specialists.
    */
   consumers?: string[];
 }
@@ -1586,10 +1572,13 @@ export async function listAgentFleet(): Promise<FleetAgent[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Scenarios (saved automations, across users)
+// Scenarios (saved scenes, across users)
 // ---------------------------------------------------------------------------
 
-/** One saved automation, as the operator view needs it. */
+/** One saved scene, as the operator view needs it.
+ *
+ *  A definition, not a running automation: nothing executes a scene on a
+ *  schedule, so there is no cron, timezone or last-run state to carry. */
 export interface ScenarioRow {
   userId: string;
   scenarioId: string;
@@ -1602,17 +1591,6 @@ export interface ScenarioRow {
   actionCount: number;
   isActive: boolean;
   isTemplate: boolean;
-  /** True when this scene owns a schedule of its own (time and solar do). */
-  scheduled: boolean;
-  cron: string;
-  /** The zone the cron is evaluated in. "UTC" for solar, since a sunrise time is
-   *  already absolute. Empty for a scene with no schedule. */
-  timezone: string;
-  /** From the runner. The only way to answer "did it fire?" for something that
-   *  runs at 07:30 when nobody is watching. */
-  lastRunAt: string;
-  lastRunOk?: boolean | null;
-  lastRunDetail: string;
   updatedAt: string;
   /** Which agent wrote it. Rows created before the agent was renamed carry the
    *  old name, and that is left as it is rather than rewritten. */
@@ -1632,37 +1610,6 @@ export async function listScenarios(): Promise<ScenarioRow[]> {
   }
   const data = await res.json();
   return data.scenarios || [];
-}
-
-export interface SyncSchedulesResult {
-  synced: boolean;
-  created?: string[];
-  updated?: string[];
-  deleted?: string[];
-  failed?: Array<{ name: string; error: string }>;
-  reason?: string;
-}
-
-/**
- * Reconcile EventBridge Scheduler against the saved scenes.
- *
- * Runs on every scene save too; exposed here because reconciliation is
- * self-healing and an operator who suspects a schedule has drifted should be able
- * to say so. `failed` includes scenes that CANNOT be scheduled (a sunrise trigger
- * whose owner has no coordinates) as well as API errors — from the user's side
- * both mean the same thing: it will not fire.
- */
-export async function syncScenarioSchedules(): Promise<SyncSchedulesResult> {
-  const headers = await authHeaders();
-  const res = await apiFetch(
-    `${getBaseUrl()}/registry/records?action=sync-schedules`,
-    { method: 'POST', headers, body: JSON.stringify({}) }
-  );
-  const body = await res.json().catch(() => ({} as any));
-  if (!res.ok) {
-    throw new Error(body.error || `Failed to reconcile schedules (${res.status})`);
-  }
-  return body;
 }
 
 /** A scene in its portable form — what export emits and import accepts. */
@@ -1714,8 +1661,8 @@ export async function exportScenes(userId: string): Promise<SceneExport> {
  *
  * Per-scene outcomes, not all-or-nothing: one bad trigger must not cost the user
  * their other five scenes, so the result names which entries failed and why.
- * Imported scenes are stored but NOT scheduled — Reconcile does that, so parsing a
- * document can never start firing automations as a side effect.
+ * Imported scenes are stored as definitions. Nothing runs a scene on a schedule;
+ * its owner applies it by asking for it in a chat.
  */
 export async function importScenes(
   userId: string, scenes: PortableScene[]
@@ -1994,8 +1941,7 @@ export interface A2AReconcileResult {
 /** Compare grant intent against the Cognito groups that actually enforce it.
  *
  *  Read-only. Called on `__global__` it walks every user. A one-way materialisation
- *  drifts, and a sync with no way to see the drift is not a sync — same reasoning as
- *  `sync-schedules` for scenes. */
+ *  drifts, and a sync with no way to see the drift is not a sync. */
 export async function reconcileA2AGrants(
   userId = '__global__'
 ): Promise<A2AReconcileResult> {

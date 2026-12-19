@@ -1,6 +1,6 @@
 {
   "name": "task-management-agent",
-  "description": "A specialist agent that turns a described routine into a saved scene: a trigger (a time, a device's state, or a sensor threshold) plus the device actions to apply. It stores and manages scenes and reusable templates, and returns the actions for the caller to execute — it never controls a device itself.",
+  "description": "A specialist agent that turns a described routine into a saved scene: a trigger (a time, sunrise or sunset, a device's state, a sensor threshold, or on request only) plus the device actions to apply. A scene is a stored definition: nothing runs it when its trigger comes true, and it is applied only when the user asks for it by name. The agent stores and manages scenes and reusable templates, and returns the actions for the caller to execute — it never controls a device itself.",
   "version": "1.0.0",
   "provider": {
     "organization": "smarthome-agent-harness",
@@ -11,34 +11,35 @@
     {
       "id": "compose_scenario",
       "name": "Compose a scene",
-      "description": "Turn a described routine into a stored scene — build the trigger, resolve the device actions, reuse a matching template when there is one, and save it. This is the write capability.",
+      "description": "Turn a described routine into a stored scene — build the trigger, resolve the device actions, reuse a matching template when there is one, and save it. The trigger is saved as part of the definition and nothing executes the scene on it; the user runs a saved scene by asking for it by name. This is the write capability.",
       "tags": ["automation", "scene", "write"],
       "examples": [
         "Every night at 11pm turn off the lights and set the fan to low",
         "When the temperature goes above 27 turn on the fan and the purifier",
-        "Set up a movie night scene for the living room"
+        "Save a movie night scene for the living room that I can run when I ask"
       ]
     },
     {
       "id": "manage_scenario",
       "name": "Manage saved scenes",
-      "description": "List, inspect, rename, enable or disable the scenes already saved for this user, and report what each one is triggered by.",
+      "description": "List, inspect, rename, retime, enable or disable the scenes already saved for this user, report the trigger each one was saved with, and run a saved scene on request by handing its actions back to the caller. Asking for a scene by name is the only way it runs; no saved scene fires by itself.",
       "tags": ["automation", "scene", "lifecycle"],
       "examples": [
-        "What automations do I have?",
-        "Turn off my sleep mode scene",
+        "What scenes do I have saved?",
+        "Run my sleep mode now",
+        "Disable my sleep mode scene",
         "Change my morning scene to 7:30"
       ]
     },
     {
       "id": "suggest_automation",
       "name": "Suggest an automation",
-      "description": "Advise on what routine would suit a described situation and which triggers and devices it would use, without saving anything. A read-only advisory capability, so an administrator can grant advice without granting the ability to write scenes.",
+      "description": "Advise on what routine would suit a described situation and which triggers and devices it would use, without saving anything. A suggested routine becomes a stored scene the user runs on request, not something that runs unattended. A read-only advisory capability, so an administrator can grant advice without granting the ability to write scenes.",
       "tags": ["automation", "advice", "read-only"],
       "examples": [
-        "What automations would help me sleep better?",
+        "What routines would help me sleep better?",
         "How could I cut standby power use?",
-        "What could I automate with the air quality sensor?"
+        "What scene could I save for the air quality sensor readings?"
       ]
     }
   ]

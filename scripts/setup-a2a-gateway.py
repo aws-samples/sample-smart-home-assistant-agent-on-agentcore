@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Provision the dedicated AgentCore Gateway that fronts the A2A sub-agents.
 
-Idempotent. Safe to re-run; it converges the gateway, its eight passthrough
-targets and its policy engine, and prints what an orchestrator would need to route
+Idempotent. Safe to re-run; it converges the gateway, one target per sub-agent
+and its policy engine, and prints what an orchestrator would need to route
 through it.
+
+Everything it creates is on token exchange from the start (scripts/token_exchange.py):
+the gateway accepts only tokens the orchestrator exchanged for it, and each target
+exchanges that token for one bound to the sub-agents' audience, through the
+gateway's own client. Nothing here passes a caller's token through.
 
     ./venv/bin/python scripts/setup-a2a-gateway.py            # converge + report
     ./venv/bin/python scripts/setup-a2a-gateway.py --probe    # also run the gate checks
@@ -55,19 +60,44 @@ from pathlib import Path
 
 import boto3
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exchange_ops  # noqa: E402
+import token_exchange  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 REGION = "us-west-2"
 
-GATEWAY_NAME = "smarthome-a2a-gw"
-
-# The tools gateway, read for two things we deliberately do not re-derive: its
-# service role (IAM is global, and a second role would be one more thing to keep in
-# step) and its Cognito authorizer config, so the SAME end-user idToken authorizes
-# both gateways. `_ensure_websearch_gateway` in setup-agentcore.py reuses them the
-# same way and for the same reasons.
-TOOLS_GATEWAY_ID = "smarthome-smarthomegateway-3nu9ktwpag"
+GATEWAY_NAME = exchange_ops.A2A_GATEWAY_NAME
 
 DEPLOYED_STATE = REPO / "a2a-agent-registry" / "deployed-state.json"
+
+
+def _tools_gateway_id() -> str:
+    """The tools gateway, from setup-agentcore.py's state file.
+
+    Read for two things we deliberately do not re-derive: its service role (IAM is
+    global, and a second role would be one more thing to keep in step) and its
+    Cognito discovery URL. `_ensure_websearch_gateway` in setup-agentcore.py reuses
+    them the same way. The AUDIENCE is not copied: this gateway has its own.
+    """
+    state = REPO / "agentcore-state.json"
+    if not state.exists():
+        sys.exit(f"{state} not found — run scripts/setup-agentcore.py first")
+    gateway_id = json.loads(state.read_text()).get("gatewayId", "")
+    if not gateway_id:
+        sys.exit(f"no gatewayId in {state} — run scripts/setup-agentcore.py first")
+    return gateway_id
+
+
+def _settings() -> token_exchange.Settings:
+    cdk_file = REPO / "cdk-outputs.json"
+    if not cdk_file.exists():
+        sys.exit(f"{cdk_file} not found — deploy the CDK stack first")
+    cdk = json.loads(cdk_file.read_text())
+    try:
+        return token_exchange.settings(cdk[next(iter(cdk))])
+    except token_exchange.NotProvisioned as exc:
+        sys.exit(str(exc))
 
 
 def log(msg: str) -> None:
@@ -95,10 +125,16 @@ def target_name(agent: str) -> str:
     return agent
 
 
-def ensure_gateway(ac) -> dict:
-    tools = ac.get_gateway(gatewayIdentifier=TOOLS_GATEWAY_ID)
+def ensure_gateway(ac, s: token_exchange.Settings) -> dict:
+    """The gateway, accepting exactly the A2A exchange audience, its role granted
+    the exchange its targets perform."""
+    tools = ac.get_gateway(gatewayIdentifier=_tools_gateway_id())
     role_arn = tools["roleArn"]
-    authorizer = tools["authorizerConfiguration"]
+    audience = token_exchange.gateway_audiences(s, "a2a")
+    authorizer = {"customJWTAuthorizer": {
+        "discoveryUrl": tools["authorizerConfiguration"]["customJWTAuthorizer"]["discoveryUrl"],
+        "allowedAudience": audience,
+    }}
 
     found = None
     for page in ac.get_paginator("list_gateways").paginate():
@@ -125,13 +161,31 @@ def ensure_gateway(ac) -> dict:
     for _ in range(60):
         full = ac.get_gateway(gatewayIdentifier=found)
         if full.get("status") not in ("CREATING", "UPDATING"):
-            return full
+            break
         time.sleep(2)
-    return ac.get_gateway(gatewayIdentifier=found)
+    # A gateway created before token exchange copied the tools gateway's audience.
+    log(f"audience: {exchange_ops.gateway_audience(ac, found, audience, apply=True)}")
+    full = ac.get_gateway(gatewayIdentifier=found)
+    # The targets exchange under the gateway's role, so the role is granted before
+    # any target exists that would need it.
+    changed = exchange_ops.grant(
+        boto3.client("iam", region_name=REGION), ac, full["roleArn"].split("/")[-1],
+        [exchange_ops.workload_identity_arn(full)], token_exchange.GATEWAY_PROVIDER,
+        for_gateway=True)
+    log(f"role: {token_exchange.ROLE_POLICY_NAME} "
+        f"{'written' if changed else 'already current'} ({token_exchange.GATEWAY_PROVIDER})")
+    return full
 
 
-def ensure_targets(ac, gateway_id: str, agents: list[dict]) -> dict[str, str]:
-    """One passthrough target per sub-agent. Returns {agent: targetId}."""
+def ensure_targets(ac, gateway_id: str, agents: list[dict],
+                   s: token_exchange.Settings) -> dict[str, str]:
+    """One target per sub-agent, exchanging. Returns {agent: targetId}.
+
+    The target SHAPE is `http.passthrough` (see the module docstring); that names how
+    the request is routed, not what happens to the token. An existing target is
+    left as it is: scripts/setup-obo.py converts one that predates token exchange.
+    """
+    credentials = None
     existing = {}
     for page in ac.get_paginator("list_gateway_targets").paginate(
             gatewayIdentifier=gateway_id):
@@ -145,25 +199,29 @@ def ensure_targets(ac, gateway_id: str, agents: list[dict]) -> dict[str, str]:
         if name in existing:
             out[agent] = existing[name]
             continue
+        if credentials is None:
+            credentials = token_exchange.a2a_target_credentials(
+                s, exchange_ops.provider(ac, token_exchange.GATEWAY_PROVIDER)["arn"])
         resp = ac.create_gateway_target(
             gatewayIdentifier=gateway_id,
             name=name,
-            description=f"A2A passthrough to {agent}",
+            description=f"A2A delegation to {agent}",
             targetConfiguration={"http": {"passthrough": {
                 "endpoint": entry["invocationUrl"],
                 "protocolType": "A2A",
             }}},
-            # JWT_PASSTHROUGH, so the end user's own idToken reaches the sub-agent
-            # unchanged. That token IS the authorization: the sub-agent's runtime
-            # authorizer validates it and matches `cognito:groups` against its own
-            # grant groups. A GATEWAY_IAM_ROLE credential here would replace the
-            # caller's identity with the gateway's and break per-user authorization
-            # entirely — the container would see no user.
-            credentialProviderConfigurations=[
-                {"credentialProviderType": "JWT_PASSTHROUGH"}],
+            # The gateway exchanges the caller's token for one that still names the
+            # END USER and is bound to the sub-agents' audience. That token is the
+            # authorization: the sub-agent's runtime authorizer validates it and
+            # matches `cognito:groups` against its own grant group. JWT_PASSTHROUGH
+            # would hand the sub-agent a token minted for this gateway, which its
+            # door refuses; GATEWAY_IAM_ROLE would replace the caller's identity
+            # with the gateway's, and the container would see no user.
+            credentialProviderConfigurations=credentials,
         )
         out[agent] = resp["targetId"]
-        log(f"created target {name} -> {entry['invocationUrl'][:60]}…")
+        log(f"created target {name} ({token_exchange.EXCHANGING}) -> "
+            f"{entry['invocationUrl'][:60]}…")
 
     for _ in range(60):
         states = {}
@@ -438,15 +496,16 @@ def main(argv=None) -> int:
         detach_policy_engine(ac)
         return 0
     if args.forbid or args.allow:
-        gw = ensure_gateway(ac)
+        gw = ensure_gateway(ac, _settings())
         set_agent_forbid(ac, gw["gatewayArn"], args.forbid or args.allow,
                          on=bool(args.forbid))
         return 0
 
     agents = _agents()
-    gw = ensure_gateway(ac)
+    s = _settings()
+    gw = ensure_gateway(ac, s)
     log(f"status={gw.get('status')} url={gw.get('gatewayUrl')}")
-    targets = ensure_targets(ac, gw["gatewayId"], agents)
+    ensure_targets(ac, gw["gatewayId"], agents, s)
     if args.policy:
         ensure_policy_engine(ac, gw["gatewayArn"], agents, args.policy)
 
@@ -461,8 +520,9 @@ def main(argv=None) -> int:
         print("NO policy engine attached. Cedar ENFORCE default-DENIES A2A and")
         print("runtime targets, so pass --policy LOG_ONLY first, probe, then")
         print("--policy ENFORCE.")
-    print("The AgentCards still point at the runtimes unless the cutover has been")
-    print("run separately, so nothing routes through here until then.")
+    print("Next: scripts/cutover-a2a-cards.py --to gateway publishes these URLs on the")
+    print("AgentCards and re-approves them. The orchestrator routes on the card's url,")
+    print("so nothing reaches a new target until its card points here.")
     return 0
 
 

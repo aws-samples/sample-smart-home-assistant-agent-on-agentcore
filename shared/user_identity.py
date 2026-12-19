@@ -1,22 +1,24 @@
-"""Verify the end user's Cognito idToken forwarded on an A2A hop.
+"""Verify the token a unit takes the end user's identity from.
 
-A sub-agent that touches a user's devices needs that user's identity. The
-orchestrator sends the idToken it was given as the `Authorization` bearer — the
-same token the Runtime's CUSTOM_JWT authorizer checks at the door.
-
-The whole point is to verify it here rather than trust it. Anyone can write three
-base64 segments separated by dots, so reading the payload without checking the
-signature is the same as having no identity check at all: the sub-agent would
-happily control whatever devices the caller named. Every request therefore gets:
+A unit that touches a user's devices, memory or documents needs that user's
+identity, and it must verify it rather than trust it. Anyone can write three base64
+segments separated by dots, so reading a payload without checking the signature is
+the same as having no identity check at all. Every request therefore gets:
 
   - signature checked against the pool's JWKS (by `kid`)
   - `iss` equal to this pool
-  - `aud` equal to the app client that issued it
-  - `token_use == "id"` (an access token must not pass as a user identity)
   - `exp` / `iat` checked, with a small clock skew allowance
+  - `token_use == "access"`: a token derived by token exchange, never an idToken
+  - `aud` equal to this unit's own audience
+  - `client_id` equal to the exchange client of the hop the token must come through
 
-Returns the `sub`, which is what partitions device state and what Cedar
-authorises on. `email` comes back too because the knowledge base scopes by email.
+The token is never the user's idToken. The Runtime edge validates that one and
+keeps it; the orchestrator gets an opaque workload access token and exchanges it
+for a five-minute access token (obo.py), and a sub-agent receives the access token
+the A2A gateway exchanged for it. Both still name the USER: the exchange is an
+impersonation and the pre-token trigger runs on it, so `sub`, `email`, `brand` and
+`cognito:groups` are there. `sub` is what partitions device state and what Cedar
+authorises on.
 
 Canonical copy. The orchestrator (`agent/`) and every sub-agent
 (`a2a-agent-registry/common/`) carry byte-identical copies below the body anchor,
@@ -25,15 +27,20 @@ packaged from its own directory and cannot import this one.
 
 Body anchor: every line from here on must match the canonical file.
 
-The orchestrator verifies too, even though its Runtime's CUSTOM_JWT authorizer
-already did. `agentcore deploy` and a careless `UpdateAgentRuntime` (a full PUT)
-both silently revert a runtime to AWS_IAM, after which the edge validates nothing
-about the user and a body-supplied identity would be believed. Checking here makes
-that revert a refused request instead of a cross-user read.
+Every unit verifies, even though its Runtime's CUSTOM_JWT authorizer already did.
+`agentcore deploy` and a careless `UpdateAgentRuntime` (a full PUT) both silently
+revert a runtime to AWS_IAM, after which the edge validates nothing about the user
+and a body-supplied identity would be believed. Checking here makes that revert a
+refused request instead of a cross-user read.
 
-Note this module never logs the token itself: the sub-agent holds a live user
-credential for the length of a request, and a token in CloudWatch outlives the
-request by the log retention period.
+There is deliberately no idToken verifier in this module. Until 2026-12 there was
+one (`verify_user_token`), and with it a unit could be put back to accepting the
+browser's own token by configuration alone. Removing the function removes the
+switch: accepting an idToken again takes a code change and a deploy.
+
+Note this module never logs the token itself: a unit holds a live credential for
+the length of a request, and a token in CloudWatch outlives the request by the log
+retention period.
 """
 
 from __future__ import annotations
@@ -52,7 +59,7 @@ CLOCK_SKEW_SECONDS = 60
 
 
 class UserTokenError(Exception):
-    """Raised when a forwarded user token cannot be trusted."""
+    """Raised when a token that claims to name a user cannot be trusted."""
 
 
 @lru_cache(maxsize=4)
@@ -76,46 +83,24 @@ def _jwks(region: str, pool_id: str) -> dict[str, Any]:
     return _jwks_for(region, pool_id, int(time.time() // 3600))
 
 
-def allowed_audiences(client_id: str | list[str] | None = None) -> list[str]:
-    """The app clients whose idTokens this unit accepts.
+def _signed_claims(token: str, region: str | None, pool_id: str | None) -> dict[str, Any]:
+    """The claims of a token this pool signed and that has not expired.
 
-    More than one, because each brand signs in through its own app client of the
-    same pool and an idToken's `aud` names the client that issued it. Read from
-    COGNITO_APP_CLIENT_IDS (comma-separated), falling back to the single
-    COGNITO_APP_CLIENT_ID every unit was configured with before brands existed.
-    """
-    if client_id:
-        raw = client_id if isinstance(client_id, list) else str(client_id).split(",")
-    else:
-        raw = (os.environ.get("COGNITO_APP_CLIENT_IDS")
-               or os.environ.get("COGNITO_APP_CLIENT_ID", "")).split(",")
-    return [c.strip() for c in raw if c and c.strip()]
-
-
-def verify_user_token(
-    token: str,
-    region: str | None = None,
-    pool_id: str | None = None,
-    client_id: str | list[str] | None = None,
-) -> dict[str, Any]:
-    """Verify a forwarded Cognito idToken. Returns its claims.
-
-    Raises UserTokenError on anything short of a fully valid token — there is no
-    partial-trust path. Config comes from the environment when not passed:
-    COGNITO_REGION / COGNITO_USER_POOL_ID / COGNITO_APP_CLIENT_IDS (or the legacy
-    single COGNITO_APP_CLIENT_ID).
+    Signature (by `kid`, against the pool's JWKS), issuer and expiry only. Which
+    KIND of token it is and who it was issued for are `verify_exchanged_token`'s
+    rules. Never call this as an identity check on its own: an idToken and a
+    user's own access token pass it too, and neither is accepted by any unit.
     """
     from jose import jwt
     from jose.exceptions import JWTError
 
     region = region or os.environ.get("COGNITO_REGION") or os.environ.get("AWS_REGION", "")
     pool_id = pool_id or os.environ.get("COGNITO_USER_POOL_ID", "")
-    audiences = allowed_audiences(client_id)
 
     if not region or not pool_id:
         raise UserTokenError(
             "COGNITO_REGION / COGNITO_USER_POOL_ID are not configured, so the "
-            "forwarded user token cannot be verified"
+            "token cannot be verified"
         )
 
     token = (token or "").strip()
@@ -164,14 +149,10 @@ def verify_user_token(
                 "verify_exp": True,
                 "verify_iat": True,
                 "verify_signature": True,
-                # `at_hash` binds an idToken to the access token issued WITH it, and
-                # python-jose refuses an idToken carrying one unless that access
-                # token is passed too. Only tokens from managed login (authorization
-                # code flow — how a federated brand signs in) carry it; password
-                # sign-in tokens do not. So leaving it on refused every federated
-                # user, measured 2026-10-02. The access token is never forwarded
-                # here, and the signature, issuer, audience and expiry checks
-                # above are what make the idToken trustworthy.
+                # `at_hash` is an idToken claim, and python-jose refuses a token
+                # carrying one unless the access token issued WITH it is passed too.
+                # Left off so an idToken that reaches a unit is refused below for
+                # what it is (`token_use`), not for a hash nobody here can check.
                 "verify_at_hash": False,
                 # python-jose reads the skew allowance from `options["leeway"]`.
                 "leeway": CLOCK_SKEW_SECONDS,
@@ -179,27 +160,64 @@ def verify_user_token(
         )
     except JWTError as exc:
         raise UserTokenError(f"token rejected: {exc}") from exc
+    return claims
 
-    # No configured audience is a configuration error, not an open door: refusing
-    # here is what keeps a missing env var from quietly accepting any client.
-    if not audiences:
-        raise UserTokenError(
-            "COGNITO_APP_CLIENT_IDS is not configured, so the token's audience "
-            "cannot be checked"
-        )
-    if claims.get("aud") not in audiences:
-        raise UserTokenError(
-            f"token audience {claims.get('aud')!r} is not an allowed app client")
 
-    # An access token for this pool also carries a valid signature and issuer, so
-    # the type has to be checked explicitly — otherwise an access token in the
-    # Authorization header would pass as a user identity.
-    if claims.get("token_use") != "id":
+def verify_exchanged_token(
+    token: str,
+    audiences: str | list[str] | None,
+    client_ids: str | list[str] | None,
+    region: str | None = None,
+    pool_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify an access token derived for this unit by token exchange. Returns its claims.
+
+    The only token a unit takes identity from: AgentCore Identity (or the A2A gateway) exchanged the
+    user's token at Cognito for a five-minute access token bound to one audience.
+    It still names the USER (`sub`, `cognito:groups`, `brand`, `email`), because the
+    exchange is an impersonation and the pre-token trigger runs on it.
+
+    Three rules, and each closes a different hole:
+
+      - `token_use == "access"`. An idToken is not accepted, here or by any other
+        function of this module: it opens the Runtime edge and nothing behind it.
+      - `aud` is one of `audiences`. A token derived for another audience (the A2A
+        gateway's, say) is refused, so a token leaked from one hop is no use at the
+        next.
+      - `client_id` is one of `client_ids`: WHICH exchange client minted it. Any
+        exchange client of the pool can ask for any audience, so the audience alone
+        does not prove the token came through the hop it should have. A sub-agent
+        lists the A2A gateway's client only; a token the orchestrator minted for
+        the sub-agent's audience itself, to go around the gateway, is refused.
+
+    Both lists must be configured. An empty one is a configuration error and is
+    refused, not read as "any".
+    """
+    def _as_list(value):
+        raw = value if isinstance(value, list) else str(value or "").split(",")
+        return [str(v).strip() for v in raw if v and str(v).strip()]
+
+    want_aud, want_clients = _as_list(audiences), _as_list(client_ids)
+    if not want_aud or not want_clients:
         raise UserTokenError(
-            f"token_use is {claims.get('token_use')!r}, expected 'id' — an access "
-            f"token is not a user identity"
-        )
+            "the accepted audience and exchange client are not configured, so a "
+            "derived token cannot be checked")
+
+    claims = _signed_claims(token, region, pool_id)
+
+    if claims.get("token_use") != "access":
+        raise UserTokenError(
+            f"token_use is {claims.get('token_use')!r}, expected 'access' — this "
+            f"path accepts only a token derived by token exchange")
+    aud = claims.get("aud")
+    got_aud = aud if isinstance(aud, list) else [aud]
+    if not any(a in want_aud for a in got_aud):
+        raise UserTokenError(
+            f"token audience {aud!r} is not this unit's audience")
+    if claims.get("client_id") not in want_clients:
+        raise UserTokenError(
+            f"token was minted by client {claims.get('client_id')!r}, which is not "
+            f"an exchange client this unit accepts")
     if not claims.get("sub"):
         raise UserTokenError("token has no sub")
-
     return claims

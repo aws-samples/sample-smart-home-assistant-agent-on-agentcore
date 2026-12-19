@@ -5,19 +5,22 @@ set -e
 # Step 6/7: Deploy AgentCore resources
 # ------------------------------------------------------------------------------
 # What this step creates in AWS (via scripts/setup-agentcore.py):
-#   - AgentCore Gateway (MCP server) with CUSTOM_JWT auth (Cognito)
+#   - AgentCore Gateway (MCP server) with CUSTOM_JWT auth (Cognito); it accepts
+#     the tools exchange audience only, so a user's idToken does not open it
 #   - Gateway Lambda Targets for iot-control, iot-discovery, kb-query
 #   - AgentCore Runtime — hosts the Strands agent (Python 3.13 CodeZip)
 #   - AgentCore Memory — semantic / summary / user-preference strategies
 #   - AgentCore Policy Engine + per-tool Cedar permit policies
 #   - Initializes the enterprise KB (AOSS vector index, Bedrock KB data source)
 #   - Patches the runtimes to CUSTOM_JWT (AgentCore Identity validates each
-#     user's idToken) with `Authorization` allowlisted, and reads it back
+#     user's idToken at the edge) and reads it back. `Authorization` is NOT on
+#     their header allowlist: the container never receives the idToken. It gets
+#     the token-exchange env (OBO_*) and its role may exchange instead
 #   - Binds each per-user tool's user_id to the caller in Cedar
 #
 # Prerequisites:
 #   - CDK stack already deployed (cdk-outputs.json must exist)
-#   - agentcore CLI installed (`pip install strands-agents-builder`)
+#   - agentcore CLI 1.7.0 or newer (`npm install -g @aws/agentcore@latest`)
 #   - Bedrock model access to Kimi K2.5 granted in the AWS account
 #
 # What this step DOES NOT do:
@@ -27,7 +30,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 command -v python3   >/dev/null 2>&1 || { echo "Python 3 is required."; exit 1; }
-command -v agentcore >/dev/null 2>&1 || { echo "agentcore CLI is required. Install: pip install strands-agents-builder"; exit 1; }
+command -v agentcore >/dev/null 2>&1 || { echo "agentcore CLI is required. Install: npm install -g @aws/agentcore@latest"; exit 1; }
 
 if [ -f "$SCRIPT_DIR/venv/bin/activate" ]; then
     # shellcheck disable=SC1091

@@ -107,12 +107,31 @@ def expected_groups(card: dict) -> tuple[list[str], list[dict]]:
         return [], findings
 
 
+def require_exchange(exchange, need_client: bool = False) -> dict:
+    """`exchange` as `{"audience", "client"}`, or `ValueError` saying what is missing.
+
+    Token exchange is the only way a user's identity reaches a sub-agent, so there is
+    no door to describe or judge without its audience. The client may be unknown to a
+    caller that could not read it (`check` then skips the client rule rather than
+    reporting a wrong one); a caller that PUBLISHES the door needs both.
+    """
+    if not isinstance(exchange, dict) or not exchange.get("audience"):
+        raise ValueError(
+            "token-exchange settings are required: the audience of the token the A2A "
+            "gateway mints for sub-agents is unknown")
+    if need_client and not exchange.get("client"):
+        raise ValueError(
+            "token-exchange settings are incomplete: the A2A gateway's exchange "
+            "client is unknown, so the door cannot be pinned to it")
+    return exchange
+
+
 def _client_ids(app_client_id) -> list[str]:
     """One app client id, a comma-separated string, or a list — as a list.
 
-    Several brands sign in through their own app clients of the one pool, and an
-    idToken names the client that issued it in `aud`, so a sub-agent must accept
-    every brand's client.
+    Several brands sign in through their own app clients of the one pool. None of
+    them belongs in a sub-agent's audience; they are passed in so a door that still
+    names one can be reported (`_exchange_door`).
     """
     if not app_client_id:
         return []
@@ -121,13 +140,20 @@ def _client_ids(app_client_id) -> list[str]:
 
 
 def check(card: dict, authorizer: dict | None, discovery_url: str,
-          app_client_id) -> list[dict]:
+          app_client_id, exchange: dict) -> list[dict]:
     """Findings for one sub-agent. Empty list means conformant.
 
     `authorizer` is the Runtime's `authorizerConfiguration` as GetAgentRuntime
     returns it, or None when the runtime could not be read. `app_client_id` is
-    every app client whose users must get in (one id, comma-separated, or a list).
+    every app client users sign in through (one id, comma-separated, or a list);
+    none of them may open this door.
+
+    `exchange` is `{"audience": ..., "client": ...}`: the audience of the token the
+    A2A gateway mints for sub-agents, and the gateway's exchange client. The door is
+    judged against THAT token (see `_exchange_door`), the only one a sub-agent is
+    sent. Required (`require_exchange`); `client` may be "" when it could not be read.
     """
+    require_exchange(exchange)
     findings: list[dict] = []
     wanted, card_findings = expected_groups(card)
     findings.extend(card_findings)
@@ -156,16 +182,7 @@ def check(card: dict, authorizer: dict | None, discovery_url: str,
             f"{discovery_url!r} — every call is refused"))
 
     audience = list(jwt.get("allowedAudience") or [])
-    missing = [c for c in _client_ids(app_client_id) if c not in audience]
-    if missing:
-        # `allowedClients` validates `client_id`, which only an ACCESS token carries;
-        # a Cognito idToken carries the app client in `aud`. Getting this wrong
-        # refuses a fully granted user with a message about client_id. A client
-        # missing here is a brand whose every user is refused.
-        findings.append(_finding(
-            "wrong-audience", CLOSED,
-            f"allowedAudience {audience} does not include the app client(s) "
-            f"{missing!r} — idTokens issued to them are refused"))
+    findings.extend(_exchange_door(jwt, audience, _client_ids(app_client_id), exchange))
 
     claims = list(jwt.get("customClaims") or [])
     if not claims:
@@ -245,6 +262,57 @@ def check(card: dict, authorizer: dict | None, discovery_url: str,
     return findings
 
 
+def _exchange_door(jwt: dict, audience: list[str], app_clients: list[str],
+                   exchange: dict) -> list[dict]:
+    """The audience and client rules of a sub-agent's door.
+
+    The A2A gateway exchanges the caller's token for an ACCESS token whose `aud` is
+    the sub-agents' audience and whose `client_id` is the gateway's own exchange
+    client, and that is the only token a sub-agent is sent.
+
+      - The audience missing: every delegation is refused (CLOSED).
+      - `allowedClients` set without the gateway's client: likewise (CLOSED).
+      - `allowedClients` not set, or an app client still in the audience: the agent
+        works, and can also be called AROUND the gateway, by a user with their own
+        idToken or by any workload that can exchange for this audience (OPEN). It
+        was INFO while a deployment could be mid-migration; the migration is over
+        and nothing behind the entry points may accept a token the browser holds,
+        so a door like this is too much access, not a state to pass through.
+    """
+    findings = []
+    want_audience, want_client = exchange.get("audience") or "", exchange.get("client") or ""
+    if want_audience not in audience:
+        findings.append(_finding(
+            "wrong-audience", CLOSED,
+            f"allowedAudience {audience} does not include {want_audience!r}, the "
+            "audience of the token the A2A gateway mints for sub-agents; every "
+            "delegation is refused"))
+    clients = list(jwt.get("allowedClients") or [])
+    # An unknown gateway client (the caller could not read the credential provider)
+    # is not evidence of a wrong one.
+    if clients and want_client and want_client not in clients:
+        findings.append(_finding(
+            "wrong-client", CLOSED,
+            f"allowedClients {clients} does not include the A2A gateway's exchange "
+            f"client {want_client!r}; every delegation is refused"))
+    still_open = []
+    if not clients:
+        still_open.append("allowedClients is not set, so a token for this audience "
+                          "minted by ANY exchange client is accepted")
+    idtoken_clients = [c for c in app_clients if c in audience]
+    if idtoken_clients and not clients:
+        still_open.append(f"allowedAudience still names the app client(s) "
+                          f"{idtoken_clients}, so a user's own idToken is accepted")
+    if still_open and want_audience in audience:
+        findings.append(_finding(
+            "front-door-open", OPEN,
+            "this agent can be called around the A2A gateway: " + "; ".join(still_open)
+            + f". Set allowedAudience to [{want_audience!r}] and allowedClients to "
+            + (f"[{want_client!r}]" if want_client else "the A2A gateway's exchange client")
+            + " to close it"))
+    return findings
+
+
 def worst_severity(findings: list[dict]) -> str:
     """`open`, `closed`, `info` or `""`. OPEN outranks CLOSED: too much access is
     worse than too little, and a list sorted the other way buries it."""
@@ -254,18 +322,22 @@ def worst_severity(findings: list[dict]) -> str:
     return ""
 
 
-def authorizer_for(card: dict, discovery_url: str, app_client_id) -> dict:
+def authorizer_for(card: dict, discovery_url: str, exchange: dict) -> dict:
     """The `customJWTAuthorizer` a card SHOULD be deployed with.
 
     The other half of this module: `check` says what is wrong, this says what right
     looks like, and both derive the group list from the same place. Used by
     scripts/a2a-authorizer-contract.py so an agent's author can copy it rather than
-    infer it from a failure.
+    infer it from a failure. It is the closed door: the sub-agents' audience, from
+    the A2A gateway's exchange client only (`exchange`, as in `check`, with the
+    client required because a door without it is the open one).
     """
+    require_exchange(exchange, need_client=True)
     groups, _ = expected_groups(card)
     return {
         "discoveryUrl": discovery_url,
-        "allowedAudience": _client_ids(app_client_id),
+        "allowedAudience": [exchange["audience"]],
+        "allowedClients": [exchange["client"]],
         "customClaims": [{
             "inboundTokenClaimName": CLAIM_NAME,
             "inboundTokenClaimValueType": CLAIM_VALUE_TYPE,

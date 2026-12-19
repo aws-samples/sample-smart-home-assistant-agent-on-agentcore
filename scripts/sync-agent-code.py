@@ -44,6 +44,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import agentcore_project  # noqa: E402
+
 AGENT_SRC = ROOT / "agent"
 PROJECTS = {
     "text": ROOT / ".agentcore-project" / "smarthome" / "app" / "smarthome",
@@ -52,11 +55,15 @@ PROJECTS = {
     # `--voice` could not refresh the copy a voice deploy actually packages.
     "voice": ROOT / ".agentcore-project" / "voice-workdir" / "smarthomevoice" / "app" / "smarthomevoice",
 }
-IGNORE = shutil.ignore_patterns("tests", "__pycache__", "*.pyc")
+# agent/Dockerfile is for local container testing and must never reach the copy:
+# CLI 1.x turns the runtime into a Container build when it finds one there
+# (agentcore_project.codezip_problems).
+IGNORE = shutil.ignore_patterns("tests", "__pycache__", "*.pyc",
+                                *agentcore_project.NOT_SHIPPED)
 # Files the CLI or a provision step writes INTO the copy, which have no counterpart
 # in agent/. Reported as "extra" rather than deleted, because deleting one would
 # break the very deploy this script exists to make correct.
-EXPECTED_EXTRA = {"Dockerfile", "pyproject.toml", "requirements.txt", "__init__.py"}
+EXPECTED_EXTRA = {"pyproject.toml", "requirements.txt", "__init__.py"}
 
 
 def _differences(src: Path, dst: Path) -> tuple[list[str], list[str], list[str]]:
@@ -67,7 +74,8 @@ def _differences(src: Path, dst: Path) -> tuple[list[str], list[str], list[str]]
 
     def walk(rel: Path) -> None:
         s, d = src / rel, dst / rel
-        cmp = filecmp.dircmp(str(s), str(d), ignore=["tests", "__pycache__"])
+        cmp = filecmp.dircmp(str(s), str(d), ignore=[
+            "tests", "__pycache__", *agentcore_project.NOT_SHIPPED])
         for name in cmp.left_only:
             if name.endswith(".pyc"):
                 continue
@@ -124,12 +132,23 @@ def main() -> int:
             continue
         changed, missing, extra = _differences(AGENT_SRC, dst)
         stale = _report(label, changed, missing, extra)
+        # The copy can match agent/ and still not be a CodeZip source any more.
+        project_dir, runtime = dst.parent.parent, dst.name
+        not_codezip = (agentcore_project.codezip_problems(project_dir, runtime)
+                       if dst.is_dir() else [])
+        for problem in not_codezip:
+            print(f"  {label}: NOT CODEZIP  {problem}")
+        if not_codezip and not args.check:
+            agentcore_project.keep_codezip(project_dir, runtime)
+            print(f"  {label}: Dockerfile removed from the copy and the CodeZip "
+                  f"build declared again")
+        stale = stale or bool(not_codezip)
         stale_any = stale_any or stale
         if stale and not args.check:
             # Copy file-by-file rather than rmtree + copytree: the destination
-            # holds Dockerfile / requirements.txt / pyproject.toml that a
-            # provision step wrote and `agent/` has no copy of, and wiping those
-            # would break the deploy.
+            # holds requirements.txt / pyproject.toml that a provision step
+            # wrote and `agent/` has no copy of, and wiping those would break
+            # the deploy.
             for rel in changed + [m for m in missing if m != "(entire directory)"]:
                 source = AGENT_SRC / rel
                 target = dst / rel

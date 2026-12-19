@@ -42,7 +42,7 @@ sys.path.insert(0, str(HERE))
 from common.agents import AGENT_LONG_NAMES  # noqa: E402
 from smoke_test import (  # noqa: E402
     DEPLOYED_STATE,
-    fetch_user_id_token,
+    fetch_user_bearer,
 )
 
 SKILLS_TABLE = "smarthome-skills"
@@ -86,8 +86,9 @@ def delete_override(table, card_name: str) -> None:
 async def ask(entry: dict, user_token: str, question: str) -> str:
     """Send one A2A message and return the reply text.
 
-    The user's idToken is the only credential: the grant is its `cognito:groups`
-    claim, so the signed-in user must hold one on this agent.
+    `user_token` is the token the A2A gateway would derive for the signed-in user
+    (smoke_test.sub_agent_bearer), the only credential a sub-agent accepts: the
+    grant is its `cognito:groups` claim, so that user must hold one on this agent.
     """
     invocation_url = entry["invocationUrl"]
     endpoint = invocation_url.rsplit("/invocations", 1)[0]
@@ -145,9 +146,10 @@ async def main() -> int:
 
     # arn:aws:bedrock-agentcore:<region>:<account>:runtime/<id>
     region = entry["runtimeArn"].split(":")[3]
-    user_token = fetch_user_id_token()
+    user_token = fetch_user_bearer()
     if not user_token:
-        log("could not sign in as the admin user — the sub-agent will refuse")
+        log("could not sign in as the admin user and exchange for a sub-agent "
+            "token — the sub-agent will refuse")
         return 2
 
     table = boto3.resource("dynamodb", region_name=region).Table(SKILLS_TABLE)

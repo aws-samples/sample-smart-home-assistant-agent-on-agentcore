@@ -48,7 +48,15 @@ def _fake_identity(claims: dict | None = None, error: str | None = None):
             raise fake.UserTokenError(error)
         return dict(claims or {})
 
-    fake.verify_user_token = verify
+    # The derived-token verifier (the only one there is), recording what it was
+    # asked to accept.
+    fake.exchanged = []
+
+    def verify_exchanged(tok, audiences, client_ids):
+        fake.exchanged.append((audiences, client_ids))
+        return verify(tok)
+
+    fake.verify_exchanged_token = verify_exchanged
     return fake
 
 
@@ -494,3 +502,98 @@ def test_the_marker_is_not_conditional_on_having_tools():
     assert "_marker_for(card_dict) if tools_factory" not in src, (
         "the marker is gated on tools again — an admin who overrides a prompt-only "
         "agent's prompt will silently lose its routing marker")
+
+
+# --------------------------------------------------------------------------
+# A derived (token-exchange) access token from the A2A gateway
+# --------------------------------------------------------------------------
+
+def _derived_token() -> str:
+    """Shaped like a JWT whose payload says token_use=access. Unsigned: the fake
+    verifier stands in for the signature check, which test_user_identity covers."""
+    import base64
+    import json
+    body = base64.urlsafe_b64encode(json.dumps({"token_use": "access"}).encode()).rstrip(b"=")
+    return "h." + body.decode() + ".s"
+
+
+@pytest.fixture
+def exchange_env(monkeypatch):
+    monkeypatch.setenv("OBO_PROVIDER", "smarthome-obo-sub-agent")
+    monkeypatch.setenv("OBO_AUD_TOOLS", "smarthome-tools")
+    monkeypatch.setenv("OBO_AUD_SELF", "smarthome-agents")
+    monkeypatch.setenv("OBO_CLIENT_IDS", "gateway-client")
+
+
+def test_a_derived_token_is_verified_for_this_audience_and_the_gateways_client(exchange_env):
+    fake = _fake_identity(_granted_claims())
+    ctx = _context({**_bearer(_derived_token()), "WorkloadAccessToken": "wat-1"})
+    with _identity(fake):
+        caller = server.resolve_caller(ctx, require_user_identity=True)
+    assert caller.sub == "sub-alice"
+    # Pinned to this unit's audience and the gateway's exchange client: a token
+    # the orchestrator minted for this audience itself must not get in.
+    assert fake.exchanged == [("smarthome-agents", ["gateway-client"])]
+    assert caller.exchanger is not None
+
+
+def test_a_derived_token_is_exchanged_again_for_the_tools_gateway(exchange_env):
+    """The inbound token is bound to the sub-agents' audience; the tools gateway
+    refuses it, so the gateway client must not be handed it as a header."""
+    ctx = _context({**_bearer(_derived_token()), "WorkloadAccessToken": "wat-1"})
+    with _identity(_fake_identity(_granted_claims())):
+        caller = server.resolve_caller(ctx, require_user_identity=True)
+    seen = {}
+    caller.exchanger.httpx_auth = lambda aud, min_ttl=120: seen.setdefault("aud", aud) or "auth"
+    auth = caller.gateway_client_auth()
+    assert set(auth) == {"auth_provider"} and seen["aud"] == "smarthome-tools"
+
+
+def test_an_idtoken_is_refused_not_forwarded(exchange_env):
+    """The browser's token must not reach a sub-agent. The real verifier refuses it
+    on `token_use` (shared/tests/test_user_identity.py); what is pinned here is that
+    this module has no second verifier to fall back to and turns that into a refusal."""
+    fake = _fake_identity(error="token_use is 'id', expected 'access'")
+    with _identity(fake):
+        with pytest.raises(PermissionError, match="rejected"):
+            server.resolve_caller(_context(_bearer()), require_user_identity=True)
+    assert fake.exchanged == [("smarthome-agents", ["gateway-client"])]
+    assert not hasattr(fake, "verify_user_token")
+
+
+def test_every_bearer_goes_to_the_derived_token_verifier(exchange_env):
+    """No peek at `token_use` picks a verifier any more: whatever stands in
+    Authorization is checked as a derived token for this audience."""
+    fake = _fake_identity(_granted_claims())
+    with _identity(fake):
+        server.resolve_caller(_context({**_bearer(), "WorkloadAccessToken": "wat-1"}),
+                              require_user_identity=True)
+    assert fake.exchanged == [("smarthome-agents", ["gateway-client"])]
+
+
+def test_an_unconfigured_audience_is_passed_to_the_verifier_as_empty(monkeypatch):
+    """The verifier refuses an empty audience or client list; this must not default it."""
+    for var in ("OBO_AUD_SELF", "OBO_CLIENT_IDS", "OBO_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
+    fake = _fake_identity(_granted_claims())
+    with _identity(fake):
+        server.resolve_caller(_context(_bearer()), require_user_identity=True)
+    assert fake.exchanged == [("", [])]
+
+
+def test_a_derived_token_that_does_not_verify_is_refused(exchange_env):
+    ctx = _context({**_bearer(_derived_token()), "WorkloadAccessToken": "wat-1"})
+    with _identity(_fake_identity(error="token was minted by client 'x'")):
+        with pytest.raises(PermissionError, match="rejected"):
+            server.resolve_caller(ctx, require_user_identity=True)
+
+
+def test_a_derived_token_without_a_workload_token_still_proves_identity(exchange_env):
+    """A prompt-only agent needs no onward call; only the gateway session is unavailable."""
+    with _identity(_fake_identity(_granted_claims())):
+        caller = server.resolve_caller(_context(_bearer(_derived_token())),
+                                       require_user_identity=True)
+    assert caller.sub == "sub-alice" and caller.exchanger is None
+    # And the inbound token is never offered to the tools gateway in its place.
+    with pytest.raises(RuntimeError, match="no token exchange"):
+        caller.gateway_client_auth()

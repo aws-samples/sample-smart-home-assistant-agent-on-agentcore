@@ -192,7 +192,7 @@ const App: React.FC = () => {
               )}
             </div>
             {/* The props a scene needs, above the device wall: a clock, because a
-                scheduled scene is keyed on a wall-clock time and "every day at
+                saved scene can name a wall-clock time and "every day at
                 23:00" is abstract without one; and a screen plus a speaker, so
                 "movie night" and "music feast" drive the backlight from something
                 rather than just setting a colour. Both sit outside the grid — they

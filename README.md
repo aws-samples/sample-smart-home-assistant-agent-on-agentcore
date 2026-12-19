@@ -62,7 +62,7 @@ diff 一遍。
 | [npm](https://www.npmjs.com/) | >= 9.x | 包管理 | 随 Node.js 一起安装 |
 | [Python 3](https://www.python.org/) | >= 3.12 | AgentCore 部署脚本、Agent 代码 | [下载安装包](https://www.python.org/downloads/) 或系统包管理器 |
 | [AWS CLI](https://aws.amazon.com/cli/) | >= 2.x | AWS 凭证配置 | [官方安装指南](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) |
-| [agentcore CLI](https://www.npmjs.com/package/@aws/agentcore) | >= 0.13.0 | 部署 AgentCore 资源（Gateway / Runtime / Memory） | `npm install -g @aws/agentcore` · [Starter Toolkit 文档](https://aws.github.io/bedrock-agentcore-starter-toolkit/api-reference/cli.html) |
+| [agentcore CLI](https://www.npmjs.com/package/@aws/agentcore) | >= 1.7.0 | 部署 AgentCore 资源（Gateway / Runtime / Memory） | `npm install -g @aws/agentcore` · [Starter Toolkit 文档](https://aws.github.io/bedrock-agentcore-starter-toolkit/api-reference/cli.html) |
 | [boto3](https://boto3.amazonaws.com/v1/documentation/api/latest/index.html) | >= 1.43.67 | 部署脚本中的 AgentCore / Agent Registry API 调用 | 见下方[快速开始](#快速开始)的 `pip install`（`scripts/01-install-deps.sh` 会自动升级） |
 | AWS 账号 | — | 需开通 Bedrock AgentCore、Claude Sonnet 4.6 和 Nova Sonic 模型访问权限 | 见下方说明 |
 
@@ -95,8 +95,10 @@ diff 一遍。
 # 1. 配置 AWS 凭证
 aws configure
 
-# 2. 安装 agentcore CLI（npm 全局包，deploy.sh 会校验版本 >= 0.13.0）
-npm install -g @aws/agentcore
+# 2. 安装 agentcore CLI（npm 全局包，deploy.sh 会校验版本 >= 1.7.0；脚本按 CLI 1.x 的命令集编写，已用 1.7.0 验证）
+#    用 CLI 0.x 部署过的环境：升级 CLI 后、下一次部署前，先跑一次
+#    ./venv/bin/python scripts/migrate-agentcore-projects.py（先出计划，加 --apply 执行 `agentcore migrate`）
+npm install -g @aws/agentcore@latest
 agentcore --version
 
 # 3. 设置 Python 环境
@@ -128,7 +130,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 | 3 | `03-cdk-bootstrap.sh` | `cdk bootstrap`（幂等） |
 | 4 | `04-cdk-deploy.sh` | 部署 CDK 堆栈：Cognito、IoT、Lambda、DynamoDB、KB、API Gateway、S3+CloudFront |
 | 5 | `05-fix-cognito.sh` | 开启自助注册 + 邮箱自动验证 |
-| 6 | `06-deploy-agentcore.sh` | 部署 AgentCore 堆栈：Gateway、Target、Runtime（含预渲染语音欢迎语）、Memory；把文本 / 语音 / bundles 三个 Runtime 的入站鉴权设为 CUSTOM_JWT（用户自己的 idToken）并**回读校验**，不符合就让部署失败；给按用户分区的工具绑定 `user_id`（Cedar）；以管理员身份停掉旧会话，让新代码立即生效 |
+| 6 | `06-deploy-agentcore.sh` | 部署 AgentCore 堆栈：Gateway、Target、Runtime（含预渲染语音欢迎语）、Memory；把文本 / 语音 / bundles 三个 Runtime 的入站鉴权设为 CUSTOM_JWT（用户自己的 idToken，只在 Runtime 边缘校验，容器拿不到它，改用令牌交换）并**回读校验**，不符合就让部署失败；给按用户分区的工具绑定 `user_id`（Cedar）；以管理员身份停掉旧会话，让新代码立即生效 |
 | 7 | `07-seed-skills.sh` | 将 `agent/skills/` 下的内置技能写入 DynamoDB |
 
 > **部分重跑：** 只改了前端 → 重跑 2 + 4；只改了 Agent Python 代码 → 重跑 6；只换了内置技能文件 → 重跑 7。
@@ -147,7 +149,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 6. **浏览器实时预览**（右侧默认折叠的 rail，点击展开）：问 Agent 任何需要查实时网页的问题("books.toscrape.com 上评分最高的那类书前三本是什么"、"去 csa-iot.org 看 Matter 最新版加了哪些设备类型"、"httpbin.org/headers 显示浏览器发了什么请求头"),无需手动说"use browse_web"—— skill 描述会让模型自行调用。右侧 DCV 实时流按 1280×800 渲染（窗口更小时自动出现滚动条），每步截图保存到 Agent 的 `/mnt/workspace/<session>/browser/`，"文件"标签页可下载。任务完成后 AgentCore 会话保持 **15 分钟** 不关，点 **"接管控制"** 就能自己继续浏览/验证码/点筛选，不需要重新触发一次工具。详见 [架构文档 §9.11](docs/architecture-and-design.md#911-browser-use--live-agent-web-automation)
 
 > **演示网站要挑不做真人校验的。** AgentCore 浏览器带 `enableWebBotAuth=true`,但这只在**参与 web-bot-auth 的站点**上有用;Google、Amazon、淘宝都不参与,会直接弹验证码,演示当场卡死。示例库里现在用的是 `books.toscrape.com`(专为抓取练习而建)、`httpbin.org`(回显请求)、`csa-iot.org` / `en.wikipedia.org` / `news.ycombinator.com`(正常对待爬虫)。**换站点之前先自己跑一遍。**
-7. **示例提示词库**：输入框左侧图标打开右侧抽屉 —— **67 条示例、19 个能力分组**、可按中英文搜索,覆盖八个专家 Agent 的全部 21 个 skill(灯效、场景联动、日出日落定时、能耗审计、安全公告核对、维护预测、文档问答、多域并发),并标注每组会调用到的专家/工具/技能。点一条只填入输入框、不自动发送。抽屉**任何时候都能打开**；欢迎屏的快捷 chips 依然保留，但那些只在还没说过话时显示。示例正文来自 `shared/prompt-examples.json`，模拟用户脚本读的是**同一份文件**，且有覆盖率测试断言每个已发布 skill 都被覆盖 —— 详见[架构文档 §9.20.1](docs/architecture-and-design.md#9201-the-shared-example-library)
+7. **示例提示词库**：输入框左侧图标打开右侧抽屉 —— **74 条示例、21 个能力分组**、可按中英文搜索,覆盖八个专家 Agent 的全部 21 个 skill(灯效、场景联动、保存场景、能耗审计、安全公告核对、维护预测、文档问答、多域并发),并标注每组会调用到的专家/工具/技能。点一条只填入输入框、不自动发送。抽屉**任何时候都能打开**；欢迎屏的快捷 chips 依然保留，但那些只在还没说过话时显示。示例正文来自 `shared/prompt-examples.json`，模拟用户脚本读的是**同一份文件**，且有覆盖率测试断言每个已发布 skill 都被覆盖 —— 详见[架构文档 §9.20.1](docs/architecture-and-design.md#9201-the-shared-example-library)
 8. **逐轮反馈**：每条回复下有 👍/👎，点 👎 可补一句原因。投票携带该轮的委派 trace，写入 `smarthome-feedback` 表，直接驱动 Overview 的「用户满意度」卡片
 9. **我的文件**（"文件"标签页顶部）：用户长期保存的文件，放在 Amazon S3 Files 上，重新登录、换设备都还在，只有本人看得到。让助手"把这段内容保存到我的文件"，或在这里上传文件让助手读。浏览器经管理 API 的预签名 URL 上传下载，助手经 `user-files` 子 Agent 的文件系统挂载点读写同一份数据。下面的"本次会话的工作区"仍是按登录划分的 session storage。见[架构文档 §9.4.6](docs/architecture-and-design.md#946-each-users-file-space-amazon-s3-files)
 
@@ -167,7 +169,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 | **Build** | **Models** | 设置全局默认 LLM 模型；按用户覆盖文字模型与视觉模型。清单由 `ListFoundationModels` + `ListInferenceProfiles` **实时拉取**（本部署 88 个），不再硬编码 |
 | Build | **Skills** | 编辑/删除技能（完整 [Agent Skills 规范](https://agentskills.io/specification) 字段）；技能目录文件管理（S3 预签名 URL）；全局 + 按用户覆盖。**新技能只能从 AWS Agent Registry 导入已批准记录** —— 控制台不再本地创建技能，统一由 Registry 注册与审批 |
 | Build | **Prompt** | 编辑文字/语音 agent 与各子 Agent 的 system prompt（平台默认 + 品牌人设 + 按用户追加，范围可选品牌），运行时叠加拼接；追加层永远不会替换出厂 prompt |
-| Build | **Tool Policy** | 按用户配置可调用的工具（Cedar 策略）；内置工具与 Gateway 工具并列并用 Badge 区分；ENFORCE / LOG_ONLY 切换。每个 Gateway 工具旁列出**谁在用它** —— 撤掉 `control_device` 会同时停掉聊天指令、定时场景和两个子 Agent |
+| Build | **Tool Policy** | 按用户配置可调用的工具（Cedar 策略）；内置工具与 Gateway 工具并列并用 Badge 区分；ENFORCE / LOG_ONLY 切换。每个 Gateway 工具旁列出**谁在用它** —— 撤掉 `control_device` 会同时停掉聊天指令和两个子 Agent |
 | Build | **子 Agent 策略（SubAgent Policy）** | 按 skill 授权 A2A 专家 Agent（`#/subAgentPolicy`）：范围选「全局默认（所有用户）」或某个用户（品牌这一层在「品牌」页编辑，预览按平台 → 品牌 → 用户三层显示），展开 agent 勾选 skill 后保存。授权落成 Cognito 组 / token claim，用户**重新登录**后生效；在用户范围下单独配置成空列表即可把全局授权从该用户身上收回 |
 | Build | **品牌（Brands）** | 编辑某个品牌这一层（`#/brands`，平台 → 品牌 → 用户的中间层）：人设（文字/语音 prompt 追加）、模型、子 Agent 允许/屏蔽/继承、工具允许/屏蔽/继承（Cedar `getTag("brand")`）、对该品牌关闭的平台 skill、入口环境、设备目录、请求配额（Gateway 限流）与月度 Token 预算（配额与预算对品牌管理员只读） |
 | Build | **Memories** | 查看每个用户的长期记忆（事实 + 偏好 + 情景，来自 AgentCore Memory 的四种内置策略） |
@@ -177,7 +179,7 @@ aws secretsmanager get-secret-value --secret-id smarthome/admin-password \
 | Deploy | **Sessions** | 每次登录的运行时会话列表（用户 / 类型 / 会话 ID / 最近活跃 / 近 7 天 Token，**并标出 token 归属的 agent**）、一键 Stop，以及 **Remote Shell**（在 Runtime 容器里执行 shell 命令，stdout/stderr 流式回传） |
 | **Assess** | **Agent Guardrails** | 跳转 AgentCore Evaluator + Bedrock Guardrails 控制台。Gateway 上的内容护栏（KB、Web Search 与 A2A 委派的提示词攻击和密钥筛查）由 `scripts/apply-guardrails.py` 施加，不在此页管理，见[管理员手册 §4.7](docs/admin_manual_管理员使用手册.md#47-内容护栏gateway-上的-guardrail-策略2026-10-02-起) |
 | Assess | **Support Tickets** | 售后工单（只读）：每条描述的情绪、转人工时间线和 Amazon Connect contact id。品牌管理员只看到本品牌的工单。见[管理员手册 §4.8](docs/admin_manual_管理员使用手册.md#48-售后与转人工support-tickets-页与-amazon-connect2026-10-03-起) |
-| Assess | **Scenarios** | 所有用户的自动化场景：触发条件、真实 cron + 时区、最近一次是否执行成功。「同步定时任务」按钮对账 EventBridge Scheduler；**「场景即代码」**导出/导入 JSON |
+| Assess | **Scenarios** | 所有用户保存的场景：所属用户、触发条件、设备动作（场景只是定义，不会自动执行）；**「场景即代码」**导出/导入 JSON |
 | Assess | **Observability** | 跳转 CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | 跳转 AgentCore Evaluations 控制台 |
 | Assess | **Optimization** | AgentCore Optimization：推荐、配置包、目标级 A/B 测试、按用户配置入口环境（entryEnvironment）。优化目标可选**任意已部署的 Agent**（下拉选项来自机队，不是硬编码） |
@@ -233,9 +235,10 @@ Skill ERP 是面向**普通终端用户**的技能发布站点（不要求 `admi
 
 **这不是"多几个 agent"而已 —— 关键在于身份没有在委派时丢掉：**
 
-- 编排器把**用户自己的 idToken** 放在 `Authorization` 头里发出，没有服务 token、也没有第二个 header。AgentCard 从 2026-08-15 起指向 `smarthome-a2a-gw` 网关。
+- 浏览器的 **idToken 止步于 Runtime 边缘**：AgentCore Identity 校验它，容器拿不到它。编排器用自己的 workload token 换一个 5 分钟的 access token（受众 `smarthome-a2a`）去调 `smarthome-a2a-gw` 网关；网关的 target 再用它自己的 client 换一次，受众变成 `smarthome-agents`。没有 m2m 凭证、也没有第二个 header。AgentCard 从 2026-08-15 起指向 `smarthome-a2a-gw` 网关。
+- 子 Agent 的门只认这一种 token：`allowedAudience` = `smarthome-agents`，`allowedClients` = A2A 网关的交换 client，外加 `a2a-<card>` 组。用户登录拿到的 idToken / access token 直接打过来会被拒。
 - 授权就是 token 里签名过的 `cognito:groups` claim（Cognito 组 `a2a-<agent>` / `a2a-<agent>.<skill>`）：子 Agent Runtime 的 authorizer 在进容器**之前**就拒绝没有该 Agent 授权组的调用方，容器再从同一个 claim 推导 skill 子集（`common/server.py` `skills_from_claims`），为空就拒绝。调用方无法自己放宽授权 —— 旧的客户端自报 `X-A2A-Allowed-Skills` header 已经删除。
-- 子 Agent **独立重新验签**（JWKS / issuer / audience / 过期），再用同一个 token 开 Gateway —— 所以 **Cedar 评估的是真实终端用户**。子 Agent 自己没有任何设备权限。session id 不是凭证，走 A2A 消息的 metadata。
+- 子 Agent **独立重新验签**（JWKS / issuer / audience / 过期），再换一次受众为 `smarthome-tools` 的 token 去开工具 Gateway。`sub`、`cognito:groups`、`brand` 由 pre-token 触发器（V2）在每次交换时重新写入，所以 **Cedar 评估的是真实终端用户**。子 Agent 自己没有任何设备权限。session id 不是凭证，走 A2A 消息的 metadata。
 
 其他要点：
 
@@ -245,36 +248,40 @@ Skill ERP 是面向**普通终端用户**的技能发布站点（不要求 `admi
   cd a2a-agent-registry
   python deploy.py                              # 全量
   python deploy.py --agent light-effect          # 只部署一个
-  python smoke_test.py                           # 8 个 agent 的正向探测 + 负向鉴权用例
+  cd ..
+  ./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE   # A2A 网关 + 每个子 Agent 一个做令牌交换的 target + Cedar 许可
+  ./venv/bin/python scripts/cutover-a2a-cards.py --to gateway       # 把网关 URL 发布到 AgentCard 并重新审批到 APPROVED
+  python a2a-agent-registry/smoke_test.py        # 8 个 agent 的正向探测 + 负向鉴权用例
   ```
+  没有网关时委派是**失败关闭**的：子 Agent 的门只认网关换出来的 token。`./venv/bin/python scripts/setup-obo.py` 默认只报告不改动，在全新安装上应全部显示 already；`--apply` 用来收敛令牌交换上线之前的旧安装。
 - Admin 在 **Admin Console → Build → 子 Agent 策略（SubAgent Policy）** 按 skill 授权（全局或按用户）；用户**重新登录**拿到新 token 后，主 Agent 在下一次调用时加载。**未授权的 skill 根本不会注册**，模型看不见也就无法被 prompt injection 诱导去调用。
 - **每个子 Agent 的 prompt 可以在 Admin Console → Agents → 详情页单独编辑**，保存后下一次请求即生效，不需要重新部署容器。
 - 委派一轮约 30 秒（直接回答约 15 秒）—— A2A 这一跳不走流式，所以主 Agent 在专家答完之前不会输出任何内容。这一点写在运维大屏的 TTFT 说明里，不是藏起来。
 - 完整部署流程、测试提示词和逐步演示指南见 [`a2a-agent-registry/README.md`](a2a-agent-registry/README.md)。
 
-### 场景联动与定时自动化
+### 保存场景
 
-在 chatbot 里说「每天晚上 11 点关灯、风扇调到 1 档」，主 Agent 会委派给场景编排子 Agent，把它存成一个**场景**（触发器 + 设备动作），并由 EventBridge Scheduler 到点执行。
+在 chatbot 里说「每天晚上 11 点关灯、风扇调到 1 档」，主 Agent 会委派给场景编排子 Agent，把它存成一个**场景**（触发条件 + 设备动作）。
 
-支持五种触发器：
+**场景是一份保存下来的定义，系统不会自动执行它。** 触发条件照常校验和保存，但没有任何组件会在 23:00、日落或温度越线时去执行；子 Agent 在保存带触发条件的场景时会明确告诉用户这一点。场景的动作只在用户在对话里点名时执行（「执行睡眠模式」）：子 Agent 返回场景的动作，主 Agent 以当前登录用户的身份逐条调用 `control_device`，和用户手打指令走的是同一条 Gateway → Cedar → `iot-control` 授权链。
+
+可以保存五种触发条件：
 
 | 类型 | 说明 |
 |---|---|
-| **时间** | 24 小时制 `HH:MM`，按**用户自己的时区**调度（Identity 页设置；没设过的按 UTC，行为与以前一致）|
-| **日出/日落** | 按用户经纬度算出当天时刻，可带偏移（「日落前 30 分钟」）。每晚重算次日时间——太阳时刻每天都在动 |
+| **时间** | 24 小时制 `HH:MM` |
+| **日出/日落** | `sunrise` / `sunset`，可带偏移（「日落前 30 分钟」）|
 | **设备状态** | 某个设备变成某个状态 |
 | **传感器阈值** | 温度 / 湿度 / PM2.5 / CO₂，必须显式写 above 或 below —— 「高于 26」和「低于 26」是两个相反的场景 |
-| **一键指令** | 不会自己触发，只在用户点名时执行（「执行观影模式」）|
+| **一键指令** | 没有触发条件，只在用户点名时执行（「执行观影模式」）|
 
-日出场景需要用户的经纬度，没有就**拒绝创建并说明去哪里设置** —— 猜一个位置会在错误的时间开灯，而且比拒绝更难被发现。
+日出/日落场景和其他类型一样保存，**不需要用户的位置信息**：没有任何组件计算日出日落时刻，触发条件只是场景定义的一部分。
 
-管理员在 **Admin Console → Assess → 自动化任务** 看所有用户的场景：触发条件、真实的 cron 表达式和时区、以及最近一次是否执行成功。定时场景在 07:30 触发时没有人盯着，所以「最近执行」这一列是区分「能用」和「从来没成功过」的唯一依据。
+管理员在 **Admin Console → Assess → 场景** 看所有用户的场景：所属用户、触发条件、设备动作数，并可用「场景即代码」导出/导入。
 
-> **定时执行不是一条绕过管控的后门。** 执行 Lambda 完全没有 IoT 权限：它以场景所属用户的身份过 Gateway → Cedar → `iot-control`，和用户手打指令走的是同一条授权链。所以管理员在 Tool Policy 里撤销某用户的 `control_device` 之后，他的 07:30 自动化也会一起停。
->
-> 代价说清楚：以「不在线的用户」身份执行需要一份凭证。实测 `GetWorkloadAccessTokenForUserId` 换出的 token 会被 Gateway 以 401 拒绝（它是 KMS 加密的不透明 token，不是带正确 audience 的 JWT），所以系统存的是 **Cognito refresh token** —— 一份 30 天有效的用户凭证落在了 Secrets Manager 里（专用 KMS 密钥 + 已开启轮换 + 一个用户一个 secret + 只有执行 Lambda 能读 + 绝不写日志）。没有存 token 的用户，其定时场景直接不执行。
+> **为什么没有定时执行。** 早期版本有一个场景执行 Lambda，由 EventBridge Scheduler 到点触发，以场景所属用户的身份调用 Gateway。以「不在线的用户」身份执行需要一份凭证，当时存的是用户的 **Cognito refresh token**：一份 30 天有效的用户凭证落在 Secrets Manager 里，再加上一个能在用户不在场时替他行动的组件。这两点正是这套架构其余部分要避免的，所以执行 Lambda、它的排程和存下来的 refresh token 都已移除（详见 `docs/architecture-and-design.md` §9.17）。
 
-设备模拟器里配了三样"道具"给场景用：**虚拟时钟**（最高 3600 倍速，只加速模拟器自身的时间和传感器曲线，**不会**改变 AWS 侧的真实触发时间）、**屏幕同步**（电视背光四个分区跟随程序化画面的四边取色）、**音乐同步**（合成节拍 + 蓝牙 idle → pairing → connected 三态）。
+设备模拟器里配了三样"道具"给场景用：**虚拟时钟**（最高 3600 倍速，只加速模拟器自身的时间和传感器曲线）、**屏幕同步**（电视背光四个分区跟随程序化画面的四边取色）、**音乐同步**（合成节拍 + 蓝牙 idle → pairing → connected 三态）。
 
 ### 音乐盛宴与观影盛宴（实时驱动）
 
@@ -297,7 +304,7 @@ Skill ERP 是面向**普通终端用户**的技能发布站点（不要求 `admi
 
 ### 发现能力：示例提示词库
 
-Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能力分组**、中英文可搜,覆盖八个专家 Agent 的全部 **21 个 skill**、全部 7 个 Gateway 工具和全部 9 个内置技能。点一条只填入输入框、不自动发送 —— 演示时讲解者需要先说明这条要演什么。抽屉任何时候都能开；欢迎屏 chips 只在还没说过话时显示。
+Chatbot 输入框左侧的图标打开右侧抽屉：**74 条示例、21 个能力分组**、中英文可搜,覆盖八个专家 Agent 的全部 **21 个 skill**、全部 7 个 Gateway 工具和全部 9 个内置技能。点一条只填入输入框、不自动发送 —— 演示时讲解者需要先说明这条要演什么。抽屉任何时候都能开；欢迎屏 chips 只在还没说过话时显示。
 
 **每个分组现在带徽章,标出这条提示词会调用到什么**:蓝色是 A2A 专家、绿色是工具、灰色是内置技能。这些数据以前就在文件里、但一处都没渲染,于是讲解者只能凭记忆说「这条会走安全 Agent」—— 而演示当天要记的恰好就是这个。
 
@@ -315,7 +322,7 @@ Chatbot 输入框左侧的图标打开右侧抽屉：**67 条示例、19 个能�
 
 **3. 结构化输出。** 请求带 `{"responseFormat": "json"}`，设备状态就变成 `{"deviceId": "bedroom-light-1", "power": false, "brightness": 80}` 而不是一段描述亮度的话。**格式变、路由不变** —— JSON 请求该问专家 Agent 还是会问。
 
-**4. 场景即代码。** Admin Console → Scenarios → 「场景即代码」，把用户的场景导出成 JSON、改完再导入。校验走 Agent 用的**同一份**代码（`scenarios.build_scenario`），所以导入的场景不可能存下一个执行端随后会拒绝的动作。导入只存不排期，之后需要手动点一次「同步定时任务」—— 解析一份文档不应该顺带开始触发自动化。
+**4. 场景即代码。** Admin Console → Scenarios → 「场景即代码」，把用户的场景导出成 JSON、改完再导入。校验走 Agent 用的**同一份**代码（`scenarios.build_scenario`），所以导入的场景不可能存下一个设备目录不接受的动作。导入的场景只是存为定义，不会自动执行。
 
 **另外：逐轮反馈。** 每条回复下 👍/👎，点 👎 可补一句原因。投票带上该轮的委派 trace 存进 `smarthome-feedback` 表，所以「哪个专家招来的踩」可以直接查。这张卡在 2026-08-11 之前是**假数据**，原因很直接：Chatbot 根本没有反馈控件 —— 唯一的反馈路径是 `user-feedback` 技能往容器里写 JSON 文件，只能靠 Remote Shell 一个个看，无法聚合成数字。
 
@@ -340,7 +347,7 @@ GUARDRAIL_TEST_PASSWORD=... ./venv/bin/python scripts/measure-guardrails.py --em
 ./venv/bin/python scripts/measure-memory-use.py         # 记忆：模型拿到记忆后是否用上 / 是否声称"没有记忆"
 ./venv/bin/python scripts/measure-memory-strategies.py  # 记忆：同样的对话，内置策略与家庭画像各存了什么（约 10 分钟）
 ./venv/bin/python scripts/setup-memory-strategies.py --apply  # 记忆：收敛家庭画像自定义策略与它的执行角色
-./venv/bin/python scripts/probe-front-door.py --token-file .e2e/token-<用户>.json  # 前门：子 Agent 能否绕过 A2A 网关直连（同一 token 两条路径对比）
+FRONT_DOOR_PASSWORD=... ./venv/bin/python scripts/probe-front-door.py --user <测试用户>  # 前门回归:用户自己的 idToken / access token 直接打工具网关、搜索网关、A2A 网关和每个子 Agent,必须全部被拒(任何一处放行即退出码 1)
 ./venv/bin/python scripts/measure-routing.py --user <邮箱> --password-file .e2e/users.json  # 路由准确率（读 span），冷/有前例两相，含前例效应
 ```
 
@@ -633,12 +640,12 @@ cd cdk && npx cdk destroy --all --force
 
 为什么不用 AgentCore Policy（Cedar）：**实测证实 Cedar 表达不了这一层**。A2A target 没有对应的 Cedar action，AWS 自己的 `StartPolicyGeneration` 对「允许某用户调用某 target」直接回 `Non-translatable: cannot be expressed`，而同一个生成器对「允许某用户调用 control_device 工具」能正常生成。细节见 `docs/superpowers/specs/2026-08-12-*-design.md` §2.4。
 
-**已完成切换（2026-08-12）**，8 个 sub-agent 全部在跑 claim 校验。切换过程踩到三个坑，都写进代码注释了，这里列出来是因为它们**都不会报错、只会静默拒绝或静默放开**：
+**已完成切换（2026-08-12）**，8 个 sub-agent 全部在跑 claim 校验。切换过程踩到三个坑，都写进代码注释了，这里列出来是因为它们**都不会报错、只会静默拒绝或静默放开**（前两行已按令牌交换之后的现状改写）：
 
 | 坑 | 症状 | 结论 |
 |---|---|---|
-| 用了 `allowedClients` | 已授权用户被拒:`Claim 'client_id' value mismatch` | `allowedClients` 校验的是 **access token** 才有的 `client_id`;idToken 带的是 `aud`,所以要用 **`allowedAudience`**。判断依据:未授权用户拿到的是这条消息**再加上** `Authorization denied`,两条对比才能看出组校验本身是通的 |
-| `Authorization` 不在 header 白名单 | 平台放行了,容器却回「X-A2A-Allowed-Skills is missing」 | Runtime edge 会**吃掉** Authorization,不显式加白名单容器根本读不到 token,于是回退到旧的 header 路径(该路径现已删除) |
+| `allowedAudience` 和 `allowedClients` 只配了一个 | 只配 `allowedClients`:idToken 时代已授权用户被拒 `Claim 'client_id' value mismatch`;只配 `allowedAudience`:本部署里任何能做令牌交换的 workload 都能绕过网关直接调子 Agent | `allowedClients` 校验的是 **access token** 才有的 `client_id`(idToken 带的是 `aud`)。门现在收到的是交换出来的 **access token**,所以两个都要配:`allowedAudience` = `smarthome-agents`,`allowedClients` = A2A 网关的交换 client |
+| `Authorization` 不在子 Agent 的 header 白名单 | 平台放行了,容器却读不到 token | Runtime edge 会**吃掉** Authorization。子 Agent 要读网关换出来的 token,所以**必须**加白名单;编排器的三个 Runtime 正相反,**不加**,用户的 idToken 因此进不了容器 |
 | `CreateGroup` 写在 per-user 循环里 | 保存返回 200,但 39 个用户里 33 个一个组都没进 | 组是共享的,一次建好即可;Cognito 对 ~680 次并发 CreateGroup 直接 `TooManyRequestsException` |
 
 验证结果:已授权用户拿到专家真实回复(带 `⟦A2A:home-security⟧` 标记),未授权用户被**平台层**拒绝(401,容器都没进),旧 m2m token 已彻底失效。`smoke_test.py` 的负向用例全通过。
@@ -711,7 +718,7 @@ ValidationException: Connector integration web-search is not available for this 
 
 ### 部署顺序（A2A 相关改动）
 
-> 历史:2026-08-12 曾做过一次 m2m → claim 的协调切换。旧的 m2m 双 token 模型和 `--legacy-m2m-auth` 开关已从代码中删除,sub-agent 现在只接受终端用户自己的 idToken,不再有并存窗口。
+> 历史:2026-08-12 曾做过一次 m2m → claim 的协调切换。旧的 m2m 双 token 模型和 `--legacy-m2m-auth` 开关已从代码中删除。之后子 Agent 一度直接接受终端用户的 idToken;该路径已于 2026-12-18 删除,现在只接受 A2A 网关换出来的 access token,不再有并存窗口。
 >
 > **2026-10-02 那一轮改动(配置分三层 + token 里折叠成 `a2a-<card>.*`)顺序相反:** 先部署子 Agent 和主 runtime(第 3、4 步),再 `cdk deploy`(带 pre-token 的改动),最后跑工具授权迁移脚本。原因和命令见[部署手册 §0](docs/agentcore-deploy-runbook.md#0-环境准备-演示前-10-分钟做完)。
 
@@ -724,10 +731,13 @@ cd cdk && npx cdk deploy --require-approval never && cd ..
 
 # 3. 八个 sub-agent
 python a2a-agent-registry/deploy.py
+#    全新安装还要建 A2A 网关并把 AgentCard 指过去(已有网关时重复跑是无操作):
+./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE
+./venv/bin/python scripts/cutover-a2a-cards.py --to gateway
 
 # 4. 主 runtime：先同步代码再部署，否则发的是旧代码
 python scripts/sync-agent-code.py
-(cd .agentcore-project/smarthome && agentcore deploy -y)
+(cd .agentcore-project/smarthome && agentcore deploy)
 python scripts/restore-text-runtime-config.py            # deploy 会清掉 runtime env / 白名单，这步不是可选的；会回读 CUSTOM_JWT
 python scripts/restore-text-runtime-config.py --bundles  # A/B bundles 分支镜像主 runtime（同一份 CodeZip）
 python scripts/restore-text-runtime-config.py --voice    # 语音 runtime 跑的就是文本 runtime 的 CodeZip
@@ -751,8 +761,8 @@ python scripts/measure-baseline.py             # 换模型后的延迟基线
 | 文档 | 内容 |
 |------|------|
 | 本 README | 部署、使用、本地开发、成本估算、故障排除 |
-| [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | 架构图、组件设计、认证模型、语音模式实现细节、**A2A 专家 Agent 的身份透传与 skill 强制**、**SubAgent Policy 与 Cognito 组授权（§9.5.1，含 Cedar 为何不可用的实测）**、**双 endpoint 模型通路与 Bedrock Mantle（§8.8）**、**场景编排与定时执行**、**Agents 机队页**、AgentCore CLI 坑、运维大屏与测试数据设计、API 参考、MQTT 命令、技术选型 |
-| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | 管理员运维手册:部署闭环、身份接入、**品牌管理员(分级管理)**、权限管控(含授权复核与工具影响面)、**Gateway 内容护栏(Guardrail 策略)**、**售后与转人工(Amazon Connect)**、质量评估、提示词优化、Skill 审批流水线、**Agents 机队与逐个 Agent prompt**、**场景联动与定时自动化**、Session 调试、运维大屏、`cdk deploy` 环境变量陷阱 |
+| [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | 架构图、组件设计、认证模型、语音模式实现细节、**A2A 专家 Agent 的身份透传与 skill 强制**、**SubAgent Policy 与 Cognito 组授权（§9.5.1，含 Cedar 为何不可用的实测）**、**双 endpoint 模型通路与 Bedrock Mantle（§8.8）**、**场景编排（保存场景，不自动执行）**、**Agents 机队页**、AgentCore CLI 坑、运维大屏与测试数据设计、API 参考、MQTT 命令、技术选型 |
+| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | 管理员运维手册:部署闭环、身份接入、**品牌管理员(分级管理)**、权限管控(含授权复核与工具影响面)、**Gateway 内容护栏(Guardrail 策略)**、**售后与转人工(Amazon Connect)**、质量评估、提示词优化、Skill 审批流水线、**Agents 机队与逐个 Agent prompt**、**场景联动与保存场景**、Session 调试、运维大屏、`cdk deploy` 环境变量陷阱 |
 | [`docs/agent-design-principles-zh.md`](docs/agent-design-principles-zh.md) | **Agent 设计理念(中文)**:Harness 设计、Context 工程、Prompt 设计三章。每条都配本仓 file:line 与实测数字;与预期相反的结论会写明预期本身 |
 | [`docs/agent-design-principles.md`](docs/agent-design-principles.md) | 同上,英文版 |
 | [`scripts/sim/README.md`](scripts/sim/README.md) | 模拟用户脚本:persona 配置、覆盖范围、安全边界与已知坑位 |
@@ -844,7 +854,7 @@ service model rather than the docs, diff the deployed copy against the repo.
 | [npm](https://www.npmjs.com/) | >= 9.x | Package management | Ships with Node.js |
 | [Python 3](https://www.python.org/) | >= 3.12 | AgentCore setup script, agent code | [Installer](https://www.python.org/downloads/) or your system package manager |
 | [AWS CLI](https://aws.amazon.com/cli/) | >= 2.x | AWS credentials | [Official install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) |
-| [agentcore CLI](https://www.npmjs.com/package/@aws/agentcore) | >= 0.13.0 | Deploy AgentCore resources (Gateway / Runtime / Memory) | `npm install -g @aws/agentcore` · [Starter Toolkit docs](https://aws.github.io/bedrock-agentcore-starter-toolkit/api-reference/cli.html) |
+| [agentcore CLI](https://www.npmjs.com/package/@aws/agentcore) | >= 1.7.0 | Deploy AgentCore resources (Gateway / Runtime / Memory) | `npm install -g @aws/agentcore` · [Starter Toolkit docs](https://aws.github.io/bedrock-agentcore-starter-toolkit/api-reference/cli.html) |
 | [boto3](https://boto3.amazonaws.com/v1/documentation/api/latest/index.html) | >= 1.43.67 | AgentCore / Agent Registry API calls in setup script | Via the `pip install` in [Quick Start](#quick-start) below (`scripts/01-install-deps.sh` upgrades it automatically) |
 | AWS Account | — | With Bedrock AgentCore, Claude Sonnet 4.6 and Nova Sonic model access | See below |
 
@@ -877,8 +887,10 @@ The IAM user/role running `deploy.sh` needs permissions for (full list + minimal
 # 1. Configure AWS credentials
 aws configure
 
-# 2. Install the agentcore CLI (global npm package; deploy.sh checks for >= 0.13.0)
-npm install -g @aws/agentcore
+# 2. Install the agentcore CLI (global npm package; deploy.sh checks for >= 1.7.0; the scripts use the CLI 1.x command set, verified with 1.7.0)
+#    A deployment made with CLI 0.x: after upgrading the CLI and before the next deploy, run once
+#    ./venv/bin/python scripts/migrate-agentcore-projects.py (shows a plan; --apply runs `agentcore migrate`)
+npm install -g @aws/agentcore@latest
 agentcore --version
 
 # 3. Set up Python environment
@@ -910,7 +922,7 @@ An existing deployment moves off the old fixed password at its next `cdk deploy`
 | 3 | `03-cdk-bootstrap.sh` | `cdk bootstrap` (idempotent) |
 | 4 | `04-cdk-deploy.sh` | Deploy CDK stack: Cognito, IoT, Lambda, DynamoDB, KB, API Gateway, S3+CloudFront |
 | 5 | `05-fix-cognito.sh` | Enable self-signup + email verification |
-| 6 | `06-deploy-agentcore.sh` | Deploy AgentCore stack: Gateway, Targets, Runtime (with pre-rendered welcome audio), Memory; set the text, voice and bundles runtimes' inbound auth to CUSTOM_JWT (the user's own idToken) and **read it back**, failing the deploy if it did not stick; bind each per-user tool's `user_id` in Cedar; stop old sessions, as the admin, so the fresh code takes effect immediately |
+| 6 | `06-deploy-agentcore.sh` | Deploy AgentCore stack: Gateway, Targets, Runtime (with pre-rendered welcome audio), Memory; set the text, voice and bundles runtimes' inbound auth to CUSTOM_JWT (the user's own idToken, validated at the Runtime edge only: the container never receives it and exchanges tokens instead) and **read it back**, failing the deploy if it did not stick; bind each per-user tool's `user_id` in Cedar; stop old sessions, as the admin, so the fresh code takes effect immediately |
 | 7 | `07-seed-skills.sh` | Write `agent/skills/*/SKILL.md` into DynamoDB |
 
 > **Partial re-runs:** changed frontend only → rerun 2 + 4; changed agent code only → rerun 6; changed built-in skill files only → rerun 7.
@@ -927,7 +939,7 @@ An existing deployment moves off the old fixed password at its next `cdk deploy`
 4. **Voice mode**: browser prompts for mic access → you hear the pre-rendered welcome clip "欢迎使用智能家居设备助手" → start talking, Nova Sonic does bi-directional streaming
 5. Voice-mode commands like "打开风扇到中档" trigger actual MQTT device commands via the MCP gateway
 6. **Live browser preview** (right-side rail, collapsed by default — click a label to expand): ask the agent any live-web question ("what does example.com say right now?", "find top 3 wireless earbuds under $100 on Amazon", "summarize the Python Wikipedia page") without saying `browse_web` — the skill description auto-routes it to the tool. The right panel streams the real Chrome via DCV at 1280×800 (scrollbars appear when the panel is narrower); each step is screenshotted into the agent's `/mnt/workspace/<session>/browser/` which the Files tab can browse and download. After the tool returns, the AgentCore session stays alive for **15 minutes** — click **Take control** to drive the browser manually (fill captchas, click filters, etc.) without a new tool call. See [architecture §9.11](docs/architecture-and-design.md#911-browser-use--live-agent-web-automation).
-7. **Example prompt library**: an icon beside the input opens a right-hand drawer — **67 examples in 19 capability groups**, searchable in both languages, covering all 21 skills across the eight specialist agents (lighting moods, live scene sync, sunrise/sunset schedules, energy audit, advisory review, service forecasting, docs Q&A, concurrent delegation), with badges naming the specialists, tools and skills each group calls. Clicking one stages it in the input rather than sending it. The drawer opens at **any** point in a conversation; the welcome-screen chips remain but only show before the first message. The text comes from `shared/prompt-examples.json`, which the simulated-users script reads too — and a coverage test asserts every published skill is covered. See [architecture §9.20.1](docs/architecture-and-design.md#9201-the-shared-example-library).
+7. **Example prompt library**: an icon beside the input opens a right-hand drawer — **74 examples in 21 capability groups**, searchable in both languages, covering all 21 skills across the eight specialist agents (lighting moods, live scene sync, sunrise/sunset schedules, energy audit, advisory review, service forecasting, docs Q&A, concurrent delegation), with badges naming the specialists, tools and skills each group calls. Clicking one stages it in the input rather than sending it. The drawer opens at **any** point in a conversation; the welcome-screen chips remain but only show before the first message. The text comes from `shared/prompt-examples.json`, which the simulated-users script reads too — and a coverage test asserts every published skill is covered. See [architecture §9.20.1](docs/architecture-and-design.md#9201-the-shared-example-library).
 8. **Per-turn feedback**: 👍/👎 under every reply, with an optional reason after a 👎. Each vote carries that turn's delegation trace and lands in the `smarthome-feedback` table, driving the Overview **User satisfaction** card directly.
 
 ### Admin Console — Agent Harness Control Center
@@ -946,7 +958,7 @@ The side navigation groups 18 pages by agent lifecycle stage:
 | **Build** | **Models** | Set the global default LLM; override text and vision models per user (Kimi, Claude 4.5/4.6, DeepSeek, Qwen, Llama 4, OpenAI GPT, ...) |
 | Build | **Skills** | Edit/delete skills with full [Agent Skills spec](https://agentskills.io/specification) fields; manage skill directory files via S3 presigned URLs; global + per-user overrides. **New skills arrive only by importing an approved record from AWS Agent Registry** — the console no longer creates one locally, so registration and review stay in the Registry |
 | Build | **Prompt** | Edit the text / voice agent and sub-agent system prompts (platform default + brand persona + per-user addendum; a brand can be the scope); the runtime concatenates them, and an addendum never replaces the shipped prompt |
-| Build | **Tool Policy** | Configure per-user tool permissions (Cedar policies); built-in and gateway tools listed side-by-side with source badges; toggle ENFORCE / LOG_ONLY. Each gateway tool also names **who calls it** — revoking `control_device` stops chat commands, scheduled scenes and two specialists |
+| Build | **Tool Policy** | Configure per-user tool permissions (Cedar policies); built-in and gateway tools listed side-by-side with source badges; toggle ENFORCE / LOG_ONLY. Each gateway tool also names **who calls it** — revoking `control_device` stops chat commands and two specialists |
 | Build | **SubAgent Policy** | Grant A2A specialist agents per skill (`#/subAgentPolicy`): pick the scope (global default or one user; the brand layer is edited on the Brands page and the preview shows platform, brand and user), expand an agent, tick skills, save. Grants become Cognito groups / token claims and take effect after the user **signs in again**; an explicit empty list in a user scope takes a global grant away from that one user |
 | Build | **Brands** | Edit one brand's layer (`#/brands`, between platform and user): persona (text / voice prompt addendum), model, sub-agents allow / block / inherit, tools allow / block / inherit (Cedar `getTag("brand")`), platform skills disabled for the brand, entry environment, device catalog, request quota (gateway rate limits) and monthly token budget (quota and budget are read-only to a brand admin) |
 | Build | **Memories** | View each user's long-term memory (facts + preferences + episodes, from AgentCore Memory's four built-in strategies) |
@@ -956,7 +968,7 @@ The side navigation groups 18 pages by agent lifecycle stage:
 | Deploy | **Sessions** | Per-login runtime sessions (user / kind / session ID / last active / 7-day tokens, **labelled with the owning agent**); Stop with one click; **Remote Shell** streams shell commands inside the runtime container — admin-only SSH-style debug console |
 | **Assess** | **Agent Guardrails** | Links to AgentCore Evaluator + Bedrock Guardrails consoles. The content guardrails on the gateways (prompt-attack and secrets screening of KB, web search and A2A delegations) are applied by `scripts/apply-guardrails.py`, not from this page; see [architecture §9.5.2](docs/architecture-and-design.md#952-guardrails-in-agentcore-policy) |
 | Assess | **Support Tickets** | After-sales tickets (read-only): the sentiment of each description, the hand-off timeline and the Amazon Connect contact id. A brand admin sees their brand's tickets only. See [architecture §9.4.5](docs/architecture-and-design.md#945-after-sales-support-and-human-handoff-amazon-connect) |
-| Assess | **Scenarios** | Every user's automations: trigger, live cron + timezone, and whether the last run worked. **Reconcile Schedules** reconciles EventBridge Scheduler; **Scenes as Code** exports/imports them as JSON |
+| Assess | **Scenarios** | Every user's saved scenes: owner, trigger, device actions (a scene is a definition and is not run automatically); **Scenes as Code** exports/imports them as JSON |
 | Assess | **Observability** | Link to CloudWatch Gen-AI Observability |
 | Assess | **Evaluations** | Link to the AgentCore Evaluations console |
 | Assess | **Optimization** | AgentCore Optimization: recommendations, configuration bundles, target-based A/B tests, per-tenant entry environment. The target can be **any deployed agent** — the options come from the fleet, not a hardcoded list |
@@ -1011,9 +1023,10 @@ Skill ERP is a self-service skills site for **regular end users** (no `admin` gr
 
 **The point is not "more agents" — it is that identity is not lost at the hop:**
 
-- The orchestrator sends the **user's own idToken** in `Authorization` — no service token, no second header. Since 2026-08-15 the AgentCards point at the `smarthome-a2a-gw` gateway.
+- The browser's **idToken stops at the Runtime edge**: AgentCore Identity validates it and the container never receives it. The orchestrator exchanges its workload token for a 5-minute access token (audience `smarthome-a2a`) and calls the `smarthome-a2a-gw` gateway with it; the gateway target exchanges again through its own client, for the audience `smarthome-agents`. No m2m credential, no second header. Since 2026-08-15 the AgentCards point at the `smarthome-a2a-gw` gateway.
+- A sub-agent's door admits that token and nothing else: `allowedAudience` = `smarthome-agents`, `allowedClients` = the A2A gateway's exchange client, plus the `a2a-<card>` group. The idToken or access token a sign-in returns is refused there.
 - A grant is the signed `cognito:groups` claim in that token (Cognito groups `a2a-<agent>` / `a2a-<agent>.<skill>`): the sub-agent Runtime's authorizer refuses a caller with no group for that agent before the container is entered, and the container derives the skill subset from the same claim (`common/server.py` `skills_from_claims`) and refuses an empty one. The caller cannot widen its own grant — the old client-set `X-A2A-Allowed-Skills` header is gone.
-- The sub-agent **re-verifies the token independently** (JWKS signature, issuer, audience, expiry) before opening the Gateway with it — so **Cedar evaluates the real end user**. The sub-agent runtimes hold no device permissions of their own. The session id is not a credential and travels in the A2A message metadata.
+- The sub-agent **re-verifies the token independently** (JWKS signature, issuer, audience, expiry), then exchanges once more, for the audience `smarthome-tools`, to open the tools Gateway. The pre-token trigger (V2) writes `sub`, `cognito:groups` and `brand` again on every exchange, so **Cedar evaluates the real end user**. The sub-agent runtimes hold no device permissions of their own. The session id is not a credential and travels in the A2A message metadata.
 
 Other notes:
 
@@ -1023,36 +1036,40 @@ Other notes:
   cd a2a-agent-registry
   python deploy.py                       # all of them
   python deploy.py --agent light-effect  # one only
-  python smoke_test.py                   # positive probe per agent (8) + negative authorisation cases
+  cd ..
+  ./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE   # the A2A gateway, one exchanging target per sub-agent, the Cedar permit
+  ./venv/bin/python scripts/cutover-a2a-cards.py --to gateway       # publish the gateway URL on the AgentCards and re-approve them
+  python a2a-agent-registry/smoke_test.py   # positive probe per agent (8) + negative authorisation cases
   ```
+  Without the gateway, delegation **fails closed**: a sub-agent's door admits only the token the gateway exchanged for. `./venv/bin/python scripts/setup-obo.py` reports and changes nothing by default, and on a fresh install every line should read "already"; `--apply` converges an install that predates token exchange.
 - Grant access per skill (globally or per user) in **Admin Console → Build → SubAgent Policy**; the orchestrator picks it up once the user signs in again and gets a token carrying the new group. **An ungranted skill is never registered**, so the model cannot be talked into calling a tool it cannot see.
 - **Each specialist's prompt is editable** at Admin Console → Agents → detail page; saved, and in effect on the next request, with no container redeploy.
 - A delegated turn takes ~30s against ~15s direct — the A2A hop is non-streaming, so the orchestrator emits nothing until the specialist finishes. That is stated in the dashboard's TTFT hint rather than hidden.
 - Full deploy flow, test prompts, and step-by-step demo walkthrough: [`a2a-agent-registry/README.md`](a2a-agent-registry/README.md).
 
-### Scenes and scheduled automations
+### Saved scenes
 
-Say "every night at 11pm turn the lights off and set the fan to low" in the chatbot: the orchestrator delegates to the task-management specialist, which stores it as a **scene** (a trigger plus device actions), and EventBridge Scheduler runs it on time.
+Say "every night at 11pm turn the lights off and set the fan to low" in the chatbot: the orchestrator delegates to the task-management specialist, which stores it as a **scene** (a trigger plus device actions).
 
-Five trigger kinds:
+**A scene is a stored definition. Nothing runs it automatically.** The trigger is validated and saved, but no component acts at 23:00, at sunset or when a temperature is crossed, and the specialist says so when it saves a scene that has a trigger. A scene's actions run only when the user asks for it by name in a chat ("run sleep mode"): the specialist returns the scene's actions and the orchestrator calls `control_device` once per action as the signed-in user, through the same Gateway → Cedar → `iot-control` chain as a hand-typed command.
+
+Five trigger kinds can be saved:
 
 | Kind | Notes |
 |---|---|
-| **time** | 24-hour `HH:MM`, scheduled in **the owner's timezone** (set on Identity; unset means UTC, exactly as before) |
-| **solar** | sunrise or sunset computed from the owner's coordinates, with an offset ("30 minutes before sunset"). Recomputed nightly, because the sun moves every day |
+| **time** | 24-hour `HH:MM` |
+| **solar** | `sunrise` or `sunset`, with an offset ("30 minutes before sunset") |
 | **device state** | a device entering a state |
 | **sensor threshold** | temperature / humidity / PM2.5 / CO₂ — you must say above or below, because "above 26" and "below 26" build opposite scenes |
-| **manual** | never fires by itself; runs when the user names it ("run movie mode") |
+| **manual** | no trigger; runs when the user names it ("run movie mode") |
 
-A solar scene needs the owner's coordinates, and without them it is **refused with a message saying where to set them** — a guessed location turns the lights on at the wrong time, which is harder to notice than a refusal.
+A solar scene is saved like any other and **needs no location**: no component computes a sunrise or sunset time, so the trigger is only part of the stored definition.
 
-**Admin Console → Assess → Scenarios** shows every user's automations: the trigger, the live cron expression and its timezone, and whether the last run worked. A scene that fires at 07:30 has nobody watching, so that last column is the only way to tell "works" from "has never worked".
+**Admin Console → Assess → Scenarios** shows every user's scenes: the owner, the trigger and the number of device actions, with **Scenes as Code** to export and import them.
 
-> **Scheduled execution is not a way around governance.** The runner Lambda holds no IoT permission at all: it authenticates as the scene's owner and goes Gateway → Cedar → `iot-control`, the same authorisation chain a hand-typed command uses. So revoking a user's `control_device` in Tool Policy also stops their 07:30 automation.
->
-> The cost, stated plainly: acting as an absent user needs a credential. `GetWorkloadAccessTokenForUserId` was measured and its token is rejected by the Gateway with 401 (it is an opaque KMS-encrypted token, not a JWT with the right audience), so what gets stored is a **Cognito refresh token** — a 30-day user credential at rest in Secrets Manager, under a dedicated KMS key with rotation, one secret per user, readable only by the runner, never logged. A user with no stored token simply has no scheduled scenes execute.
+> **Why there is no scheduled execution.** An earlier version had a scenario runner Lambda that EventBridge Scheduler invoked on time and that called the Gateway as the scene's owner. Acting as an absent user needs a credential, and what it stored was the user's **Cognito refresh token**: a 30-day user credential at rest in Secrets Manager, plus a component able to act for a user who is not there. Those are the two things the rest of this architecture exists to avoid, so the runner, its schedules and the stored refresh tokens were removed (see `docs/architecture-and-design.md` §9.17).
 
-The device simulator carries three props for scenes to sync to: a **virtual clock** (up to 3600x — it accelerates the simulator's own time and sensor curve, and deliberately does **not** move the real AWS trigger time), **screen sync** (the TV backlight's four segments follow the four edges of a procedural picture), and **music sync** (a synthesised beat plus a bluetooth `idle → pairing → connected` state machine).
+The device simulator carries three props for scenes to sync to: a **virtual clock** (up to 3600x — it accelerates the simulator's own time and sensor curve), **screen sync** (the TV backlight's four segments follow the four edges of a procedural picture), and **music sync** (a synthesised beat plus a bluetooth `idle → pairing → connected` state machine).
 
 ### Music and video feasts, driven live
 
@@ -1077,7 +1094,7 @@ The cost of guessing is asymmetric: reading `pairing` as failure tells the user 
 
 ### Discovery: the example prompt library
 
-An icon beside the chatbot's input opens a right-hand drawer: **67 examples in 19 capability groups**, searchable in both languages, covering all **21** skills across the eight specialist agents, all 7 Gateway tools and all 9 built-in skills. Clicking one stages it in the input rather than sending it — a presenter needs a beat to say what the example is about to demonstrate. The drawer opens at any point in a conversation; the welcome-screen chips only show before the first message.
+An icon beside the chatbot's input opens a right-hand drawer: **74 examples in 21 capability groups**, searchable in both languages, covering all **21** skills across the eight specialist agents, all 7 Gateway tools and all 9 built-in skills. Clicking one stages it in the input rather than sending it — a presenter needs a beat to say what the example is about to demonstrate. The drawer opens at any point in a conversation; the welcome-screen chips only show before the first message.
 
 **Each group now carries badges naming what a prompt will actually call**: blue for A2A specialists, green for tools, grey for built-in skills. The data was already in the file and rendered nowhere, so a presenter had to know from memory which prompt hits which specialist — and that is exactly what nobody remembers during a demo.
 
@@ -1095,7 +1112,7 @@ The customer's product has a large developer audience, so four features exist fo
 
 **3. Structured output.** `{"responseFormat": "json"}` turns a device state into `{"deviceId": "bedroom-light-1", "power": false, "brightness": 80}` instead of a sentence about brightness. **Format changes, routing does not** — a JSON request still consults the specialist that covers it.
 
-**4. Scenes as code.** Admin Console → Scenarios → **Scenes as Code** exports a user's scenes as JSON and imports them back. Validation runs through **the same code the agent uses** (`scenarios.build_scenario`), so an imported scene cannot store an action the execution path would then refuse. Import stores but does not schedule — run Reconcile afterwards, since parsing a document should not start firing automations.
+**4. Scenes as code.** Admin Console → Scenarios → **Scenes as Code** exports a user's scenes as JSON and imports them back. Validation runs through **the same code the agent uses** (`scenarios.build_scenario`), so an imported scene cannot store an action the device catalog would refuse. An imported scene is stored as a definition and is not run automatically.
 
 **Also: per-turn feedback.** 👍/👎 under every reply, with an optional reason after a 👎. Each vote carries that turn's delegation trace into the `smarthome-feedback` table, so "which specialist draws the thumbs-down" is directly queryable. This card was **mock data** until 2026-08-11 for a simple reason: the chatbot had no feedback control at all — the only path was the `user-feedback` skill writing JSON files into the container, readable one at a time through Remote Shell and never aggregatable into a figure.
 
@@ -1352,8 +1369,8 @@ The teardown script only deletes resources tracked in `agentcore-state.json`.
 | Document | Covers |
 |----------|--------|
 | This README | Deployment, usage, local dev, cost estimation, troubleshooting |
-| [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | Architecture diagrams, component design, authentication model, voice-mode implementation details, **A2A identity forwarding and server-side skill enforcement**, **after-sales support and human handoff (Amazon Connect)**, **scene orchestration and scheduled execution**, **the Agents fleet page**, AgentCore CLI quirks, ops-dashboard and test-data design, API reference, MQTT schemas, technology choices |
-| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | Administrator runbook (Chinese): deploy loop, identity, **brand admins (tiered administration)**, permission management incl. grant verification and tool blast radius, **gateway content guardrails**, **after-sales support and the Amazon Connect hand-off**, quality evaluation, prompt optimization, skill approval pipeline, **the Agents fleet and per-agent prompts**, **scenes and scheduled automations**, session debugging, ops dashboard, the `cdk deploy` env-var trap |
+| [`docs/architecture-and-design.md`](docs/architecture-and-design.md) | Architecture diagrams, component design, authentication model, voice-mode implementation details, **A2A identity forwarding and server-side skill enforcement**, **after-sales support and human handoff (Amazon Connect)**, **scene orchestration (saved scenes, not run automatically)**, **the Agents fleet page**, AgentCore CLI quirks, ops-dashboard and test-data design, API reference, MQTT schemas, technology choices |
+| [`docs/admin_manual_管理员使用手册.md`](docs/admin_manual_管理员使用手册.md) | Administrator runbook (Chinese): deploy loop, identity, **brand admins (tiered administration)**, permission management incl. grant verification and tool blast radius, **gateway content guardrails**, **after-sales support and the Amazon Connect hand-off**, quality evaluation, prompt optimization, skill approval pipeline, **the Agents fleet and per-agent prompts**, **scenes and saved scenes**, session debugging, ops dashboard, the `cdk deploy` env-var trap |
 | [`docs/agent-design-principles.md`](docs/agent-design-principles.md) | **Agent design principles** — Harness design, context engineering, prompt design. Every entry cites the code (`file:line`) and the number or bug that produced it; where a measurement contradicted the expectation, the expectation is named |
 | [`scripts/sim/README.md`](scripts/sim/README.md) | Simulated-users script: persona configuration, coverage, safety boundary, known gotchas |
 

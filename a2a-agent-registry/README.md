@@ -15,7 +15,7 @@ a2a-agent-registry/
 ├── common/                         # 共享的 A2A server 代码
 │   ├── agents.py                   # agent 名单的唯一来源 (名字 / slug / Cognito 标识)
 │   ├── server.py                   # A2A server 组装 + 按请求重建 tools + skill 强制
-│   ├── user_identity.py            # 转发来的用户 idToken 验签 (JWKS / iss / aud / exp)
+│   ├── user_identity.py            # A2A 网关换出来的用户 access token 验签 (JWKS / iss / aud / exp)
 │   └── card.py                     # AgentCard 渲染
 ├── energy-optimization/            # system_prompt.md + card.json (纯 prompt 顾问, 无 tools)
 ├── home-security/                  # 同上
@@ -47,6 +47,12 @@ python deploy.py --agent energy-optimization
 
 # 跳过重型步骤 (比如仅刷新 Registry 记录, 不重新构建)
 python deploy.py --only registry,persist
+
+# 全新安装还需要 A2A 网关: 子 Agent 的门只认网关换出来的 token, 没有网关时委派是失败关闭的
+cd ..
+./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE   # 网关 + 每个子 Agent 一个做令牌交换的 target + Cedar 许可
+./venv/bin/python scripts/cutover-a2a-cards.py --to gateway       # 把网关 URL 发布到 AgentCard 并重新审批
+./venv/bin/python scripts/setup-obo.py                            # 只报告不改动; 全新安装应全部显示 already (--apply 用于收敛旧安装)
 ```
 
 脚本执行完后, 3 条 A2A 记录状态为 `PENDING_APPROVAL`。打开 AWS Console → Bedrock AgentCore → Registry 逐条审批。审批后它们会出现在 Admin Console 的 `Discover → Integration Registry → A2A Agents`。接着在 `Users → Manage Permissions` 里给某个用户勾选要授权的 skill 并保存 —— 文本 agent 在下一次调用时就会加载新的授权。
@@ -153,17 +159,17 @@ python demo_reset.py --agent energy-optimization
 
 ### Step 1 —— 部署一个 Runtime (暂不注册 Registry)
 
-通过 CodeBuild 构建并部署 Runtime (入站鉴权: 终端用户自己的 Cognito idToken, 按 `cognito:groups` 授权) + 把 REGISTRY_ID 补丁到 text agent。跳过 Registry 便于演示 Runtime 本身就能独立工作。
+通过 CodeBuild 构建并部署 Runtime (入站鉴权: A2A 网关代终端用户换出来的 access token —— `allowedAudience` = `smarthome-agents`, `allowedClients` = 网关的交换 client, 按 `cognito:groups` 授权; 用户自己的 idToken 会被拒) + 把 REGISTRY_ID 补丁到 text agent。跳过 Registry 便于演示 Runtime 本身就能独立工作。
 
 ```bash
 python deploy.py --agent energy-optimization --skip registry
 ```
 
-*验证:* `python smoke_test.py` —— 以 admin 用户的 idToken 直接访问 A2A endpoint, 不走 Registry (该用户需持有此 agent 的授权, 否则会被跳过)。应输出 `summary: {'energy-optimization': True}`。
+*验证:* `python smoke_test.py` —— 以 admin 用户登录, 由运维侧换发出 A2A 网关会交给子 Agent 的 token (`scripts/operator_exchange.py`, 需要对凭证提供方的 IAM 权限), 再直接访问 A2A endpoint, 不走 Registry (该用户需持有此 agent 的授权, 否则会被跳过)。用户自己的 idToken 不再被子 Agent 接受, 负向用例会验证这一点。应输出 `summary: {'energy-optimization': True}`。
 
 ### Step 2 —— 注册到 AWS Agent Registry
 
-用真实的 invocation URL + `endUserIdToken` 安全 scheme 渲染 AgentCard, 删除 `example.com` placeholder, 创建真实记录, 提交审批。
+用真实的 invocation URL + `exchangedUserAccessToken` 安全 scheme 渲染 AgentCard, 删除 `example.com` placeholder, 创建真实记录, 提交审批。
 
 ```bash
 python deploy.py --agent energy-optimization --only registry,persist

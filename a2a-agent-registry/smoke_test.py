@@ -2,8 +2,11 @@
 """Smoke test the deployed A2A sample agents.
 
 For each entry in ``deployed-state.json``:
-  1. Sign in as the admin user and take its idToken — the only credential an A2A
-     hop carries (the grant is its ``cognito:groups`` claim).
+  1. Sign in as the admin user and exchange its idToken, as an operator, for the
+     token the A2A gateway would hand this sub-agent (scripts/operator_exchange.py).
+     That derived token is the only credential a sub-agent accepts; the grant is
+     its ``cognito:groups`` claim. The idToken itself is refused, and one of the
+     negative cases below proves it.
   2. Open the Runtime invocation URL as the A2A endpoint.
   3. Fetch ``/.well-known/agent-card.json`` and print name + skills.
   4. Send one ``message/send`` with a known prompt; assert reply contains
@@ -97,10 +100,10 @@ from common.agents import AGENT_LONG_NAMES as AGENT_SHORT_TO_LONG  # noqa: E402
 def fetch_admin_tokens() -> tuple[str, str]:
     """Sign in as the admin user and return ``(idToken, accessToken)``.
 
-    The idToken stands in for the chatbot's: it is what the orchestrator forwards.
-    The access token is kept for a negative case — same pool, valid signature, but
-    not a user identity, so both the authorizer and the container must refuse it.
-    Returns ``("", "")`` if the credentials are not available.
+    Neither opens a sub-agent. The idToken is what `sub_agent_bearer` exchanges for
+    the token that does, and both are kept for negative cases: same pool, valid
+    signature, and the authorizer must refuse each (wrong audience, no exchange
+    client). Returns ``("", "")`` if the credentials are not available.
     """
     outputs_path = HERE.parent / "cdk-outputs.json"
     if not outputs_path.exists():
@@ -128,9 +131,27 @@ def fetch_admin_tokens() -> tuple[str, str]:
         return "", ""
 
 
-def fetch_user_id_token() -> str:
-    """The admin user's idToken, or "" — see `fetch_admin_tokens`."""
-    return fetch_admin_tokens()[0]
+def sub_agent_bearer(id_token: str) -> str:
+    """The token the A2A gateway would send a sub-agent for this user, or "".
+
+    Minted here the way the deployment mints it (idToken -> A2A-gateway token ->
+    sub-agents' token), with the operator's AWS credentials. A user who can only
+    sign in cannot do this, which is why a sub-agent can trust what arrives.
+    """
+    if not id_token:
+        return ""
+    sys.path.insert(0, str(HERE.parent / "scripts"))
+    import operator_exchange
+    try:
+        return operator_exchange.derived(id_token, "agents")
+    except Exception as exc:  # noqa: BLE001 - reason only; never a token
+        print(f"  note: could not exchange for a sub-agent token ({exc})")
+        return ""
+
+
+def fetch_user_bearer() -> str:
+    """The admin user's derived sub-agent token, or "" — see `sub_agent_bearer`."""
+    return sub_agent_bearer(fetch_admin_tokens()[0])
 
 
 def _token_groups(token: str) -> list:
@@ -250,9 +271,10 @@ async def smoke_one(entry: dict, user_token: str) -> bool:
     # the container exposes — AgentCore's edge passes that GET through.
     endpoint = invocation_url.rsplit("/invocations", 1)[0]
 
-    # The end user's own token is the ONLY credential now: the Runtime authorizer
-    # validates it and matches its `cognito:groups` claim against this agent's grant
-    # groups, and the server derives the skill set from the same claim.
+    # A token derived for the end user is the ONLY credential: the Runtime
+    # authorizer validates it (the sub-agents' audience, from the A2A gateway's
+    # exchange client) and matches its `cognito:groups` claim against this agent's
+    # grant groups, and the server derives the skill set from the same claim.
     headers = {"Authorization": f"Bearer {user_token}"}
     print(f"\n=== {agent_long} ===")
     print(f"  endpoint: {endpoint}")
@@ -374,13 +396,16 @@ async def expect_refusal(entry: dict, token: str, label: str) -> bool:
 async def main() -> int:
     state = json.loads(DEPLOYED_STATE.read_text())
 
-    # Every agent's Runtime authorizer admits only an end user's idToken whose
-    # `cognito:groups` holds a grant on it, so the smoke test presents one the way
-    # the orchestrator does. Sign in as the admin from cdk-outputs.json.
-    user_token, access_token = fetch_admin_tokens()
-    print(f"fetched user idToken ({len(user_token) if user_token else 0} chars)")
+    # Every agent's Runtime authorizer admits only the token the A2A gateway derives
+    # for an end user whose `cognito:groups` holds a grant on it, so the smoke test
+    # mints that token the way the deployment does. Sign in as the admin from
+    # cdk-outputs.json, then exchange.
+    id_token, access_token = fetch_admin_tokens()
+    user_token = sub_agent_bearer(id_token)
+    print(f"signed in: {'yes' if id_token else 'no'}; "
+          f"derived sub-agent token: {'yes' if user_token else 'no'}")
     if not user_token:
-        print("cannot smoke test without a user idToken — every agent would refuse")
+        print("cannot smoke test without a derived token — every agent would refuse")
         return 2
 
     # A positive probe against an agent this user holds no grant on is not a test:
@@ -411,14 +436,20 @@ async def main() -> int:
     if state["agents"]:
         probe = state["agents"][0]
 
-        # 1. A token from the right pool that is not a user identity. The admin's
-        #    ACCESS token is signed by the same issuer, but it has no `aud` (so the
-        #    authorizer's allowedAudience refuses it) and `token_use` is "access" (so
-        #    the container would refuse it too). If this passes, something other than
-        #    an end user's idToken can reach a specialist.
+        # 0. The user's own idToken, on an agent that user IS granted. This is the
+        #    front door: until 2026-12 it was the credential, and if it passes again
+        #    a signed-in user can call a specialist around the gateway, its Cedar
+        #    permit and its guardrail.
+        results["negative:own-idtoken-rejected"] = await expect_refusal(
+            probe, id_token, "the user's own idToken (sign-in token, not derived)")
+
+        # 1. The same user's own ACCESS token: right pool, right signature, even
+        #    `token_use` "access", but no audience and not minted by the gateway's
+        #    exchange client. If this passes, a token the browser holds reaches a
+        #    specialist.
         if access_token:
-            results["negative:non-id-token-rejected"] = await expect_refusal(
-                probe, access_token, "access token from the same pool (not an idToken)")
+            results["negative:own-access-token-rejected"] = await expect_refusal(
+                probe, access_token, "the user's own access token (not derived)")
         else:
             print("\n--- negative: access token — SKIPPED (sign-in returned none) ---")
 
@@ -428,7 +459,7 @@ async def main() -> int:
         # 2. A real, valid user token belonging to someone with NO grant on any
         #    agent. This is the case that matters most: a legitimate user must not
         #    reach a specialist they were not granted.
-        ungranted = fetch_ungranted_user_token()
+        ungranted = sub_agent_bearer(fetch_ungranted_user_token())
         if ungranted:
             results["negative:valid-user-without-a-grant"] = await expect_refusal(
                 probe, ungranted, "valid user token with no grant")

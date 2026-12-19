@@ -164,8 +164,34 @@ def target_endpoint(target_detail: dict) -> str:
              or {}).get("passthrough") or {}).get("endpoint", "")
 
 
+_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:"
+
+
+def exchange_target_credentials(provider_arn: str, audience: str) -> list[dict]:
+    """`credentialProviderConfigurations` of an A2A gateway target: token exchange.
+
+    The gateway exchanges the token the orchestrator presented (an access token
+    minted for the gateway's own audience) for one bound to the sub-agents'
+    audience, through its own client. The sub-agent therefore never receives a token
+    anyone else holds. The shape is the one `scripts/token_exchange.py` writes
+    (`a2a_target_credentials`), pinned by `tests/test_gateway_reconcile.py`, so a
+    target created here is indistinguishable from one setup-obo.py converged.
+    """
+    if not provider_arn or not audience:
+        raise ValueError("an A2A gateway target needs the gateway's credential "
+                         "provider ARN and the sub-agents' audience")
+    return [{"credentialProviderType": "OAUTH", "credentialProvider": {
+        "oauthCredentialProvider": {
+            "providerArn": provider_arn,
+            "scopes": ["openid"],
+            "grantType": "TOKEN_EXCHANGE",
+            "customParameters": {"subject_token_type": _TOKEN_TYPE + "access_token",
+                                 "audience": audience},
+        }}}]
+
+
 def list_targets(agentcore_control, gateway_id: str) -> list[dict]:
-    """`[{name, targetId, endpoint, runtimeId}]` for every target on a gateway.
+    """`[{name, targetId, endpoint, runtimeId, credentials}]` for every target on a gateway.
 
     One GetGatewayTarget per target, because ListGatewayTargets does not return the
     endpoint — and the endpoint is the only thing that identifies which agent a target
@@ -189,5 +215,6 @@ def list_targets(agentcore_control, gateway_id: str) -> list[dict]:
                 "status": tgt.get("status", ""),
                 "endpoint": endpoint,
                 "runtimeId": runtime_id_from_url(endpoint),
+                "credentials": full.get("credentialProviderConfigurations") or [],
             })
     return out

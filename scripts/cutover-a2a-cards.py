@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
-"""Point the A2A AgentCards at the gateway, or back at the runtimes.
+"""Publish each built-in A2A agent's current AgentCard, pointed at the A2A gateway.
 
     ./venv/bin/python scripts/cutover-a2a-cards.py --to gateway --dry-run
     ./venv/bin/python scripts/cutover-a2a-cards.py --to gateway
-    ./venv/bin/python scripts/cutover-a2a-cards.py --to runtime    # rollback
+    ./venv/bin/python scripts/cutover-a2a-cards.py --to gateway --agent task-management
 
 The orchestrator routes on `card.url` and nothing else (`tools/a2a.py` uses the URL
-it was GRANTED, never one a sub-agent reports about itself). So this one field is
-the whole cutover, and the whole rollback.
+it was GRANTED, never one a sub-agent reports about itself). So that one field is
+the whole cutover, and it is where this script started.
 
-Bidirectional on purpose, instead of an `A2A_ENDPOINT_OVERRIDE` in the orchestrator.
-The design sketched that env var as the fast way back, but it would add a permanent
-second routing path to the request-time code — maintained forever, for a rollback
-this script already does in about a minute. Two ways to decide an endpoint is one
-too many when one of them only exists for emergencies.
+It publishes the WHOLE card now, re-rendered from `a2a-agent-registry/<agent>/card.json`
+with the gateway URL (`common/card.render_card_for_registry`, the function deploy.py
+uses). A record is updated when any part of its card differs from that: the URL, a
+skill's description or examples, or the `securitySchemes` block, which changes for
+every agent whenever the credential does (it said `endUserIdToken` until token
+exchange became the only door). Editing only the URL in place kept everything else
+as it was last published, which is how ten records went on advertising a credential
+no door admitted.
+
+`--to runtime` was the rollback, and it is refused now. A sub-agent's door takes
+only the token the A2A gateway derives for it (scripts/token_exchange.py): a card
+pointing straight at a runtime would send the orchestrator's A2A-gateway token to a
+door that does not accept it, and every delegation would fail. Making a runtime
+directly callable again would mean reopening its door to tokens other than the
+gateway's, which is the thing that was removed. What this script still does is
+repair a record whose card drifted back to a runtime URL (deploy.py's registry
+step does that, see `--skip registry`).
 
 The outage window, stated plainly
 ---------------------------------
@@ -40,8 +52,11 @@ import boto3
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "shared"))
+# `common.card` renders the card; it imports nothing heavier than `common.a2a_groups`.
+sys.path.insert(0, str(REPO / "a2a-agent-registry"))
 
 import agent_registry as registry_ns  # noqa: E402
+from common.card import load_card_json, render_card_for_registry  # noqa: E402
 
 REGION = "us-west-2"
 GATEWAY_NAME = "smarthome-a2a-gw"
@@ -62,6 +77,25 @@ def gateway_url() -> str:
     sys.exit(f"gateway {GATEWAY_NAME} not found — run scripts/setup-a2a-gateway.py")
 
 
+def discovery_url() -> str:
+    """This deployment's issuer, which the card's security scheme names."""
+    outputs = json.loads((REPO / "cdk-outputs.json").read_text())
+    pool = next(iter(outputs.values()))["UserPoolId"]
+    return (f"https://cognito-idp.{REGION}.amazonaws.com/{pool}"
+            "/.well-known/openid-configuration")
+
+
+def rendered_card(agent: str, url: str, issuer: str) -> dict:
+    """The card this repository would publish for `agent` at `url`."""
+    card_json = load_card_json(str(REPO / "a2a-agent-registry" / agent / "card.json"))
+    return render_card_for_registry(card_json, runtime_url=url, discovery_url=issuer)
+
+
+def differing_fields(live: dict, wanted: dict) -> list[str]:
+    """Top-level card fields whose published value is not the rendered one."""
+    return sorted(k for k in set(live) | set(wanted) if live.get(k) != wanted.get(k))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -70,6 +104,11 @@ def main(argv=None) -> int:
     ap.add_argument("--agent", action="append", default=[],
                     help="limit to these agents (repeatable)")
     args = ap.parse_args(argv)
+    if args.to == "runtime":
+        sys.exit("--to runtime is no longer supported: a sub-agent's door accepts only "
+                 "the token the A2A gateway derives for it, so a card pointing at the "
+                 "runtime would have every delegation refused. See this script's "
+                 "docstring.")
 
     state = json.loads(DEPLOYED_STATE.read_text())
     agents = state.get("agents") or []
@@ -80,7 +119,8 @@ def main(argv=None) -> int:
 
     registry_id = json.loads((REPO / "agentcore-state.json").read_text())["registryId"]
     client = registry_ns.registry_client(REGION)
-    gw = gateway_url() if args.to == "gateway" else ""
+    gw = gateway_url()
+    issuer = discovery_url()
 
     # Records are looked up by CARD NAME, not by the recordId in deployed-state.json.
     # That file's ids go stale whenever a record is recreated — which is exactly what
@@ -104,7 +144,7 @@ def main(argv=None) -> int:
     changed, skipped, failed = [], [], []
     for entry in agents:
         agent = entry["agent"]
-        target = f"{gw}/{agent}" if args.to == "gateway" else entry["invocationUrl"]
+        target = f"{gw}/{agent}"
 
         record = None
         for name, r in live.items():
@@ -125,17 +165,21 @@ def main(argv=None) -> int:
             continue
 
         r, card, detail = record
-        if card.get("url") == target:
-            log(f"{agent}: already points at {args.to}")
+        wanted = rendered_card(agent, target, issuer)
+        differs = differing_fields(card, wanted)
+        if not differs:
+            log(f"{agent}: already current (gateway URL, card text, security scheme)")
             skipped.append(agent)
             continue
 
-        log(f"{agent}: {card.get('url', '')[:48]}… -> {target[:60]}")
+        log(f"{agent}: {r.get('status')}, differs in {differs}"
+            + (f"; url {card.get('url', '')[:48]}… -> {target[:60]}"
+               if "url" in differs else ""))
         if args.dry_run:
             changed.append(agent)
             continue
 
-        card["url"] = target
+        card = wanted
         try:
             # `as_update_descriptors`, not a hand-rolled `{"optionalValue": ...}`.
             # Update wraps EVERY level — the union, each descriptor AND each field —
@@ -144,10 +188,13 @@ def main(argv=None) -> int:
             client.update_registry_record(
                 registryId=registry_id, recordId=r["recordId"],
                 descriptors=registry_ns.as_update_descriptors(
-                    registry_ns.agent_record_descriptors(card)))
+                    registry_ns.agent_record_descriptors(card)),
+                # The record's own description, which the console lists; update
+                # leaves it stale unless it is passed.
+                description={"optionalValue": card.get("description", "")})
             status = registry_ns.approve_record(
                 client, registry_id, r["recordId"],
-                reason=f"A2A endpoint repointed to the {args.to}")
+                reason="AgentCard republished: " + ", ".join(differs))
             log(f"{agent}: {status}")
             changed.append(agent)
         except Exception as exc:  # noqa: BLE001

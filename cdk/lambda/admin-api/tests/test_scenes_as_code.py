@@ -285,17 +285,17 @@ def test_a_put_failure_is_reported_per_scene(index, monkeypatch):
 
 
 def test_import_does_not_create_schedules_and_says_so(index, monkeypatch):
-    """Parsing a document must not start firing automations.
-
-    Reconciling is a separate, explicit action — so the response says the scenes
-    are stored but not scheduled, rather than leaving the operator to wonder why
-    nothing fired.
+    """Parsing a document must not start firing automations, and nothing else
+    does either: scenes are no longer run on a schedule. The response says so,
+    rather than leaving the operator to wonder why an imported "every day at
+    23:00" never fired, and it must not point at the Reconcile action that used
+    to create the schedules.
     """
     monkeypatch.setattr(index, "_scenarios_table", lambda: _FakeTable())
     out = _body(index.import_scenarios(
         _event(body={"userId": "u@e.com", "scenes": [VALID_SCENE]})))
-    assert "not scheduled" in out["note"]
-    assert "Reconcile" in out["note"] or "sync-schedules" in out["note"]
+    assert "Nothing runs them on a schedule" in out["note"]
+    assert "Reconcile" not in out["note"] and "sync-schedules" not in out["note"]
 
 
 # ---------------------------------------------------------------------------
@@ -325,8 +325,9 @@ def test_export_then_import_preserves_the_scene(index, monkeypatch):
     assert stored["deviceActions"][0]["deviceId"] == "living-strip-1"
     assert stored["deviceActions"][0]["command"]["brightness"] == 20
     # Re-homed to the importing user, not the exporting one.
-    # Written under the SUB, because that is the key the scenario runner reads. An
-    # import keyed by email would show on the page and never fire.
+    # Written under the SUB, because that is the key the task-management agent
+    # reads. An import keyed by email would show on the page and be invisible to
+    # its owner.
     assert stored["userId"] == "sub-other@e.com"
 
 
@@ -337,8 +338,8 @@ def test_export_then_import_preserves_the_scene(index, monkeypatch):
 # touches — settings, prompts, A2A grants — is keyed by EMAIL, and the Scenarios
 # page passes whichever it has. Getting this wrong is silent in both directions:
 # an export returns nothing for a user who plainly has scenes, and an import
-# stores rows the scenario runner never reads, so the scene shows on the page and
-# never fires.
+# stores rows the task-management agent never reads, so the scene shows on the
+# page and its owner cannot find or run it.
 # ---------------------------------------------------------------------------
 
 def test_export_falls_back_to_the_sub_when_the_email_has_no_rows(index, monkeypatch):

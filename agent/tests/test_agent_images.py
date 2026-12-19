@@ -9,7 +9,7 @@ import base64
 import hashlib
 import importlib.util
 import os
-from unittest.mock import patch, MagicMock
+from unittest.mock import ANY, patch, MagicMock
 
 import pytest
 
@@ -252,7 +252,11 @@ def test_no_images_still_routes_to_kimi(agent_mod):
         # token's brand claim.
         user_key="sub-test",
         brand="aws-a",
+        # The caller itself, which supplies a current token per gateway call when
+        # identity came from a token exchange. Here it came from an idToken.
+        tokens=ANY,
     )
+    assert minvoke.call_args.kwargs["tokens"].exchanger is None
     assert out == {"response": "OK", "status": "success"}
 
 

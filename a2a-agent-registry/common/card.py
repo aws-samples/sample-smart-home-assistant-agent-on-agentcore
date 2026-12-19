@@ -6,17 +6,18 @@ published to AWS Agent Registry (``render_card_for_registry``) and the one serve
 
 What the card says about authentication
 ---------------------------------------
-Both used to declare an OAuth2 ``client_credentials`` scheme pointing at Cognito's
-token endpoint, filled from ``A2A_TOKEN_URL`` / ``EXPECTED_SCOPE``. That mechanism was
-RETIRED: the credential is now the END USER's own id token, and authorization is the
-``cognito:groups`` claim on it, checked by the Runtime authorizer. Nothing enforced the
-m2m scheme any more, so the declaration survived purely as a claim about ourselves
-that was no longer true.
+The declaration has been wrong twice, each time by outliving the mechanism it
+described. First an OAuth2 ``client_credentials`` scheme pointing at Cognito's token
+endpoint, long after the m2m credential was retired. Then ``endUserIdToken``, the END
+USER's own id token, after token exchange replaced that too: what a sub-agent admits
+now is an ACCESS token the deployment obtained on the user's behalf (RFC 8693), and
+the token a sign-in returns is refused at every door. Authorization is still the
+``cognito:groups`` claim on the token, checked by the Runtime authorizer.
 
 That matters because ``securitySchemes`` is a PROTOCOL field: a caller reads it to
-decide what to send. Our own orchestrator never reads it (it sends the user's bearer
-token unconditionally), which is exactly why the stale declaration cost nothing here
-and would have cost a third party their first day.
+decide what to send. Our own orchestrator never reads it (it exchanges and sends
+unconditionally), which is exactly why a stale declaration costs nothing here and
+would cost a third party their first day.
 
 ``card_security`` is the truthful replacement and it mirrors the platform manifest's
 published ``card.securitySchemes`` template, so an agent team can copy that template
@@ -39,7 +40,7 @@ A2A_PROTOCOL_VERSION = "0.3.0"
 
 # Mirrors `shared/a2a_manifest.SECURITY_SCHEME_NAME`. Not imported from there: that
 # module lives in the platform's deployment unit and never ships to a sub-agent.
-SECURITY_SCHEME_NAME = "endUserIdToken"
+SECURITY_SCHEME_NAME = "exchangedUserAccessToken"
 
 
 def load_card_json(path: str) -> dict[str, Any]:
@@ -51,7 +52,7 @@ def discovery_url_from_env() -> str:
     """This deployment's OIDC discovery URL, from the env the container already has.
 
     ``COGNITO_REGION`` and ``COGNITO_USER_POOL_ID`` are already required for verifying
-    the forwarded user token, so declaring the issuer costs no new variable. Returns
+    the exchanged user token, so declaring the issuer costs no new variable. Returns
     "" when either is absent, which a caller reports rather than papering over — a
     card that names the WRONG issuer is worse than one that names none.
     """
@@ -82,12 +83,16 @@ def card_security(*, discovery_url: str, door_group: str) -> tuple[dict, list]:
             "type": "openIdConnect",
             "openIdConnectUrl": discovery_url,
             "description": (
-                "Send the END USER's own OIDC id token as "
-                "`Authorization: Bearer <token>`. There is no machine-to-machine "
-                "credential and no second header. Authorization is the "
-                "`cognito:groups` claim on that same token: the caller must hold "
-                f"`{door_group}`, which a platform administrator grants. A token from "
-                "any other issuer is refused before your container is reached."),
+                "Send, as `Authorization: Bearer <token>`, an OAuth 2.0 access token "
+                "this deployment issued ON BEHALF OF the end user by token exchange "
+                "(RFC 8693). It names that user in `sub` and carries the user's "
+                "`cognito:groups` claim. Authorization is that claim: the user "
+                f"must hold `{door_group}`, which a platform administrator grants. "
+                "The token a sign-in returns (the user's own id token or access "
+                "token) is refused, and so is a token from any other issuer or for "
+                "any other audience. Only this deployment's orchestrator and A2A "
+                "gateway can obtain such a token; there is no machine-to-machine "
+                "credential and no second header."),
         }},
         [{SECURITY_SCHEME_NAME: []}],
     )

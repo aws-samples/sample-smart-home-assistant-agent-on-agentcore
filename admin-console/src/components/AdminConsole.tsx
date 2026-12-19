@@ -67,7 +67,6 @@ import {
   applyRecommendation,
   listAgentFleet,
   listScenarios,
-  syncScenarioSchedules,
   exportScenes,
   importScenes,
   ScenarioRow,
@@ -99,7 +98,6 @@ import {
 } from '../api/adminApi';
 import Link from '@cloudscape-design/components/link';
 import Alert from '@cloudscape-design/components/alert';
-import Autosuggest from '@cloudscape-design/components/autosuggest';
 import Badge from '@cloudscape-design/components/badge';
 import CloudscapeBox from '@cloudscape-design/components/box';
 import Button from '@cloudscape-design/components/button';
@@ -210,40 +208,6 @@ interface ActorRow {
 // shipped a model, and it could not express which endpoint served an entry — which
 // stopped being a cosmetic gap once the default model became one that Converse
 // cannot reach at all. See docs/architecture-and-design.md section 8.8.
-
-/** Where a user is. Stored on their `__settings__` row. */
-interface UserPlace {
-  timezone: string;
-  latitude: number | null;
-  longitude: number | null;
-}
-
-/** The same thing mid-edit. Coordinates are strings so a half-typed "-12." is a
- *  state the input can hold; they are parsed on save. */
-interface PlaceDraft {
-  timezone: string;
-  latitude: string;
-  longitude: string;
-}
-
-const EMPTY_PLACE_DRAFT: PlaceDraft = { timezone: '', latitude: '', longitude: '' };
-
-/** A short list of IANA zones, not all 599 of them. These cover the demo's
- *  users; the field also accepts anything typed, and the API validates against
- *  the real tz database, so the list is a convenience rather than a whitelist. */
-const COMMON_TIMEZONES = [
-  'Asia/Shanghai',
-  'Asia/Tokyo',
-  'Asia/Singapore',
-  'Asia/Kolkata',
-  'Europe/London',
-  'Europe/Berlin',
-  'America/New_York',
-  'America/Chicago',
-  'America/Los_Angeles',
-  'Australia/Sydney',
-  'UTC',
-] as const;
 
 interface MetadataEntry {
   key: string;
@@ -686,7 +650,7 @@ const ModelsTab: React.FC<ModelsTabProps> = ({ error, success, clearMessages, se
 };
 
 // ---------------------------------------------------------------------------
-// Scenarios Tab — every saved automation, across users
+// Scenarios Tab — every saved scene, across users
 // ---------------------------------------------------------------------------
 interface ScenariosTabProps {
   error: string;
@@ -698,12 +662,12 @@ interface ScenariosTabProps {
 
 /**
  * Read-only, on purpose. A scene is created by an agent at the user's request, so
- * an operator's questions here are "what exists" and "did it run" — not "let me
- * author one". The one write is Reconcile, which is idempotent and self-healing.
+ * an operator's question here is "what exists", not "let me author one".
  *
- * `lastRunAt` / `lastRunOk` are the point of the page. A scene that fires at 07:30
- * has no one watching it, so the run record is the only way to distinguish "works"
- * from "has never worked".
+ * There is no schedule or last-run column. A saved scene is a definition: nothing
+ * runs it on its trigger (the scheduled runner was removed, because acting for an
+ * absent user meant keeping their refresh token at rest). Showing a cron or a
+ * "last run" would tell an operator that these fire.
  */
 const ScenariosTab: React.FC<ScenariosTabProps> = ({
   error, success, clearMessages, setError, setSuccess,
@@ -711,7 +675,6 @@ const ScenariosTab: React.FC<ScenariosTabProps> = ({
   const resizable = useResizableTables();
   const [rows, setRows] = useState<ScenarioRow[]>([]);
   const [loading, setLoading] = useState(false);
-  const [syncing, setSyncing] = useState(false);
   // Scenes as code (spec 5 S6). The one authoring path on this otherwise
   // read-only page, and it is deliberately a paste box rather than a form: the
   // audience is a developer who already has the JSON, and a form would be a
@@ -736,38 +699,9 @@ const ScenariosTab: React.FC<ScenariosTabProps> = ({
 
   useEffect(() => { load(); }, [load]);
 
-  const handleSync = async () => {
-    clearMessages();
-    setSyncing(true);
-    try {
-      const out = await syncScenarioSchedules();
-      const counts = [
-        `${(out.created || []).length} created`,
-        `${(out.updated || []).length} updated`,
-        `${(out.deleted || []).length} removed`,
-      ].join(', ');
-      if (out.failed && out.failed.length > 0) {
-        // Surfaced as a warning rather than swallowed: a scene that cannot be
-        // scheduled will not fire, and the reason (usually a sunrise trigger with
-        // no coordinates for the owner) is actionable.
-        setError(
-          `${t('scenarios.syncPartial')} ${counts}. ` +
-          out.failed.map((f) => `${f.name}: ${f.error}`).join('; ')
-        );
-      } else {
-        setSuccess(`${t('scenarios.syncDone')} ${counts}.`);
-      }
-      await load();
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
   // The owner of the selected row, or the first row's owner. Prefilled rather than
   // demanded: scenes are per-user, and typing a Cognito sub by hand is exactly the
-  // step where an operator exports the wrong person's automations.
+  // step where an operator exports the wrong person's scenes.
   const defaultCodeUser = () => selected[0]?.userId || rows[0]?.userId || '';
 
   const openCode = () => {
@@ -837,18 +771,6 @@ const ScenariosTab: React.FC<ScenariosTabProps> = ({
     }
   };
 
-  const runIndicator = (row: ScenarioRow) => {
-    if (!row.lastRunAt) {
-      return <StatusIndicator type="pending">{t('scenarios.neverRun')}</StatusIndicator>;
-    }
-    const when = new Date(row.lastRunAt).toLocaleString();
-    return row.lastRunOk === false ? (
-      <StatusIndicator type="error">{when}</StatusIndicator>
-    ) : (
-      <StatusIndicator type="success">{when}</StatusIndicator>
-    );
-  };
-
   return (
     <SpaceBetween size="l">
       {error && <Alert type="error" dismissible onDismiss={() => setError('')}>{error}</Alert>}
@@ -864,9 +786,6 @@ const ScenariosTab: React.FC<ScenariosTabProps> = ({
               <SpaceBetween direction="horizontal" size="xs">
                 <Button iconName="refresh" onClick={load}>{t('overview.refresh')}</Button>
                 <Button onClick={openCode}>{t('scenarios.asCode')}</Button>
-                <Button variant="primary" loading={syncing} onClick={handleSync}>
-                  {t('scenarios.reconcile')}
-                </Button>
               </SpaceBetween>
             }
           >
@@ -904,16 +823,6 @@ const ScenariosTab: React.FC<ScenariosTabProps> = ({
             ),
           },
           {
-            // The cron AND its timezone. A bare "cron(0 15 ...)" is unreadable:
-            // 15:00 UTC is 23:00 in Shanghai and 07:00 in Los Angeles, and the
-            // zone is what tells them apart.
-            id: 'schedule', width: W_DATE,
-            header: t('scenarios.colSchedule'),
-            cell: (row) => (row.scheduled
-              ? <span><code>{row.cron}</code> {row.timezone ? `(${row.timezone})` : ''}</span>
-              : <span style={{ opacity: 0.6 }}>{t('scenarios.noSchedule')}</span>),
-          },
-          {
             id: 'actions', width: W_DATE,
             header: t('scenarios.colActions'),
             cell: (row) => row.actionCount,
@@ -924,19 +833,6 @@ const ScenariosTab: React.FC<ScenariosTabProps> = ({
             cell: (row) => (row.isActive
               ? <StatusIndicator type="success">{t('scenarios.active')}</StatusIndicator>
               : <StatusIndicator type="stopped">{t('scenarios.inactive')}</StatusIndicator>),
-          },
-          {
-            id: 'lastRun', width: W_DATE,
-            header: t('scenarios.colLastRun'),
-            minWidth: 200,
-            cell: (row) => (
-              <SpaceBetween size="xxs">
-                {runIndicator(row)}
-                {row.lastRunDetail ? (
-                  <span style={{ fontSize: '0.85em', opacity: 0.75 }}>{row.lastRunDetail}</span>
-                ) : null}
-              </SpaceBetween>
-            ),
           },
           { id: 'source', header: t('scenarios.colSource'), cell: (row) => row.source || '-' },
         ])}
@@ -2663,14 +2559,6 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
   // What the tables list. The server already narrows a brand admin's listing to
   // their brands' users; narrowing here too keeps an older backend from showing more.
   const visibleUsers = useMemo(() => roleUsersOf(role, cognitoUsers), [role, cognitoUsers]);
-  // Where each user is, keyed by Cognito sub. Timezone decides when a
-  // time-triggered scene actually fires; the coordinates are what make a
-  // sunrise/sunset trigger computable. Edited in a modal off the Identity table
-  // rather than inline, because the three fields are only valid together.
-  const [userPlaces, setUserPlaces] = useState<Record<string, UserPlace>>({});
-  const [placeUser, setPlaceUser] = useState<CognitoUserInfo | null>(null);
-  const [placeDraft, setPlaceDraft] = useState<PlaceDraft>(EMPTY_PLACE_DRAFT);
-  const [savingPlace, setSavingPlace] = useState(false);
   const [gatewayTools, setGatewayTools] = useState<GatewayTool[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
   // Tool Policy: the scope whose grants are open in the editor (`__global__` or a
@@ -2869,77 +2757,12 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
       ]);
       setCognitoUsers(users);
       setGatewayTools(tools);
-      // Location settings, keyed by sub for the table and read and written by sub
-      // too (the row key; an email may name users of two brands). Fetched per user rather
-      // than in one call because /settings is per-user; the list is small and a
-      // failure on one row must not blank the others.
-      const places: Record<string, UserPlace> = {};
-      await Promise.all(users.map(async (u) => {
-        try {
-          const s = await getSettings(u.sub);
-          places[u.sub] = {
-            timezone: s.timezone || '',
-            latitude: s.latitude ?? null,
-            longitude: s.longitude ?? null,
-          };
-        } catch {
-          places[u.sub] = { timezone: '', latitude: null, longitude: null };
-        }
-      }));
-      setUserPlaces(places);
     } catch (err: any) {
       setError(err.message);
     } finally {
       setUsersLoading(false);
     }
   }, []);
-
-  const openPlaceEditor = (user: CognitoUserInfo) => {
-    clearMessages();
-    const place = userPlaces[user.sub] || { timezone: '', latitude: null, longitude: null };
-    setPlaceDraft({
-      timezone: place.timezone,
-      latitude: place.latitude === null ? '' : String(place.latitude),
-      longitude: place.longitude === null ? '' : String(place.longitude),
-    });
-    setPlaceUser(user);
-  };
-
-  const handleSavePlace = async () => {
-    if (!placeUser) return;
-    const lat = placeDraft.latitude.trim();
-    const lon = placeDraft.longitude.trim();
-    // Checked here as well as server-side so the admin sees it next to the field
-    // they typed in rather than as an API error banner. The server check is the
-    // authoritative one.
-    if ((lat === '') !== (lon === '')) {
-      setError(t('identity.placeBothCoords'));
-      return;
-    }
-    clearMessages();
-    setSavingPlace(true);
-    try {
-      await updateSettings(placeUser.sub, {
-        timezone: placeDraft.timezone.trim(),
-        latitude: lat === '' ? null : Number(lat),
-        longitude: lon === '' ? null : Number(lon),
-      });
-      setUserPlaces((prev) => ({
-        ...prev,
-        [placeUser.sub]: {
-          timezone: placeDraft.timezone.trim(),
-          latitude: lat === '' ? null : Number(lat),
-          longitude: lon === '' ? null : Number(lon),
-        },
-      }));
-      setSuccess(t('identity.placeSaved').replace('{user}', placeUser.email || placeUser.username || ''));
-      setPlaceUser(null);
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setSavingPlace(false);
-    }
-  };
 
   const handleSaveSettings = async () => {
     clearMessages();
@@ -3552,30 +3375,6 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
               cell: (u) => <span title={u.sub}>{u.sub.length > 28 ? u.sub.slice(0, 28) + '...' : u.sub}</span>,
             },
             {
-              // Timezone and coordinates. Read-only here with an Edit button —
-              // "UTC" shown for an unset zone is the truth, not a placeholder:
-              // that is the zone their scenes are actually scheduled in.
-              id: 'place', width: W_XWIDE,
-              header: t('identity.colPlace'),
-              minWidth: 200,
-              cell: (u) => {
-                const place = userPlaces[u.sub];
-                const zone = place?.timezone || 'UTC';
-                const coords = place && place.latitude !== null && place.longitude !== null
-                  ? `${place.latitude.toFixed(2)}, ${place.longitude.toFixed(2)}`
-                  : t('identity.placeNoCoords');
-                return (
-                  <SpaceBetween direction="horizontal" size="xs">
-                    <span>{zone}</span>
-                    <span style={{ opacity: 0.7 }}>({coords})</span>
-                    <Button variant="inline-link" onClick={() => openPlaceEditor(u)}>
-                      {t('identity.placeEdit')}
-                    </Button>
-                  </SpaceBetween>
-                );
-              },
-            },
-            {
               // Promote/demote/delete moved here from Overview (spec 2026-07-29):
               // user management now lives entirely under Build > Identity.
               id: 'actions',
@@ -3638,59 +3437,6 @@ const AdminConsole: React.FC<AdminConsoleProps> = ({ activeTab, setActiveTab, th
           <CloudscapeBox variant="p">
             {t('overview.deleteConfirmBody').replace('{email}', deleteUserTarget?.email || deleteUserTarget?.username || '')}
           </CloudscapeBox>
-        </Modal>
-        <Modal
-          visible={!!placeUser}
-          onDismiss={() => setPlaceUser(null)}
-          header={t('identity.placeTitle').replace('{user}', placeUser?.email || placeUser?.username || '')}
-          footer={
-            <CloudscapeBox float="right">
-              <SpaceBetween direction="horizontal" size="xs">
-                <Button variant="link" onClick={() => setPlaceUser(null)}>
-                  {t('overview.cancel')}
-                </Button>
-                <Button variant="primary" loading={savingPlace} onClick={handleSavePlace}>
-                  {t('models.save')}
-                </Button>
-              </SpaceBetween>
-            </CloudscapeBox>
-          }
-        >
-          <SpaceBetween size="m">
-            <FormField
-              label={t('identity.placeTimezone')}
-              description={t('identity.placeTimezoneHint')}
-            >
-              <Autosuggest
-                value={placeDraft.timezone}
-                onChange={({ detail }) => setPlaceDraft((p) => ({ ...p, timezone: detail.value }))}
-                options={COMMON_TIMEZONES.map((tz) => ({ value: tz }))}
-                enteredTextLabel={(v) => v}
-                placeholder="UTC"
-              />
-            </FormField>
-            <FormField
-              label={t('identity.placeCoords')}
-              description={t('identity.placeCoordsHint')}
-            >
-              <SpaceBetween direction="horizontal" size="xs">
-                <Input
-                  value={placeDraft.latitude}
-                  onChange={({ detail }) => setPlaceDraft((p) => ({ ...p, latitude: detail.value }))}
-                  placeholder={t('identity.placeLatitude')}
-                  type="number"
-                  inputMode="decimal"
-                />
-                <Input
-                  value={placeDraft.longitude}
-                  onChange={({ detail }) => setPlaceDraft((p) => ({ ...p, longitude: detail.value }))}
-                  placeholder={t('identity.placeLongitude')}
-                  type="number"
-                  inputMode="decimal"
-                />
-              </SpaceBetween>
-            </FormField>
-          </SpaceBetween>
         </Modal>
         <Modal
           visible={!!brandAdminTarget}

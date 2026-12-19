@@ -49,9 +49,17 @@ def idx():
     return index
 
 
+PROVIDER_ARN = ("arn:aws:bedrock-agentcore:us-west-2:123:token-vault/default/"
+                "oauth2credentialprovider/smarthome-obo-a2a-gateway")
+PROVIDER = {"credentialProviderArn": PROVIDER_ARN, "oauth2ProviderConfigOutput": {
+    "customOauth2ProviderConfig": {"clientId": "gw-exchange-client"}}}
+
+
 def _run(idx, records, targets, *, apply=False):
     """Drive the reconcile with stubbed Registry records and gateway targets."""
     control = MagicMock()
+    control.get_oauth2_credential_provider.return_value = PROVIDER
+    idx._a2a_exchange_cache.clear()
     control.get_paginator.return_value.paginate.return_value = [
         {"items": [{"name": t["name"], "targetId": t["targetId"]} for t in targets]}]
     detail = {t["targetId"]: {"targetConfiguration": {"http": {"passthrough": {
@@ -138,10 +146,10 @@ def test_an_unfronted_agent_is_reported_then_created(idx):
     assert kwargs["name"] == "third-party-agent"
     assert kwargs["targetConfiguration"]["http"]["passthrough"] == {
         "endpoint": _direct("sha2atp-zzz"), "protocolType": "A2A"}
-    # JWT_PASSTHROUGH or the container sees the GATEWAY's identity instead of the
-    # user's, and per-user authorization silently stops existing.
-    assert kwargs["credentialProviderConfigurations"] == [
-        {"credentialProviderType": "JWT_PASSTHROUGH"}]
+    # Token exchange, never GATEWAY_IAM_ROLE (the container would see the GATEWAY's
+    # identity instead of the user's) and never JWT_PASSTHROUGH (it would forward the
+    # orchestrator's token, which no sub-agent admits).
+    assert kwargs["credentialProviderConfigurations"] == EXCHANGE_CREDENTIALS
 
 
 def test_a_non_grantable_record_is_not_fronted(idx):
@@ -242,3 +250,134 @@ def test_a_lookup_failure_degrades_to_empty_rather_than_raising(idx):
     control.get_paginator.side_effect = RuntimeError("AccessDenied")
     with patch.object(idx, "agentcore_control", control):
         assert idx._a2a_gateway_url([]) == ""
+
+
+# ---------------------------------------------------------------------------
+# Token exchange: a new target exchanges, whatever its siblings are doing
+# ---------------------------------------------------------------------------
+
+EXCHANGE_CREDENTIALS = [{"credentialProviderType": "OAUTH", "credentialProvider": {
+    "oauthCredentialProvider": {
+        "providerArn": PROVIDER_ARN, "scopes": ["openid"], "grantType": "TOKEN_EXCHANGE",
+        "customParameters": {
+            "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "audience": "smarthome-agents"}}}}]
+
+
+def _run_with_credentials(idx, records, targets, credentials, *, apply=True,
+                          provider=PROVIDER):
+    """Like `_run`, with the EXISTING targets carrying `credentials`."""
+    control = MagicMock()
+    control.get_paginator.return_value.paginate.return_value = [
+        {"items": [{"name": t["name"], "targetId": t["targetId"]} for t in targets]}]
+    detail = {t["targetId"]: {
+        "targetConfiguration": {"http": {"passthrough": {
+            "endpoint": t["endpoint"], "protocolType": "A2A"}}},
+        "credentialProviderConfigurations": credentials} for t in targets}
+    control.get_gateway_target.side_effect = \
+        lambda gatewayIdentifier, targetId: detail[targetId]
+    if isinstance(provider, Exception):
+        control.get_oauth2_credential_provider.side_effect = provider
+    else:
+        control.get_oauth2_credential_provider.return_value = provider
+    control.create_gateway_target.return_value = {"targetId": "NEW"}
+    idx._a2a_exchange_cache.clear()
+    event = {"queryStringParameters": {"apply": "true"} if apply else {}}
+    with patch.object(idx, "_fetch_a2a_records", return_value=records), \
+            patch.object(idx, "agentcore_control", control), \
+            patch.object(idx, "_a2a_gateway_url", return_value=GW_HOST), \
+            patch.object(idx, "_grantability",
+                         return_value={r["recordId"]: (True, "ok") for r in records}):
+        result = idx.reconcile_a2a_gateway_targets(event)
+        exchange = idx._a2a_exchange()
+    idx._a2a_exchange_cache.clear()
+    return json.loads(result["body"]), control, exchange
+
+
+def _one_fronted_one_new():
+    records = [
+        {"recordId": "r1", "name": "light-effect-agent",
+         "card": {"name": "light-effect-agent", "url": f"{GW_HOST}/light-effect"}},
+        {"recordId": "r2", "name": "third-party-agent",
+         "card": {"name": "third-party-agent", "url": _direct("sha2atp-zzz")}}]
+    targets = [{"name": "light-effect", "targetId": "T1", "endpoint": _direct("sha2alight-aaa")}]
+    return records, targets
+
+
+def test_a_new_target_exchanges(idx):
+    """A passthrough target would hand the sub-agent the orchestrator's token, minted
+    for the GATEWAY's audience, and every delegation to the new agent would be
+    refused with nothing in the console explaining why."""
+    body, control, exchange = _run_with_credentials(idx, *_one_fronted_one_new(), EXCHANGE_CREDENTIALS)
+    assert [c["name"] for c in body["created"]] == ["third-party-agent"]
+    sent = control.create_gateway_target.call_args.kwargs["credentialProviderConfigurations"]
+    assert sent == EXCHANGE_CREDENTIALS
+    assert exchange["audience"] == "smarthome-agents" and exchange["client"] == "gw-exchange-client"
+    control.get_oauth2_credential_provider.assert_called_with(name="smarthome-obo-a2a-gateway")
+
+
+def test_a_new_target_exchanges_even_when_its_siblings_pass_through(idx):
+    """The expectation used to be copied from the siblings, so one target left in
+    passthrough made the next one passthrough too, and turned the published manifest
+    back into the idToken contract. What a target must do no longer depends on what
+    the others happen to be doing."""
+    body, control, exchange = _run_with_credentials(
+        idx, *_one_fronted_one_new(), [{"credentialProviderType": "JWT_PASSTHROUGH"}])
+    assert [c["name"] for c in body["created"]] == ["third-party-agent"]
+    sent = control.create_gateway_target.call_args.kwargs["credentialProviderConfigurations"]
+    assert sent == EXCHANGE_CREDENTIALS
+    assert exchange["audience"] == "smarthome-agents" and exchange["client"] == "gw-exchange-client"
+
+
+def test_without_the_credential_provider_no_target_is_created(idx):
+    """Not a passthrough target as a fallback: it would look created and refuse every
+    delegation. The client is "unknown", which the conformance rule skips rather
+    than reports as wrong."""
+    body, control, exchange = _run_with_credentials(
+        idx, *_one_fronted_one_new(), EXCHANGE_CREDENTIALS,
+        provider=RuntimeError("AccessDenied"))
+    control.create_gateway_target.assert_not_called()
+    assert body["created"] == []
+    assert any("setup-obo.py" in e and "third-party-agent" in e for e in body["errors"])
+    assert exchange == {"audience": "smarthome-agents", "client": "", "providerArn": ""}
+
+
+def test_an_unreadable_provider_is_not_cached(idx):
+    control = MagicMock()
+    control.get_oauth2_credential_provider.side_effect = [RuntimeError("throttled"), PROVIDER]
+    idx._a2a_exchange_cache.clear()
+    with patch.object(idx, "agentcore_control", control):
+        assert idx._a2a_exchange()["client"] == ""
+        assert idx._a2a_exchange()["client"] == "gw-exchange-client"
+        assert idx._a2a_exchange()["client"] == "gw-exchange-client"
+    idx._a2a_exchange_cache.clear()
+    assert control.get_oauth2_credential_provider.call_count == 2
+
+
+def test_the_target_credentials_are_the_ones_the_setup_script_writes(idx):
+    """Two writers of one shape. A target created by the console and one converged by
+    setup-obo.py must be indistinguishable, or the script "fixes" the console's."""
+    scripts = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "..", "..", "..", "..", "scripts")
+    sys.path.insert(0, os.path.abspath(scripts))
+    try:
+        import token_exchange
+    finally:
+        sys.path.pop(0)
+    settings = MagicMock(aud_agents="smarthome-agents")
+    import a2a_runtimes
+    assert a2a_runtimes.exchange_target_credentials(PROVIDER_ARN, "smarthome-agents") == \
+        token_exchange.a2a_target_credentials(settings, PROVIDER_ARN) == EXCHANGE_CREDENTIALS
+    assert token_exchange.GATEWAY_PROVIDER == idx.A2A_EXCHANGE_PROVIDER
+
+
+def test_the_exchange_names_are_the_ones_the_stack_creates(idx):
+    """They are constants here rather than environment variables (a CDK-declared
+    variable change wipes this Lambda's script-patched ones), so this is what keeps
+    them from drifting away from the resources they name."""
+    stack = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "..", "..", "..", "lib", "smarthome-stack.ts")
+    with open(stack, encoding="utf-8") as fh:
+        text = fh.read()
+    assert f'agents: "{idx.A2A_EXCHANGE_AUDIENCE}"' in text
+    assert f'oboExchange("OboA2aGateway", "{idx.A2A_EXCHANGE_PROVIDER}")' in text

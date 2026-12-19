@@ -4,8 +4,8 @@ Like task-management, these do NOT go through the tools Gateway: a ticket is thi
 agent's own data, not a device command, so there is nothing for Cedar to authorise
 about writing one. The partition key is therefore handled here, carefully:
 
-  - `user_id` is closed over from `caller.sub`, verified from the forwarded
-    idToken, and appears in NO model-facing signature. A parameter the model can
+  - `user_id` is closed over from `caller.sub`, verified from the token the A2A
+    gateway derived for this user, and appears in NO model-facing signature. A parameter the model can
     fill is one a prompt injection can fill, and this one would read another
     user's tickets.
   - `brand` is closed over from the token's brand claim. It decides which devices a

@@ -35,15 +35,16 @@
 > 4. **A7 主 Agent 的 session id 会跨 A2A 传到子 Agent**, 于是一次 turn 的 token 可以跨委派
 >    加总 —— 以前做不到。
 >
-> 另外: 本部署的 8 个内建 sub-agent 现在挂在一个专用的 **A2A Gateway**
-> (`smarthome-a2a-gw`)后面。**照本手册部署的 demo agent 用自己的 runtime URL 注册,
-> 一样能用**, 只是不在那层集中出口/审计/kill-switch 里 —— 要进去需要在 gateway 上加一个
-> `passthrough` target 再把卡的 url 改成 `{gatewayUrl}/{target}`。
+> 另外: 本部署的子 Agent 都挂在一个专用的 **A2A Gateway**(`smarthome-a2a-gw`)后面, 并且
+> **只能经它调用**: 编排器发出的是换给这个网关的 token, 子 Agent 的门只认网关再换出来的
+> token。卡的 url 要是 `{gatewayUrl}/{target}`; 用自己的 runtime URL 注册的卡能注册、不能被
+> 委派。target 由控制台的网关对账(`?action=a2a-gateway-reconcile`)或
+> `scripts/setup-a2a-gateway.py` 建立, 新建的 target 一律做令牌交换。
 
 > **先说清楚一件事: AgentCore CLI 没有 registry 子命令。**
-> `agentcore --help`(0.26 / 0.27)里没有任何 registry 相关命令; CLI 内置的 AWS SDK
-> 还是旧的 `bedrock-agentcore` 命名空间, 而 Registry 在 2026-08-06 GA 时搬到了
-> `agent-registry-control`, 旧命名空间 2026-09-17 之后不再提供 Registry。
+> `agentcore --help` 里没有任何 registry 相关命令(0.26 / 0.27 如此, 1.7.0 仍然如此)。
+> Registry 在 2026-08-06 GA 时搬到了 `agent-registry-control`, 旧的 `bedrock-agentcore`
+> 命名空间 2026-09-17 之后不再提供 Registry。
 > 所以: **Runtime 部署用 CLI(`agentcore create` / `deploy`), Registry 注册用脚本
 > (boto3 打 GA 接口)** —— 就是两个包里的 `register_record.py` / `publish_skill.py`。
 > 演示时按这个说法讲, 比说"用 CLI 注册"准确。
@@ -73,8 +74,8 @@
 
 ```bash
 # 1) CLI 与依赖
-agentcore --version                 # 期望 >= 0.26
-npm install -g @aws/agentcore       # 需要升级时
+agentcore --version                 # 期望 >= 1.7.0
+npm install -g @aws/agentcore@latest  # 需要升级时
 pip install -r requirements.txt     # 在两个包各自目录里
 
 # 2) 凭据与区域
@@ -111,14 +112,16 @@ python publish_skill.py --list      # 列出 registry 里所有 SKILL 记录(任
 ```bash
 # 在仓库根目录执行
 ./venv/bin/python scripts/sync-agent-code.py                       # 先同步, 否则部署的是旧拷贝
-(cd .agentcore-project/smarthome && agentcore deploy -y)
+(cd .agentcore-project/smarthome && agentcore deploy)
 ./venv/bin/python scripts/restore-text-runtime-config.py            # env + CUSTOM_JWT + Authorization 白名单, 回读校验
 ./venv/bin/python scripts/restore-text-runtime-config.py --bundles  # A/B bundles 分支镜像主 runtime(同一份 CodeZip)
 ./venv/bin/python scripts/restore-text-runtime-config.py --voice    # 语音 runtime 跑的就是文本 runtime 的 CodeZip
 ```
 
-**不要**在 `.agentcore-project/voice-workdir/` 里跑 `agentcore deploy`: 新版 CLI 把那个项目改写成了
-`harnesses`, 在那里 deploy 不会更新语音 runtime, 还可能把它删掉。三条 restore 任何一条回读不到
+**不要**在 `.agentcore-project/voice-workdir/` 里跑 `agentcore deploy`: 那个项目的模板和线上的语音
+runtime 不一致, 在那里 deploy 会把代码包、生命周期和协议配置改成项目里声明的值(`agentcore migrate`
+的计划里写着 first deploy updates `AgentRuntimeArtifact`、`LifecycleConfiguration`、
+`ProtocolConfiguration`)。没迁移过的旧项目更糟: 被旧版 CLI 改写成了 `harnesses`, deploy 可能把 runtime 删掉。三条 restore 任何一条回读不到
 CUSTOM_JWT 都会非零退出 —— 这时 chatbot 每一轮都会被拒, 别开始演示。
 
 **2026-10-02 那一轮改动(配置分三层 + token 里折叠成 `a2a-<card>.*`)的部署顺序不能反:**
@@ -286,13 +289,14 @@ python deploy_runtime.py
 
 三步, 讲清第三步为什么存在:
 
-1. `agentcore create --name sha2aair --protocol A2A --framework Strands
-   --model-provider Bedrock --memory none --build CodeZip --language Python`
-   —— 生成 CLI 项目, 删掉自带 stub, 把本包代码拷进 code root。
-   (`--defaults` 单独用已经不够了: 0.26 起非交互 create 要求把 framework /
-   model-provider / memory 都写出来。)
-2. `agentcore deploy -y --verbose` —— CodeBuild 构建 + CloudFormation 建 Runtime。
-   **本地不需要 Docker**。
+1. `agentcore create --name sha2aair --template empty --skip-git`, 再
+   `agentcore add runtime --name sha2aair --language python --protocol A2A`
+   —— 生成 CLI 项目, 把本包代码放进 code root(`app/sha2aair/`)。
+   (CLI 1.x 的写法。0.26 是一条 `agentcore create --protocol A2A --framework Strands
+   --model-provider Bedrock --memory none --build CodeZip --language Python`; 这些
+   参数 1.x 已经没有了。)
+2. `agentcore deploy` —— CodeBuild 构建 + CloudFormation 建 Runtime。
+   **本地不需要 Docker**。(1.x 没有 `-y` / `--verbose`; 脚本里关掉 stdin 即可非交互。)
 3. `UpdateAgentRuntime` 补三样 CLI 不管的东西: 自定义 env、CUSTOM_JWT authorizer
    (带 grant claim 校验)、request header allowlist。
 
@@ -697,9 +701,10 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
    坐席要在 CCP(`https://<alias>.my.connect.aws/ccp-v2/`)里设成 **Available** 才会收到聊天。
 3. `cd a2a-agent-registry && ../venv/bin/python deploy.py --agent customer-service --skip patch-text-agent`
    —— 新 Agent 要跑 registry 步骤(建记录)。
-4. `./venv/bin/python scripts/setup-brands.py --apply` —— **在第 3 步之后**:它把 AWS-B 的
-   app client 加进每个子 Agent 的 authorizer,并补 `warrantyMonths`。
-5. `./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE` —— 建 A2A 网关 target,
+4. `./venv/bin/python scripts/setup-brands.py --apply` —— 补 `warrantyMonths`,并把各品牌的
+   app client 加进浏览器直接调用的入口(A/B 网关)的 authorizer。子 Agent 的 authorizer 不用动:
+   它只接受 A2A 网关换发的 token,与用户从哪个 app client 登录无关。
+5. `./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE` —— 建 A2A 网关 target(新建的一律做令牌交换),
    并把 `A2ADelegationPermit` 收敛到包含新 target(Cedar 默认拒绝 A2A,没进许可就是 403)。
 6. `./venv/bin/python scripts/apply-guardrails.py --apply --only A2A_In_customer_service`
 7. `./venv/bin/python scripts/cutover-a2a-cards.py --to gateway --agent customer-service` ——
@@ -762,7 +767,7 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
    UpdateAgentRuntime 会**用角色的权限校验挂载**,缺权限报
    `Execution role is missing required permissions. Ensure the role has s3files:…`;脚本会重试几次
    (刚写入的策略要传播),同一个 action 一直被拒才是真缺。
-3. `./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE` —— 建 target 并把许可收敛到新 target。
+3. `./venv/bin/python scripts/setup-a2a-gateway.py --policy ENFORCE` —— 建 target(做令牌交换)并把许可收敛到新 target。
 4. `./venv/bin/python scripts/apply-guardrails.py --apply --only A2A_In_user_files`
 5. `./venv/bin/python scripts/cutover-a2a-cards.py --to gateway --agent user-files`
 6. chatbot:`(cd chatbot && npm run build)`,再跑一次 `scripts/04-cdk-deploy.sh`(chatbot 由 CDK 的
@@ -783,6 +788,105 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 
 ---
 
+## AgentCore CLI 1.x(2026-12-18 起, 实测版本 1.7.0)
+
+部署脚本现在只认 CLI 1.x 的命令集, `deploy.sh` 和 `scripts/agentcore_project.py` 都会拒绝低于
+1.7.0 的 CLI。升级: `npm install -g @aws/agentcore@latest`。
+
+### 1.x 和 0.x 的差别(都是实测)
+
+| 项 | 0.26 | 1.7.0 | 脚本里怎么处理 |
+| --- | --- | --- | --- |
+| 建项目 | `agentcore create --protocol A2A --framework ... --build CodeZip` | `agentcore create --template empty --skip-git` + `agentcore add runtime --language python --protocol HTTP\|A2A` | `scripts/agentcore_project.py` |
+| 非交互部署 | `agentcore deploy -y --verbose` | `agentcore deploy`, 关掉 stdin(`< /dev/null`)。`--yes` 在 1.x 是另一个意思: 项目里什么都没声明时确认删栈 | `deploy.py` / `setup-agentcore.py` |
+| 项目格式 | agentcore.json `"version": 1` | `"version": 2`; runtime 的环境变量字段叫 `envVars` | 项目文件里不声明 env, 部署后 patch 写 |
+| Runtime 名字 | `<project>_<runtime>` | 新项目是 `<project>_<target>_<runtime>`; agentcore.json 里带 `"migratedFrom": "v1"` 时沿用 0.x 的名字 | 新建项目一律写 `migratedFrom`(`keep_legacy_names`), 因为 dashboard、记忆策略脚本都按旧名字找资源 |
+| 栈里的逻辑 ID | `ApplicationAgent<Name>...` / `McpGateway...` | `ApplicationRuntime<Name>...` / `ApplicationGateway...` | 0.x 部署的栈**必须先迁移**, 否则 1.x 的 deploy 会删掉重建 |
+| 项目目录 | 每次部署删掉重建 | **保留**, 只重写 `app/<name>/` | 目录是项目和栈之间的纽带, 删了就得重新对上 |
+| code root 里的 `Dockerfile` | 忽略(按 agentcore.json 的 `build: CodeZip`) | **一发现就把 runtime 改成 Container 构建**: `agentcore deploy` 先改写 agentcore.json(`build: Container`、加 `dockerfile`、删 `runtimeVersion`), 再因为"已部署 runtime 的制品类型不能改"而拒绝部署 | `agent/Dockerfile` 只用于本地容器测试, 不再拷进项目; `sync-agent-code.py` 发现后删掉拷贝里的那份并把 CodeZip 声明写回去(`agentcore_project.keep_codezip`) |
+| 网关语义搜索 | 默认开 | 默认关; `--enable-semantic-search` 要求 `--protocol-type MCP` | `setup-agentcore.py` 直接在 agentcore.json 里写 `enableSemanticSearch: true` |
+
+`agentcore deploy` 之后 runtime 上被清掉的东西和 0.x 一样(子 Agent 实测: 部署产生的那个版本没有
+环境变量、没有 authorizer、没有 header 白名单), 所以**部署后 patch 这一步仍然不能省**。
+
+主 Agent 的栈里还有网关和记忆, 1.x 部署出来的那个版本和 0.x 又有三处不同(实测, 部署版本对比
+`restore-text-runtime-config.py` 之后的版本):
+
+| 项 | `agentcore deploy` 产生的版本 | restore 之后的版本 |
+| --- | --- | --- |
+| 环境变量 | 只有 CLI 自己写的 5 个; `AGENTCORE_GATEWAY_SMARTHOMEGATEWAY_URL` 是**不带 `/mcp` 的裸 URL**; 多出 `AGENTCORE_GATEWAY_SMARTHOMEGATEWAY_ARN` 和 `MEMORY_SMARTHOMEMEMORY_ARN` | 19 个; 网关 URL 补回 `/mcp`; 两个 `_ARN` 变量删掉(没人读, V2 平台的环境变量总量上限约 1.5 KB) |
+| authorizer | 只有 agentcore.json 里声明的那一个 audience | 两个 audience 都在 |
+| 文件系统挂载 | 没有 | 恢复 |
+| 执行角色的信任策略 | 加了 `aws:SourceArn` 条件, 只放行 `runtime/smarthome_smarthome*`; 共用这个角色的 bundles runtime 起不了新会话 | 追加 `runtime/smarthome_bundles*` |
+| 协议 / 生命周期 / 平台版本 | 保留 | 保留 |
+
+所以主 Agent 的 5 条命令顺序不变: `sync-agent-code.py` → `agentcore deploy < /dev/null` →
+`restore-text-runtime-config.py` → `--bundles` → `--voice`。从 deploy 结束到 restore 结束这几分钟里,
+默认 endpoint 指向的是那个残缺版本, bundles runtime 也起不了新会话, 两条命令之间不要停。代码侧也做了
+兜底: `agent.py`、`voice_session.py`、`a2a-agent-registry/common/gateway_tools.py` 拿到裸 URL 时自己补
+`/mcp`。这一次 1.x 部署没有更新网关(模板里的网关属性没变), Policy Engine 一直挂着。
+
+### 把 0.x 的部署迁到 1.x(每个部署只做一次)
+
+```bash
+# 在仓库根目录执行
+./venv/bin/python scripts/migrate-agentcore-projects.py                    # 只出计划
+./venv/bin/python scripts/migrate-agentcore-projects.py --project sha2aqa --apply
+./venv/bin/python scripts/migrate-agentcore-projects.py --apply            # 全部, 串行
+```
+
+它对每个 CLI 项目跑 `agentcore migrate`: 项目文件改成 v1 格式, CloudFormation 栈做一次
+**stack refactor**(资源换逻辑 ID, 物理 ID 不变, 不新建、不替换、不删除)。计划里出现"替换"或
+"删除"时脚本拒绝执行。迁移不部署任何东西; 之后的第一次部署照常走 `deploy.py` 或主 Agent 的那 5 条。
+
+迁移不是零成本, 这几点 CLI 的计划里都不写:
+
+- **每个 runtime 多一个版本, UPDATING 约 4.5 分钟。** refactor 时 CloudFormation 会带着 runtime
+  当前的全部配置调一次 `UpdateAgentRuntime`, 再 `TagResource`(CloudTrail 里看得到)。配置逐项不变
+  (代码包、authorizer、白名单、环境变量、平台版本), 但子 Agent 在 READY 之前拒绝委派, pin 住版本的
+  endpoint 留在旧版本。所以一次迁一个, 把它当成一次部署来安排。
+- **refactor 会偶发失败。** 参考部署上 15 次 refactor 有 5 次以 `Internal Failure` 回滚(AgentCore 侧的
+  调用全部成功, 失败在 CloudFormation 自己)。回滚是干净的, CLI 也会把 v0 文件放回去, 但栈停在
+  `UPDATE_ROLLBACK_COMPLETE`, 而 `agentcore migrate` 不接受这个状态, v0 项目又没法用 1.x 的 CLI
+  部署来清掉它。脚本的处理: `--apply` 时如果栈的上一次更新是 refactor 且停在这个状态, 先做一次只加
+  一个 Output(`RefactorRetryMarker`)、不碰任何资源的更新把栈带回 `UPDATE_COMPLETE`。**所以失败后直接
+  重跑同一条命令即可。** 这个 Output 在下一次 `agentcore deploy` 时随模板一起被换掉; 从不部署的语音栈
+  上它会一直留着, 无害。
+- **网关的 Policy Engine。** refactor 也会让 CloudFormation 更新一次网关(回滚时再一次), 实测这两次
+  更新都带着网关当前的配置, 引擎没有被摘掉; 会摘掉引擎的是下一小节那种"模板里网关属性变了"的更新。
+  迁移脚本仍然记下迁移前每个网关挂的引擎, 迁移后(无论成功还是回滚)发现没了就挂回去。
+- **语音项目。** 脚本跳过 `agentcore/.cli/deployed-state.json` 里没有任何 target 的项目(没有从这个
+  目录部署过, 也就没有栈和它对应)。参考部署的语音项目曾是这种情况: 目录被旧版 CLI 改写成了
+  `harnesses`, 栈 `AgentCore-smarthomevoice-default` 因此停在 0.x 的逻辑 ID 上。处理办法是按已部署的
+  栈重建一份 0.x 项目再迁移: agentcore.json 里一个 runtime 条目(名字 `smarthomevoice`、入口
+  `voice_agent.py`、HTTP、CodeZip), `deployed-state.json` 写上栈名和 runtime 的 id / arn / role,
+  放回 `.agentcore-project/voice-workdir/smarthomevoice/`, 然后
+  `migrate-agentcore-projects.py --project smarthomevoice --apply`。迁移前后语音 runtime 的配置和
+  执行角色逐项不变, 只多出版本。迁移**之后仍然不要在语音项目里 deploy**(见「0. 环境准备」里主 Agent 的部署步骤)。
+- `agentcore migrate` 要求项目已提交到 git, 而这些项目目录是被 gitignore 的本地状态。脚本给每个
+  项目建一个**它自己的** git 仓库(`<project>/.git`), v0 文件一个提交, 迁移后的文件一个提交。留着它:
+  这是 v0 项目唯一的副本, `git -C <project> diff HEAD~1` 能看到迁移改了什么。
+
+### CloudFormation 更新网关时会摘掉 Policy Engine
+
+工具网关是 CLI 栈(`AgentCore-smarthome-default`)里的资源, 但它的 Cedar Policy Engine 是 admin API
+通过 `UpdateGateway` 挂上去的, CLI 项目里没有声明。**只要某次部署改了网关在模板里的任何属性**
+(2026-12-18 那次是 authorizer 的 audience), CloudFormation 就按模板调 `UpdateGateway`, 请求里没有
+`policyEngineConfiguration`, 引擎被摘掉。没有任何报错: 网关照常应答, 只是不再评估策略, 持有有效 token
+的调用全部放行, 工具授权、`ToolBlock`、`UserIdBinding`、KB guardrail 一起失效。
+
+核对(任何一次主 Agent 部署或迁移之后都值得看一眼):
+
+```bash
+aws bedrock-agentcore-control get-gateway --gateway-identifier <tools-gateway-id> \
+  --query policyEngineConfiguration      # null = 已被摘掉
+```
+
+`restore-text-runtime-config.py` 现在每次都检查, 被摘掉就按名字(`SmartHomeUserPermissions`)挂回去,
+并打印 `tools gateway policy engine: WAS DETACHED, attached again (...)`; 正常时打印
+`attached (..., ENFORCE)`。CloudTrail 里它表现为一条 `invokedBy: cloudformation.amazonaws.com` 的
+`UpdateGateway`。A2A 网关和 web-search 网关不在 CLI 栈里, 不受影响。
+
 ## 排错表
 
 | 症状 | 原因 | 处理 |
@@ -797,6 +901,12 @@ setup 脚本变量被重置的那类变更(见下表最后一行)。部署前先
 | 用户在门口被拒, 无日志 | 用户的 token 里没有 `a2a-<cardName>` 门钥匙。要么授权没落地, 要么手里是**迁移前签发的旧 token** | 重新登录换新 token;或跑一次 `?action=a2a-reconcile` 的 PUT 回填 |
 | 迁移到门钥匙之后一批用户突然全被拒 | 授权侧还没发门钥匙就先翻了 authorizer —— 顺序反了 | `scripts/migrate-a2a-door-groups.py --rollback --apply` 回退, 回填后再翻 |
 | 部署后每轮对话 `424 ... Received error (502) from runtime`, 日志里 `ImportError` | `agentcore deploy` 用 `uv` 按 **pyproject.toml**(不是 requirements.txt)重新解析依赖, 未锁版本的包漂移 (2026-09-18: mcp 1.29 → 2.1.1 删掉了 `streamablehttp_client`); 部署本身报成功 | 依赖已在 `agent/pyproject.toml` 与 `requirements.txt` 中钉死(2026-09-18 升到 strands[bidi] 1.56 / mcp 2.1.1 / bedrock-agentcore 1.23.1); 升级流程: `uv venv --python 3.14` 装新版本 → 跑 `agent/tests` → 导入 agent.py / voice_agent.py → 部署 → 一轮真实 chatbot 对话。MCP 连接改用 `MCPClient(url=, headers=)`, 不再依赖 mcp 的 transport 函数。任何 orchestrator 部署后, 先在 `-DEFAULT` 日志组 grep `Traceback` 再宣布成功 |
+| `agentcore migrate` 报 refactor `failed (ROLLBACK_COMPLETE) ... Internal Failure` | CloudFormation 的 stack refactor 偶发失败(参考部署 15 次里 5 次), 已自动回滚, 资源没变 | 重跑 `scripts/migrate-agentcore-projects.py --project <名字> --apply`: 它先把栈从 `UPDATE_ROLLBACK_COMPLETE` 带回 `UPDATE_COMPLETE` 再迁移 |
+| `agentcore migrate` 报 `Stack ... is UPDATE_ROLLBACK_COMPLETE; it must be CREATE_COMPLETE, UPDATE_COMPLETE, IMPORT_COMPLETE` | 上一条的后续: 直接用 CLI 重试会被拒 | 同上, 用迁移脚本 |
+| 部署脚本退出: `stack AgentCore-<x>-default was deployed by AgentCore CLI v0 and has not been migrated` | 栈是 0.x 部署的, 1.x 直接部署会删掉重建资源 | 先跑 `scripts/migrate-agentcore-projects.py` |
+| 没有工具授权的用户也能调工具; 网关日志里没有 `Policy evaluation completed` | 工具网关的 Policy Engine 被 CloudFormation 的一次网关更新摘掉了(见「CloudFormation 更新网关时会摘掉 Policy Engine」) | 跑 `restore-text-runtime-config.py`, 或在控制台保存一次任意工具授权; 用 `get-gateway` 的 `policyEngineConfiguration` 确认 |
+| `agentcore deploy` 报 `Cannot change runtime/<x> from CodeZip to Container` | code root 里有 `Dockerfile`, CLI 1.x 把构建方式改成了 Container, 并且**已经改写了 agentcore.json** | 跑 `./venv/bin/python scripts/sync-agent-code.py`: 它删掉拷贝里的 Dockerfile 并恢复 `build: CodeZip` + `runtimeVersion`; `--check` 会把这种状态报成 `NOT CODEZIP` |
+| `agentcore add gateway` 报 `--enable-semantic-search requires --protocol-type MCP` | CLI 1.x 的参数校验 | 不带这个参数, 在 agentcore.json 的网关条目里写 `"enableSemanticSearch": true`(`setup-agentcore.py` 的做法) |
 | 部署后容器 401 / 拒绝一切请求 | 只跑了 `agentcore deploy`, 没做部署后 patch(env / authorizer / header allowlist) | 重跑 `deploy_runtime.py`(幂等) |
 | 主 Agent 部署后 chatbot 每轮都回「请重新登录」, 或语音连上即断(关闭码 4401 / 1006) | 文本或语音 runtime 不再是 CUSTOM_JWT, 或 `Authorization` 不在白名单里, 容器拿不到可验的 token | 按 §0 的顺序重跑 `restore-text-runtime-config.py`(及 `--voice`); 它会回读, 不符就报错 |
 | 调 `InvokeAgentRuntimeCommand` / `StopRuntimeSession` 报 `Authorization method mismatch` | runtime 是 CUSTOM_JWT, **所有**操作都拒绝 SigV4 | 用 bearer(用户或管理员的 idToken), 不要用 IAM 凭证签名 |

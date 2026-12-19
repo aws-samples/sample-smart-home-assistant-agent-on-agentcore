@@ -20,6 +20,14 @@ It asserts BOTH directions, because only one of them is visible in normal use:
 
   1. A GRANTED user gets a 200 and a real A2A response.
   2. An UNGRANTED user gets 401/403 AT THE DOOR.
+  3. The granted user's OWN idToken gets 401/403 too: an agent that admits the
+     token a browser holds can be called around the gateway.
+
+What is sent is never the sign-in token. A sub-agent, and the A2A gateway in front
+of it, take tokens exchanged for the user (shared/obo.py), so this script exchanges
+each user's idToken the way the deployment does, with the operator's AWS
+credentials (scripts/operator_exchange.py): the A2A-gateway token for a gateway
+URL, the sub-agents' token for a runtime URL.
 
 (2) is the one nobody notices is broken. A missing `customClaims` means every
 authenticated user of the pool reaches every skill, with no error, no log line and a
@@ -56,6 +64,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "shared"))
+sys.path.insert(0, str(REPO / "scripts"))
 
 import a2a_conformance as conf  # noqa: E402
 import a2a_groups  # noqa: E402
@@ -142,6 +151,35 @@ def _id_token(dep: dict, username: str, password: str) -> str:
         ClientId=dep["appClientId"], AuthFlow="USER_PASSWORD_AUTH",
         AuthParameters={"USERNAME": username, "PASSWORD": password})
     return resp["AuthenticationResult"]["IdToken"]
+
+
+def _bearer_for(url: str, id_token: str) -> str:
+    """The token this door takes for the user `id_token` names.
+
+    A gateway URL gets what the orchestrator sends the A2A gateway; anything else is
+    taken to be a sub-agent runtime and gets what the gateway sends it.
+    """
+    import operator_exchange
+
+    kind = "a2a" if ".gateway.bedrock-agentcore." in url else "agents"
+    return operator_exchange.derived(id_token, kind)
+
+
+def own_idtoken_check(url: str, id_token: str, res: Result) -> None:
+    """A granted user's sign-in token must not open the door it is granted on."""
+    session_id = f"smoke-{uuid.uuid4().hex}{uuid.uuid4().hex}"[:64]
+    status, body = _send(url, id_token, "smoke test: you should not see this", session_id)
+    name = "the granted user's OWN idToken is refused at the door"
+    if status in (401, 403):
+        res.add(True, name, f"HTTP {status}")
+    elif status == 200:
+        res.add(False, name,
+                "HTTP 200 — this door admits the token a browser holds, so the agent "
+                "can be called around the gateway. Its authorizer must name only the "
+                "exchange audience and the exchange client "
+                "(scripts/a2a-authorizer-contract.py)")
+    else:
+        res.add(False, name, f"inconclusive: HTTP {status} — {body[:200]}")
 
 
 def _claim_groups(token: str) -> list[str]:
@@ -303,6 +341,7 @@ def main(argv=None) -> int:
     if args.offline:
         res.add(None, "a GRANTED caller is admitted", "--offline")
         res.add(None, "an UNGRANTED caller is refused at the door", "--offline")
+        res.add(None, "the granted user's OWN idToken is refused at the door", "--offline")
         return res.report()
     if not url:
         return res.report()
@@ -313,11 +352,16 @@ def main(argv=None) -> int:
     if args.granted_user:
         pw = (os.environ.get("A2A_SMOKE_GRANTED_PASSWORD")
               or getpass.getpass(f"password for {args.granted_user}: "))
+        id_token = ""
         try:
-            token = _id_token(dep, args.granted_user, pw)
+            id_token = _id_token(dep, args.granted_user, pw)
+            token = _bearer_for(url, id_token)
         except Exception as exc:  # noqa: BLE001
-            res.add(False, "a GRANTED caller is admitted", f"sign-in failed: {exc}")
+            res.add(False, "a GRANTED caller is admitted",
+                    f"sign-in or token exchange failed: {exc}")
             token = ""
+        if id_token:
+            own_idtoken_check(url, id_token, res)
         if token:
             granted_groups = _claim_groups(token)
             held = a2a_groups.skills_for_agent(granted_groups, agent_name)
@@ -343,10 +387,10 @@ def main(argv=None) -> int:
         pw = (os.environ.get("A2A_SMOKE_UNGRANTED_PASSWORD")
               or getpass.getpass(f"password for {args.ungranted_user}: "))
         try:
-            token = _id_token(dep, args.ungranted_user, pw)
+            token = _bearer_for(url, _id_token(dep, args.ungranted_user, pw))
         except Exception as exc:  # noqa: BLE001
             res.add(False, "an UNGRANTED caller is refused at the door",
-                    f"sign-in failed: {exc}")
+                    f"sign-in or token exchange failed: {exc}")
             token = ""
         if token:
             groups = _claim_groups(token)

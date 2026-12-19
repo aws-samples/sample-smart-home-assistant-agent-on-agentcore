@@ -97,13 +97,26 @@ def test_the_setup_script_merges_onto_the_current_env_rather_than_replacing_it()
 
 
 def test_the_scenario_variables_are_declared_in_cdk():
-    """These name resources CDK DOES create, so CDK is the right owner — putting
-    them in the setup script instead would mean a deploy that works only after a
+    """This names a resource CDK DOES create, so CDK is the right owner — putting
+    it in the setup script instead would mean a deploy that works only after a
     second, unrelated script runs."""
     stack = _read(STACK)
-    for name in ("SCENARIOS_TABLE_NAME", "SCENARIO_RUNNER_ARN",
-                 "SCENARIO_SCHEDULER_ROLE_ARN", "SCENARIO_SCHEDULE_GROUP"):
-        assert name in stack, f"{name} is not set by the CDK stack"
+    assert "SCENARIOS_TABLE_NAME" in stack, (
+        "SCENARIOS_TABLE_NAME is not set by the CDK stack")
+
+
+def test_the_admin_api_is_not_wired_to_run_scenes():
+    """The scenario runner and its schedules were removed: running a scene for an
+    absent user meant holding that user's refresh token at rest. These three
+    variables were the admin API's wiring to it (the Lambda to target, the role
+    Scheduler assumed, the group the per-scene schedules lived in). One of them
+    reappearing means something is creating schedules for scenes again."""
+    stack = _read(STACK)
+    code = _read(os.path.join(LAMBDA_DIR, "index.py"))
+    for name in ("SCENARIO_RUNNER_ARN", "SCENARIO_SCHEDULER_ROLE_ARN",
+                 "SCENARIO_SCHEDULE_GROUP"):
+        assert name not in stack, f"{name} is declared by the CDK stack again"
+        assert name not in code, f"{name} is read by the admin API again"
 
 
 def test_every_env_var_the_code_reads_is_set_by_someone():
@@ -139,7 +152,7 @@ def test_the_gateway_id_absence_is_what_empties_the_tool_list():
     """Pins the causal link the symptom hides: with no gateway configured, /tools
     returns built-ins only and the Tool Policy modal offers no gateway tools — so
     an administrator cannot grant or revoke control_device, and the Cedar policies
-    that the scheduled runner depends on cannot be edited at all.
+    that every device command depends on cannot be edited at all.
 
     Asserted against `gateway_catalog.gateways()` rather than a source substring:
     there are two gateway env vars now, and the condition that matters is "no

@@ -16,14 +16,15 @@ Four steps, in the order that keeps every existing user signed in:
                 after seeding, quota, tokenBudgetMonthly), and a re-run must not
                 reset them.
   2. audiences  add every brand's app client to `allowedAudience` on every
-                authorizer that checks a user's idToken — the three gateways in
-                this region, the web-search gateway in us-east-1, the A/B gateway
-                and every A2A sub-agent runtime in deployed-state.json (plus
-                their in-container COGNITO_APP_CLIENT_IDS). An idToken names the client that issued it
-                in `aud`, so a brand missing here has every user refused. Done
-                BEFORE any AWS-B user can sign in, so the first one is not turned
-                away. (The text/bundles/voice runtimes get theirs from
-                restore-text-runtime-config.py, which reads the same outputs.)
+                gateway authorizer that checks a user's idToken, which is the A/B
+                gateway: an entry point the browser calls. An idToken names the
+                client that issued it in `aud`, so a brand missing there has every
+                user refused. Done BEFORE any AWS-B user can sign in, so the first
+                one is not turned away. (The text/bundles/voice runtimes, the other
+                entry points, get theirs from restore-text-runtime-config.py, which
+                reads the same outputs.) Everything BEHIND the entry points (the
+                tools, web-search and A2A gateways, every sub-agent runtime) takes
+                exchanged tokens only and is left alone, whatever the brand.
   3. bindings   bind every existing user to a brand: federated users to their
                 IdP's brand, everyone else to the default brand AWS-A. Bindings
                 are conditional writes, so a user already bound keeps their brand.
@@ -55,6 +56,7 @@ sys.path.insert(0, str(ROOT / "shared"))
 import brands  # noqa: E402
 import device_catalog  # noqa: E402
 import runtime_inbound  # noqa: E402
+import token_exchange  # noqa: E402
 
 REGION = "us-west-2"
 APPLY = "--apply" in sys.argv
@@ -188,6 +190,12 @@ def _update_gateway_audience(ac, gateway_id: str, client_ids: list[str]) -> str:
     if not jwt:
         return "not CUSTOM_JWT, skipped"
     have = list(jwt.get("allowedAudience") or [])
+    # A gateway the agents call with exchanged tokens (scripts/setup-obo.py) takes no
+    # app client's idToken, whichever brand the user signed in through: adding this
+    # brand's client would reopen it to a token the browser holds. The brand reaches
+    # it through the Runtime edge and the exchange, like every other.
+    if token_exchange.exchange_only(have, client_ids):
+        return f"exchanged tokens only ({have}), left alone"
     want = list(dict.fromkeys(have + client_ids))
     if want == have:
         return "already current"
@@ -223,37 +231,10 @@ def step_audiences(out: dict) -> None:
         log(f"    gateway {state['websearchGatewayId']} (web search): "
             f"{_update_gateway_audience(ws, state['websearchGatewayId'], client_ids)}")
 
-    a2a = json.loads((ROOT / "a2a-agent-registry" / "deployed-state.json").read_text())
-    agents = [a for a in a2a.get("agents", []) if a.get("runtimeId")]
-    # In parallel: a platform-V2 runtime update takes minutes, and nine in a row
-    # would hold the AWS-B rollout for most of an hour.
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for line in pool.map(lambda a: _sub_agent_audience(ac, a, client_ids), agents):
-            log(line)
-
-
-def _sub_agent_audience(ac, agent: dict, client_ids: list[str]) -> str:
-    rt_id = agent["runtimeId"]
-    info = runtime_inbound.wait_ready(ac, rt_id)
-    jwt = (info.get("authorizerConfiguration") or {}).get("customJWTAuthorizer") or {}
-    have = list(jwt.get("allowedAudience") or [])
-    want = list(dict.fromkeys(have + client_ids))
-    env = info.get("environmentVariables") or {}
-    env_ok = env.get("COGNITO_APP_CLIENT_IDS") == ",".join(want)
-    if want == have and env_ok:
-        return f"    sub-agent {agent['agent']}: already current"
-    if not APPLY:
-        return f"    sub-agent {agent['agent']}: would set audience {want}"
-    authorizer = {"customJWTAuthorizer": {**jwt, "allowedAudience": want}}
-    runtime_inbound.update_runtime(ac, rt_id, authorizer=authorizer, info=info,
-                                   env_updates={"COGNITO_APP_CLIENT_IDS": ",".join(want)})
-    got = runtime_inbound.wait_ready(ac, rt_id)
-    aud = ((got.get("authorizerConfiguration") or {}).get("customJWTAuthorizer") or {}).get(
-        "allowedAudience") or []
-    if sorted(aud) != sorted(want) or got.get("status") != "READY":
-        raise RuntimeError(f"sub-agent {agent['agent']}: audience did not stick ({aud})")
-    return f"    sub-agent {agent['agent']}: audience now {aud}"
+    # The sub-agents are not touched: a sub-agent's door takes only the token the
+    # A2A gateway mints for it (token_exchange.sub_agent_authorizer), whichever app
+    # client the user signed in through, and its container verifies that token and
+    # no idToken. A new brand reaches them through the gateways.
 
 
 def step_bindings(table, out: dict) -> None:

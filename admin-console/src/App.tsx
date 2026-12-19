@@ -311,8 +311,8 @@ const App: React.FC = () => {
         { type: 'link' as const, text: t('nav.supportTickets'), href: '#/supportTickets' },
         { type: 'link' as const, text: t('nav.agentGuardrails'), href: '#/guardrails' },
         // Under Assess rather than Build: a scene is created by an agent at
-        // runtime, so this page is where an operator checks what exists and
-        // whether it ran — not where automations are authored.
+        // runtime, so this page is where an operator checks what exists, not
+        // where scenes are authored.
         { type: 'link' as const, text: t('tab.scenarios'), href: '#/scenarios' },
         { type: 'link' as const, text: t('tab.observability'), href: '#/observability' },
         { type: 'link' as const, text: t('tab.evaluations'), href: '#/evaluations' },

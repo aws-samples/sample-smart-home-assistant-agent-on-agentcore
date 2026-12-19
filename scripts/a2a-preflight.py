@@ -27,8 +27,9 @@ Everything checked here otherwise surfaces later and in a misleading form:
     admin sees the user as granted, the user is refused at the door
   - a skill id that pushes the group name past 128 characters cannot be granted, and
     nothing says so until someone tries
-  - `allowedClients` instead of `allowedAudience` refuses every fully granted user with
-    a message about `client_id`
+  - an authorizer with the audience and the client swapped, or with only one of the
+    two, either refuses every fully granted user with a message about `client_id` or
+    leaves the agent callable around the gateway
   - a missing `customClaims` means authorization is not happening at all, and the
     production symptom is that everything works
 

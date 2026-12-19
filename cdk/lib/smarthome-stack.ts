@@ -56,8 +56,14 @@ export class SmartHomeStack extends cdk.Stack {
       },
     });
 
+    // Managed login, not the classic hosted UI: Cognito's token endpoint refuses the
+    // token-exchange grant on a classic domain (`token_exchange_requires_managed_login`),
+    // and that grant is how the agents get a short-lived token in place of the user's
+    // idToken (see "Token exchange" below). API sign-in, federated sign-in, refresh
+    // tokens and idTokens issued before the switch are unaffected (measured 2026-12-17).
     const userPoolDomain = userPool.addDomain("SmartHomeDomain", {
       cognitoDomain: { domainPrefix: `smarthome-${cdk.Aws.ACCOUNT_ID}` },
+      managedLoginVersion: cognito.ManagedLoginVersion.NEWER_MANAGED_LOGIN,
     });
     const platformHostedUi = `${userPoolDomain.domainName}.auth.${cdk.Aws.REGION}.amazoncognito.com`;
 
@@ -128,6 +134,25 @@ export class SmartHomeStack extends cdk.Stack {
       supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.custom("AWS-B")],
     });
     awsBAppClient.node.addDependency(awsBIdentityProvider);
+
+    // A managed-login domain serves its own login page only for app clients that have
+    // a branding style; without one the page answers 403. The platform client's style
+    // is created before the domain switches version, so its page is never down.
+    // AWS-B's cannot be ordered that way (its client depends on the AWS-B IdP, whose
+    // callback URL is this domain: a cycle), and does not need to be: that client
+    // signs in with `identity_provider=AWS-B`, which redirects past the page, and
+    // federated sign-in works with no style at all (measured 2026-12-17).
+    const platformBranding = new cognito.CfnManagedLoginBranding(this, "SmartHomeAppBranding", {
+      userPoolId: userPool.userPoolId,
+      clientId: userPoolClient.userPoolClientId,
+      useCognitoProvidedValues: true,
+    });
+    userPoolDomain.node.addDependency(platformBranding);
+    new cognito.CfnManagedLoginBranding(this, "AwsBAppBranding", {
+      userPoolId: userPool.userPoolId,
+      clientId: awsBAppClient.userPoolClientId,
+      useCognitoProvidedValues: true,
+    });
 
     // ========================
     // Cognito Identity Pool (for IoT device simulator)
@@ -795,10 +820,15 @@ export class SmartHomeStack extends cdk.Stack {
     // NOT adjustable — plus 100 groups per user, plus one billable MAU per
     // membership change. See cdk/lambda/pre-token/index.py.
     //
-    // V1 (`PRE_TOKEN_GENERATION`), not V2: V1 is available on every user pool
-    // feature plan and can already override `cognito:groups` in the ID token, which
-    // is the token we send to a sub-agent. V2 would only add access-token
-    // customisation, which nothing here needs.
+    // V2. V1 can only write ID-token claims, and the tokens the gateways and the
+    // sub-agents now receive are ACCESS tokens: AgentCore Identity exchanges the
+    // user's idToken (RFC 8693) for a short-lived token bound to one audience, and
+    // the trigger runs again on that exchange. Under V1 such a token carries
+    // `cognito:groups` and no `brand`. V2 needs the Essentials plan (the pool's
+    // default). The Lambda answers in the shape of whichever version the EVENT
+    // carries, so it must be deployed before this is flipped and survives a flip
+    // back: a V2 pool given a V1-shaped answer strips every user's brand and
+    // computed groups without an error (measured 2026-12-17).
     const preTokenLambda = new lambda.Function(this, "PreTokenLambda", {
       functionName: "smarthome-pre-token",
       runtime: lambda.Runtime.PYTHON_3_12,
@@ -828,8 +858,98 @@ export class SmartHomeStack extends cdk.Stack {
       ],
       resources: ["*"],
     }));
-    userPool.addTrigger(cognito.UserPoolOperation.PRE_TOKEN_GENERATION,
-                        preTokenLambda);
+    userPool.addTrigger(cognito.UserPoolOperation.PRE_TOKEN_GENERATION_CONFIG,
+                        preTokenLambda, cognito.LambdaVersion.V2_0);
+
+    // ========================
+    // Token exchange (on-behalf-of): the agents never hold the user's idToken
+    // ========================
+    // The browser's idToken stops at the Runtime edge. Inside the container the
+    // agent holds an opaque workload access token, which AgentCore Identity exchanges
+    // (RFC 8693, impersonation) for a 5-minute ACCESS token bound to ONE audience:
+    //
+    //   orchestrator  -> smarthome-tools    the tools and web-search gateways
+    //   orchestrator  -> smarthome-a2a      the A2A gateway
+    //   A2A gateway   -> smarthome-agents   a sub-agent Runtime (per target)
+    //   sub-agent     -> smarthome-tools    the tools gateway, as the same user
+    //
+    // An audience is a resource server's identifier and lands in the token's `aud`.
+    // Each hop exchanges through its OWN app client, so a receiver can also pin who
+    // minted the token (`client_id`): a sub-agent accepts `smarthome-agents` tokens
+    // from the gateway's client only, which is what closes the direct call around
+    // the gateway. The audience alone would not, because any exchange client of the
+    // pool can request any audience (measured 2026-12-17).
+    //
+    // The pre-token trigger runs on every exchange, so the derived token carries the
+    // same `cognito:groups` and `brand` a fresh sign-in would.
+    const oboAudiences = {
+      tools: "smarthome-tools",
+      a2a: "smarthome-a2a",
+      agents: "smarthome-agents",
+    };
+    for (const [key, identifier] of Object.entries(oboAudiences)) {
+      new cognito.UserPoolResourceServer(this, `OboResourceServer${key[0].toUpperCase()}${key.slice(1)}`, {
+        userPool,
+        identifier,
+        userPoolResourceServerName: identifier,
+        scopes: [{ scopeName: "invoke", scopeDescription: "Call this audience on behalf of a signed-in user" }],
+      });
+    }
+    const oboDiscoveryUrl =
+      `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${userPool.userPoolId}/.well-known/openid-configuration`;
+    // One exchange client and one AgentCore Identity credential provider per hop.
+    // `openid` must be allowed or the derived token has no groups, which is why
+    // these are authorization-code clients; the callback is never used, and with no
+    // password or SRP flow nobody can sign in through them. Five minutes is
+    // Cognito's minimum, and a derived token never outlives the idToken behind it.
+    const oboExchange = (id: string, name: string) => {
+      const client = userPool.addClient(`${id}Client`, {
+        userPoolClientName: name,
+        generateSecret: true,
+        authFlows: {},
+        oAuth: {
+          flows: { authorizationCodeGrant: true },
+          scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+          callbackUrls: ["https://localhost/token-exchange-only"],
+        },
+        supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+        accessTokenValidity: cdk.Duration.minutes(5),
+        idTokenValidity: cdk.Duration.minutes(5),
+      });
+      (client.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = [
+        "ALLOW_TOKEN_EXCHANGE_IMPERSONATION",
+        "ALLOW_REFRESH_TOKEN_AUTH",
+      ];
+      // AgentCore Identity keeps the client secret in a Secrets Manager secret of its
+      // own; whoever calls GetResourceOauth2Token needs GetSecretValue on it
+      // (scripts/setup-obo.py grants each role its own provider only).
+      const provider = new cdk.CfnResource(this, `${id}Provider`, {
+        type: "AWS::BedrockAgentCore::OAuth2CredentialProvider",
+        properties: {
+          Name: name,
+          CredentialProviderVendor: "CustomOauth2",
+          Oauth2ProviderConfigInput: {
+            CustomOauth2ProviderConfig: {
+              OauthDiscovery: { DiscoveryUrl: oboDiscoveryUrl },
+              ClientId: client.userPoolClientId,
+              ClientSecret: client.userPoolClientSecret.unsafeUnwrap(),
+              ClientAuthenticationMethod: "CLIENT_SECRET_BASIC",
+              OnBehalfOfTokenExchangeConfig: {
+                GrantType: "TOKEN_EXCHANGE",
+                TokenExchangeGrantTypeConfig: { ActorTokenContent: "NONE" },
+              },
+            },
+          },
+        },
+      });
+      // The exchange goes to the token endpoint, which only a managed-login domain
+      // serves for this grant.
+      provider.node.addDependency(userPoolDomain);
+      return client;
+    };
+    const oboAgentClient = oboExchange("OboAgent", "smarthome-obo-agent");
+    const oboGatewayClient = oboExchange("OboA2aGateway", "smarthome-obo-a2a-gateway");
+    const oboSubAgentClient = oboExchange("OboSubAgent", "smarthome-obo-sub-agent");
 
     // ========================
     // Lambda - pre authentication (an account signs in only through its own brand)
@@ -1288,6 +1408,11 @@ export class SmartHomeStack extends cdk.Stack {
         // GATE now, so a non-conformant agent cannot be published by clicking
         // Approve.
         "bedrock-agentcore:GetAgentRuntime",
+        // Under token exchange a sub-agent's door pins the A2A gateway's exchange
+        // client (`allowedClients`). The conformance check and the published
+        // manifest read that client id off the gateway's credential provider.
+        // Read-only, and the response carries the secret's ARN, never its value.
+        "bedrock-agentcore:GetOauth2CredentialProvider",
         // CreatePolicy/UpdatePolicy fail silently without it (policy ->
         // UPDATE_FAILED, gateway serves 0 tools, API still 200): the policy
         // engine calls back into the gateway while attaching a policy. This is
@@ -1827,6 +1952,14 @@ export class SmartHomeStack extends cdk.Stack {
     // `BrandAppClientId*` output joins the runtimes' and gateways' allowedAudience.
     new cdk.CfnOutput(this, "BrandAppClientIdAwsB", { value: awsBAppClient.userPoolClientId });
     new cdk.CfnOutput(this, "AwsBIdpUserPoolId", { value: awsBIdpPool.userPoolId });
+    // Read by scripts/obo_config.py: the audiences, the exchange clients and the
+    // credential provider names (a provider is named after its client).
+    new cdk.CfnOutput(this, "OboAudienceTools", { value: oboAudiences.tools });
+    new cdk.CfnOutput(this, "OboAudienceA2a", { value: oboAudiences.a2a });
+    new cdk.CfnOutput(this, "OboAudienceAgents", { value: oboAudiences.agents });
+    new cdk.CfnOutput(this, "OboAgentClientId", { value: oboAgentClient.userPoolClientId });
+    new cdk.CfnOutput(this, "OboA2aGatewayClientId", { value: oboGatewayClient.userPoolClientId });
+    new cdk.CfnOutput(this, "OboSubAgentClientId", { value: oboSubAgentClient.userPoolClientId });
     new cdk.CfnOutput(this, "IdentityPoolId", { value: identityPool.ref });
     new cdk.CfnOutput(this, "CognitoDomain", {
       value: `${userPoolDomain.domainName}.auth.${cdk.Aws.REGION}.amazoncognito.com`,
@@ -1868,153 +2001,39 @@ export class SmartHomeStack extends cdk.Stack {
       value: `https://${skillErpDistribution.distributionDomainName}`,
     });
     // ========================
-    // Scenario runner — makes a saved scene an automation
+    // Saved scenes: stored and shown, never run on a schedule
     //
-    // EventBridge Scheduler invokes this: one schedule per time-triggered scene,
-    // plus one recurring sweep for the condition-triggered ones (a sensor
-    // threshold has no clock to fire on).
+    // A scene is a row the task-management agent writes: a trigger and a list of
+    // device actions. Nothing here executes one. There used to be a runner Lambda
+    // that EventBridge Scheduler invoked per scene, and to act for a user who was
+    // not there it kept that user's Cognito refresh token in Secrets Manager: a
+    // 30-day credential for a real person, at rest, held by a component nobody
+    // was signed in to. That is the one thing token exchange cannot make short
+    // lived, so the runner, its schedules and the stored tokens were removed
+    // rather than hardened. A scene's actions run when its owner asks for them in
+    // a chat, through the orchestrator and the Gateway, as the signed-in user.
     //
-    // The important thing about this Lambda is what it CANNOT do. It holds no IoT
-    // permission. It authenticates as the scene's owner and applies each action
-    // through the Gateway, so Cedar authorises it exactly as it authorises the
-    // same command typed into the chatbot. Calling iot-control directly would
-    // have been simpler and would have made scheduled scenes the one device path
-    // the Admin Console cannot govern: revoking a user's control_device in Tool
-    // Policy would stop their chat commands and not their 07:30 automation.
-    // ========================
-    const scenarioRunner = new lambda.Function(this, "ScenarioRunnerLambda", {
-      functionName: "smarthome-scenario-runner",
-      runtime: lambda.Runtime.PYTHON_3_12,
-      handler: "index.handler",
-      code: lambda.Code.fromAsset(path.join(__dirname, "../lambda/scenario-runner")),
-      // A sweep can touch several users' scenes, each needing a token exchange
-      // and a Gateway handshake; 15s would time out mid-run and leave half a
-      // scene applied.
-      timeout: cdk.Duration.seconds(120),
-      memorySize: 512,
-      environment: {
-        SCENARIOS_TABLE_NAME: scenariosTable.tableName,
-        DEVICE_STATE_TABLE: deviceStateTable.tableName,
-        SENSOR_HISTORY_TABLE: sensorHistoryTable.tableName,
-        USER_POOL_CLIENT_ID: userPoolClient.userPoolClientId,
-        SCENARIO_SECRET_PREFIX: "smarthome/scenario-tokens/",
-        // The Gateway URL is not known at synth time (setup-agentcore.py creates
-        // the gateway), so it is patched in afterwards like the runtime's own
-        // gateway env vars.
-        SCENARIO_GATEWAY_URL: "",
-      },
-      logRetention: logs.RetentionDays.ONE_WEEK,
-    });
-
-    scenariosTable.grantReadWriteData(scenarioRunner);
-    // The admin API reads scenes for the operator view, reconciles Scheduler
-    // against them, and — since scenes-as-code (spec 5 S6) — writes them on import.
+    // The admin API reads scenes for the operator view and, since scenes-as-code
+    // (spec 5 S6), writes them on import.
     //
     // Write was added deliberately and narrowly. Read-only was right while the
     // agent was the only author; JSON import makes the console an author too, and
     // an import that validated all six scenes and then failed every PutItem with
     // AccessDenied is exactly what read-only produced. `grantWriteData` rather
     // than a hand-written policy so the index ARNs come along, which is what the
-    // reconcile Query needs.
+    // scene list's Query needs.
+    // ========================
     scenariosTable.grantReadWriteData(adminLambda);
     adminLambda.addEnvironment("SCENARIOS_TABLE_NAME", scenariosTable.tableName);
-    adminLambda.addEnvironment("SCENARIO_SCHEDULE_GROUP", "smarthome-scenarios");
-    adminLambda.addEnvironment("SCENARIO_RUNNER_ARN", scenarioRunner.functionArn);
-    deviceStateTable.grantReadData(scenarioRunner);
-    sensorHistoryTable.grantReadData(scenarioRunner);
-
-    // Read the per-user scheduling credential, and nothing else. Scoped to the
-    // prefix so this role cannot read any other secret in the
-    // account — the refresh tokens are a real credential at rest and this is the
-    // only principal that needs them.
-    scenarioRunner.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"],
-      resources: [
-        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:smarthome/scenario-tokens/*`,
-      ],
-      conditions: { Bool: { "aws:SecureTransport": "true" } },
-    }));
-    // The secrets are encrypted with a dedicated customer-managed key, so the
-    // Secrets Manager grant above is not sufficient on its own — GetSecretValue
-    // fails with AccessDeniedException from KMS, which surfaces as "no usable
-    // scheduling credential" and looks like a missing secret rather than a missing
-    // permission. Scoped by `kms:ViaService` so this role cannot use the key for
-    // anything except decrypting through Secrets Manager.
-    scenarioRunner.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["kms:Decrypt", "kms:DescribeKey"],
-      resources: [`arn:aws:kms:${this.region}:${this.account}:key/*`],
-      conditions: {
-        StringEquals: {
-          "kms:ViaService": `secretsmanager.${this.region}.amazonaws.com`,
-        },
-      },
-    }));
-    // cognito-idp:InitiateAuth with REFRESH_TOKEN_AUTH is an unauthenticated API
-    // — it needs no IAM permission — so there is deliberately no Cognito grant
-    // here. The credential IS the refresh token, which is why it is the thing
-    // being protected.
-
     // ========================
-    // Scheduler — a group to hold the per-scenario schedules, and the role it
-    // assumes to invoke the runner. The admin API creates and deletes the
-    // schedules themselves, because a scene is created at runtime by an agent.
+    // Scheduler: the group the admin API's own sweep runs in
+    //
+    // Named for the scenes it was created for and kept under that name and logical
+    // id: renaming a schedule group replaces it, and the A2A grant sweep below
+    // lives in it. No per-scene schedule is created in it any more.
     // ========================
     const scheduleGroup = new scheduler.CfnScheduleGroup(this, "ScenarioScheduleGroup", {
       name: "smarthome-scenarios",
-    });
-
-    const schedulerRole = new iam.Role(this, "ScenarioSchedulerRole", {
-      roleName: "smarthome-scenario-scheduler",
-      assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com", {
-        conditions: {
-          // Confused-deputy guard: only this account's schedules may assume it.
-          StringEquals: { "aws:SourceAccount": this.account },
-        },
-      }),
-      description: "Lets EventBridge Scheduler invoke the scenario runner",
-    });
-    schedulerRole.addToPolicy(new iam.PolicyStatement({
-      actions: ["lambda:InvokeFunction"],
-      resources: [scenarioRunner.functionArn],
-    }));
-
-    // The condition sweep: one schedule for every sensor and device-state
-    // trigger in the deployment. Five minutes is the sampling period of the
-    // simulator's sensor, so a shorter interval would re-evaluate the same
-    // reading, and a longer one would miss a threshold crossing that reverses.
-    new scheduler.CfnSchedule(this, "ScenarioConditionSweep", {
-      name: "smarthome-scenario-sweep",
-      groupName: scheduleGroup.name,
-      flexibleTimeWindow: { mode: "OFF" },
-      scheduleExpression: "rate(5 minutes)",
-      target: {
-        arn: scenarioRunner.functionArn,
-        roleArn: schedulerRole.roleArn,
-        input: JSON.stringify({ mode: "sweep" }),
-      },
-    });
-
-    // The solar recompute. A sunrise trigger's clock time moves a minute or two a
-    // day and depends on the owner's coordinates, so its schedule has to be
-    // rewritten rather than declared once.
-    //
-    // 00:10 UTC, not midnight: a schedule at exactly 00:00 competes with every
-    // other cron in the account for Scheduler's attention, and ten minutes of
-    // slack costs nothing here because the earliest sunrise it could affect is
-    // hours away. Declared in CDK rather than created by the admin API because
-    // unlike a per-scene schedule this one is infrastructure — it exists whether
-    // or not any solar scene does.
-    new scheduler.CfnSchedule(this, "ScenarioSolarRecompute", {
-      name: "smarthome-scenario-solar",
-      groupName: scheduleGroup.name,
-      flexibleTimeWindow: { mode: "OFF" },
-      scheduleExpression: "cron(10 0 * * ? *)",
-      scheduleExpressionTimezone: "UTC",
-      target: {
-        arn: scenarioRunner.functionArn,
-        roleArn: schedulerRole.roleArn,
-        input: JSON.stringify({ mode: "solar" }),
-      },
     });
 
     // Registry record transitions into the admin API. AWS Agent Registry publishes
@@ -2053,8 +2072,8 @@ export class SmartHomeStack extends cdk.Stack {
     //
     // On a schedule as well as inline on our own write paths, because the approval
     // flow itself happens in the AgentCore Registry console: the most common status
-    // change of all is one the admin API never sees. Five minutes matches the
-    // scenario sweep, and the steady state costs one ListGroups and no writes.
+    // change of all is one the admin API never sees. Every five minutes, and the
+    // steady state costs one ListGroups and no writes.
     const a2aSweepRole = new iam.Role(this, "A2ASweepSchedulerRole", {
       roleName: "smarthome-a2a-sweep-scheduler",
       assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com", {
@@ -2080,84 +2099,7 @@ export class SmartHomeStack extends cdk.Stack {
       },
     });
 
-    // The runner needs to WRITE schedules for the solar recompute above — the one
-    // thing it does that is not "apply a scene's actions". Scoped to the same group
-    // and, unlike the admin API's grant, without DeleteSchedule: this pass moves
-    // existing schedules and creates missing ones, and reconciliation (which is
-    // what deleting is for) stays the admin API's job. A runner that could delete
-    // schedules could disable a user's automation from inside the execution path.
-    scenarioRunner.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["scheduler:CreateSchedule", "scheduler:UpdateSchedule",
-                "scheduler:GetSchedule"],
-      resources: [
-        `arn:aws:scheduler:${this.region}:${this.account}:schedule/smarthome-scenarios/*`,
-        `arn:aws:scheduler:${this.region}:${this.account}:schedule-group/smarthome-scenarios`,
-      ],
-    }));
-    scenarioRunner.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["iam:PassRole"],
-      resources: [schedulerRole.roleArn],
-      conditions: { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } },
-    }));
-    scenarioRunner.addEnvironment("SCENARIO_SCHEDULE_GROUP", scheduleGroup.name!);
-    // Composed from the literal function name rather than `scenarioRunner.functionArn`.
-    // Passing the token makes the function's own definition depend on its own ARN,
-    // which CloudFormation rejects as a circular dependency — and it does so by
-    // naming every resource in the cycle (about eighty of them here), which points
-    // at the API Gateway methods rather than at the one line that caused it.
-    scenarioRunner.addEnvironment(
-      "SCENARIO_RUNNER_ARN",
-      `arn:aws:lambda:${this.region}:${this.account}:function:smarthome-scenario-runner`,
-    );
-    scenarioRunner.addEnvironment("SCENARIO_SCHEDULER_ROLE_ARN", schedulerRole.roleArn);
-    // The owner's coordinates live on their `__settings__` row. Read-only, and the
-    // runner has no reason to write anything in the skills table — that table also
-    // holds the permission and prompt rows that govern the agents.
-    skillsTable.grantReadData(scenarioRunner);
-    scenarioRunner.addEnvironment("SKILLS_TABLE_NAME", skillsTable.tableName);
-    // Reading that row needs the owner's EMAIL, and a scene row carries their
-    // Cognito SUB — the two key spaces this deployment has always had (see
-    // shared/user_settings.py). ListUsers with a `sub = "..."` filter bridges them.
-    // Read-only on the one pool: this cannot create, disable or modify a user.
-    scenarioRunner.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["cognito-idp:ListUsers"],
-      resources: [userPool.userPoolArn],
-    }));
-    scenarioRunner.addEnvironment("COGNITO_USER_POOL_ID", userPool.userPoolId);
-
-    // Scheduler management, scoped to the one group. The admin API creates a
-    // schedule per time-triggered scene; it has no reason to touch schedules
-    // anywhere else in the account.
-    adminLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["scheduler:CreateSchedule", "scheduler:UpdateSchedule",
-                "scheduler:DeleteSchedule", "scheduler:GetSchedule"],
-      resources: [
-        `arn:aws:scheduler:${this.region}:${this.account}:schedule/smarthome-scenarios/*`,
-        `arn:aws:scheduler:${this.region}:${this.account}:schedule-group/smarthome-scenarios`,
-      ],
-    }));
-    // ListSchedules authorizes against `schedule/*/*` even when the call passes
-    // GroupName — it is a list operation, so the resource is the collection rather
-    // than any one schedule. Scoping it to the group is rejected with
-    // AccessDeniedException naming `schedule/*/*`, so it gets its own statement.
-    // Read-only, and the group filter still limits what comes back.
-    adminLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["scheduler:ListSchedules", "scheduler:ListScheduleGroups"],
-      resources: [`arn:aws:scheduler:${this.region}:${this.account}:schedule/*/*`],
-    }));
-    // Creating a schedule means handing Scheduler a role to assume, and IAM
-    // requires the caller to be allowed to pass it. Scoped to that one role, so
-    // this cannot be used to pass a more privileged one.
-    adminLambda.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["iam:PassRole"],
-      resources: [schedulerRole.roleArn],
-      conditions: { StringEquals: { "iam:PassedToService": "scheduler.amazonaws.com" } },
-    }));
-    adminLambda.addEnvironment("SCENARIO_SCHEDULER_ROLE_ARN", schedulerRole.roleArn);
-
-    new cdk.CfnOutput(this, "ScenarioRunnerLambdaArn", { value: scenarioRunner.functionArn });
     new cdk.CfnOutput(this, "ScenarioScheduleGroupName", { value: scheduleGroup.name! });
-    new cdk.CfnOutput(this, "ScenarioSchedulerRoleArn", { value: schedulerRole.roleArn });
 
     new cdk.CfnOutput(this, "SkillErpApiUrl", { value: skillErpApi.url });
 

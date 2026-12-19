@@ -146,7 +146,7 @@ def test_a_verified_callers_tools_receive_the_utterance_and_a_refused_one_never_
 
     fake = types.ModuleType("common.user_identity")
     fake.UserTokenError = type("UserTokenError", (Exception,), {})
-    fake.verify_user_token = lambda tok: {
+    fake.verify_exchanged_token = lambda tok, audiences, client_ids: {
         "sub": "sub-alice", "email": "", "cognito:groups": [f"a2a-{agent}.*"]}
 
     @contextlib.contextmanager

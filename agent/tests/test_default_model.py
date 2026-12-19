@@ -65,14 +65,21 @@ def test_restore_script_default_model():
 
 
 def test_setup_script_does_not_hardcode_the_model_id_inline():
-    """Both env writes must go through the constant, or one gets missed."""
+    """The env write must go through the constant.
+
+    There is one write now, the post-deploy runtime patch. agentcore.json no
+    longer declares runtime environment variables (`agentcore migrate` removes
+    that field from a 1.x project), so the second write this test used to
+    count is gone on purpose.
+    """
     source = SETUP_PY.read_text(encoding="utf-8")
     inline = re.findall(r'"MODEL_ID":\s*"([^"]+)"', source)
     assert not inline, (
-        f"setup-agentcore.py hardcodes MODEL_ID at {inline}; use DEFAULT_MODEL_ID "
-        "so both env writes stay in agreement")
-    assert source.count('"MODEL_ID": DEFAULT_MODEL_ID') >= 1
+        f"setup-agentcore.py hardcodes MODEL_ID at {inline}; use DEFAULT_MODEL_ID")
     assert 'existing_env["MODEL_ID"] = DEFAULT_MODEL_ID' in source
+    assert '"MODEL_ID": DEFAULT_MODEL_ID' not in source, (
+        "setup-agentcore.py declares MODEL_ID in agentcore.json again; the "
+        "post-deploy patch owns the runtime environment")
 
 
 def test_create_agent_still_routes_through_model_provider():

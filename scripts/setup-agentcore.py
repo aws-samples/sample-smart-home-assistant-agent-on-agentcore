@@ -5,7 +5,7 @@ Uses the agentcore CLI which handles CloudFormation deployment via its own CDK s
 
 Prerequisites:
   - CDK stack (SmartHomeAssistantStack) already deployed
-  - agentcore CLI installed (pip install strands-agents-builder)
+  - agentcore CLI 1.7.0 or newer (npm install -g @aws/agentcore@latest)
   - boto3 installed
 """
 
@@ -22,7 +22,10 @@ import boto3
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # The inbound auth of the end-user-facing runtimes; one definition, read back.
+import agentcore_project  # noqa: E402
+import exchange_ops  # noqa: E402
 import runtime_inbound  # noqa: E402
+import token_exchange  # noqa: E402
 # Binds each per-user tool's `user_id` argument to the verified caller (Cedar).
 import tool_binding  # noqa: E402
 import admin_credentials  # noqa: E402
@@ -52,6 +55,10 @@ REGISTRY_CLIENT = "agent-registry-control"
 # as REGISTRY_CLIENT above: this script does not import the agent tree.
 # agent/tests/test_default_model.py holds the copies in agreement.
 DEFAULT_MODEL_ID = "us.anthropic.claude-sonnet-4-6"
+
+# The CLI projects are created by scripts/agentcore_project.py: an empty CLI 1.x
+# project plus one bring-your-own-code runtime, named the way CLI 0.x named
+# things. The code the CLI would generate is never used; agent/ is copied in.
 
 
 def get_stack_outputs():
@@ -1239,7 +1246,7 @@ WEBSEARCH_CONNECTOR_VERSION = "1.2.0"
 
 
 def _ensure_websearch_gateway(tools_gateway_id: str, discovery_url: str,
-                              client_id: str, region: str) -> dict:
+                              audience: str, region: str) -> dict:
     """Provision the web-search gateway and its connector target. Idempotent.
 
     A SECOND gateway, in a DIFFERENT region, for one tool. Both halves of that are
@@ -1250,7 +1257,9 @@ def _ensure_websearch_gateway(tools_gateway_id: str, discovery_url: str,
         the us-west-2 tools gateway even though every other tool is.
 
     It reuses the tools gateway's service role (IAM is global) and its Cognito
-    authorizer config, so the same end-user idToken authorizes both. That the
+    authorizer config, `audience` included (the tools exchange audience), so the
+    token an agent exchanged for the tools gateway authorizes both and a user's
+    idToken authorizes neither. That the
     discovery URL names a us-west-2 user pool while the gateway lives in us-east-1
     is fine and is verified live — the URL is just HTTPS.
 
@@ -1323,7 +1332,7 @@ def _ensure_websearch_gateway(tools_gateway_id: str, discovery_url: str,
                 authorizerType="CUSTOM_JWT",
                 authorizerConfiguration={"customJWTAuthorizer": {
                     "discoveryUrl": discovery_url,
-                    "allowedAudience": [client_id],
+                    "allowedAudience": [audience],
                 }},
             )
             gw_id = resp["gatewayId"]
@@ -1405,6 +1414,12 @@ def _ensure_bundles_runtime(primary_runtime_id: str, primary_runtime_arn: str,
     headers_cfg = primary.get("requestHeaderConfiguration")
     fs_cfg = primary.get("filesystemConfigurations")
 
+    # Neither arm allowlists `Authorization`: the idToken stops at the edge. Whatever
+    # the primary happens to carry, the copy is made without it.
+    allow = runtime_inbound.header_allowlist(
+        (headers_cfg or {}).get("requestHeaderAllowlist"))
+    headers_cfg = {"requestHeaderAllowlist": allow} if allow else None
+
     bundles_name = "smarthome_bundles"
 
     # Look up existing
@@ -1417,6 +1432,16 @@ def _ensure_bundles_runtime(primary_runtime_id: str, primary_runtime_arn: str,
                 break
         if found_id:
             break
+
+    # The role is the text runtime's, and a CLI 1.x deploy lets only that runtime
+    # assume it (runtime_inbound, "What a CLI 1.x deploy leaves behind").
+    admitted = runtime_inbound.admit_runtimes(
+        boto3.client("iam", region_name=region), role_arn.split("/")[-1], region,
+        runtime_inbound.role_account(role_arn),
+        [primary["agentRuntimeName"], bundles_name])
+    if admitted:
+        print(f"  [bundles-runtime] role trust now also admits {admitted}")
+        time.sleep(10)  # IAM propagation before the runtime is created with it
 
     bundles_env = dict(primary.get("environmentVariables", {}))
     bundles_env["ENABLE_BUNDLE_HOOK"] = "1"
@@ -1465,6 +1490,9 @@ def _ensure_bundles_runtime(primary_runtime_id: str, primary_runtime_arn: str,
         print(f"  [bundles-runtime] Updated {bundles_name} runtimeId={rt_id}")
     if auth:
         runtime_inbound.verify_inbound(ac, rt_id, auth, "bundles runtime")
+    # The two arms share one role, and its token-exchange grant names the
+    # workload identity of each.
+    _grant_runtime_exchange(ac, [primary, ac.get_agent_runtime(agentRuntimeId=rt_id)])
 
     return {"runtimeId": rt_id, "runtimeArn": rt_arn}
 
@@ -1504,11 +1532,40 @@ def _stop_recorded_sessions(kind: str, runtime_arn: str, table_name: str,
         print(f"  Warning: {kind} session invalidation skipped: {e}")
 
 
+def _grant_runtime_exchange(ac, infos: list) -> None:
+    """Grant the role these runtimes share the right to exchange through the
+    agent's provider."""
+    role = infos[0]["roleArn"].split("/")[-1]
+    iam = boto3.client("iam", region_name=REGION)
+    exchange_ops.grant(iam, ac, role, [exchange_ops.workload_identity_arn(i) for i in infos],
+                       token_exchange.AGENT_PROVIDER)
+    print(f"  {token_exchange.ROLE_POLICY_NAME} on {role} ({token_exchange.AGENT_PROVIDER})")
+
+
+# CLI 1.x: no flags. It asks nothing unless the project declares no resources,
+# where `--yes` would mean "delete the stack"; stdin is closed so that even then
+# it cannot wait on a prompt.
+AGENTCORE_DEPLOY = "agentcore deploy < /dev/null"
+
+
+def _add_lambda_target(name: str, lambda_arn: str, schema_file: str) -> str:
+    """The `agentcore add gateway-target` command for a Lambda target. CLI 1.x takes
+    the target as the JSON object it stores in agentcore.json."""
+    target = json.dumps({
+        "name": name, "targetType": "lambdaFunctionArn",
+        "lambdaFunctionArn": {"lambdaArn": lambda_arn, "toolSchemaFile": schema_file},
+    })
+    return (f"agentcore add gateway-target --gateway SmartHomeGateway "
+            f"--target-configuration '{target}'")
+
+
 def _declare_jwt_in_agentcore_json(rt: dict, authorizer: dict) -> None:
     """Write the CUSTOM_JWT inbound into an agentcore.json runtime entry.
 
     The CLI's schema spells it `customJwtAuthorizer` and keeps the header allowlist
     at the runtime level; CLI 0.26 preserves both through `agentcore deploy`.
+    `Authorization` is taken out of that allowlist: declared, every deploy would
+    hand the container the user's idToken again (scripts/token_exchange.py).
     """
     jwt = authorizer["customJWTAuthorizer"]
     rt["authorizerType"] = "CUSTOM_JWT"
@@ -1516,7 +1573,11 @@ def _declare_jwt_in_agentcore_json(rt: dict, authorizer: dict) -> None:
         "discoveryUrl": jwt["discoveryUrl"],
         "allowedAudience": list(jwt["allowedAudience"]),
     }}
-    rt["requestHeaderAllowlist"] = list(runtime_inbound.HEADER_ALLOWLIST)
+    allow = runtime_inbound.header_allowlist(rt.get("requestHeaderAllowlist"))
+    if allow:
+        rt["requestHeaderAllowlist"] = allow
+    else:
+        rt.pop("requestHeaderAllowlist", None)
 
 
 def main():
@@ -1528,17 +1589,28 @@ def main():
     outputs = get_stack_outputs()
     account_id = get_account_id()
     user_pool_id = outputs["UserPoolId"]
-    client_id = outputs["UserPoolClientId"]
     # Every app client whose users may call the runtimes: the platform client
     # plus one per brand that signs in through its own client.
     runtime_client_ids = runtime_inbound.client_ids_from_outputs(outputs)
     runtime_authorizer = runtime_inbound.jwt_authorizer(
         REGION, user_pool_id, runtime_client_ids)
-    # Read by agent/user_identity.py, which verifies the token a second time.
+    # Read by agent/user_identity.py, which verifies the token the container
+    # exchanged for. No app-client list: the container accepts no idToken.
     runtime_identity_env = {
         "COGNITO_USER_POOL_ID": user_pool_id,
-        "COGNITO_APP_CLIENT_IDS": ",".join(runtime_client_ids),
     }
+    # Token exchange (scripts/token_exchange.py): the runtimes get the OBO_*
+    # variables, never have `Authorization` on their header allowlist, and their
+    # roles may exchange through the agent's provider. It is the only way the
+    # container learns who is calling, so a stack without it stops here.
+    try:
+        exchange = token_exchange.settings(outputs)
+    except token_exchange.NotProvisioned as exc:
+        sys.exit(f"ERROR: {exc}")
+    runtime_exchange_env = token_exchange.orchestrator_env(exchange)
+    # What the tools and web-search gateways accept: tokens exchanged for them and
+    # nothing else. An app client here would let the browser's idToken call tools.
+    tools_gateway_audience = token_exchange.gateway_audiences(exchange, "tools")[0]
     lambda_arn = outputs["IoTControlLambdaArn"]
     discovery_lambda_arn = outputs["IoTDiscoveryLambdaArn"]
     # Read half of the device link and the navigation lookup. Both are registered
@@ -1561,14 +1633,17 @@ def main():
     # Step 1: Create agentcore project (with default agent)
     # --------------------------------------------------------
     print("\n[1/8] Creating agentcore project...")
+    # Before anything is deleted: a stack that CLI 0.x deployed has to be migrated
+    # from the very directory the next lines remove.
+    agentcore_project.require_cli()
+    for name in ("smarthome", "smarthomevoice"):
+        agentcore_project.refuse_unmigrated(REGION, name)
     if os.path.exists(AGENTCORE_DIR):
         shutil.rmtree(AGENTCORE_DIR)
     os.makedirs(AGENTCORE_DIR)
 
-    r = run("agentcore create --name smarthome --defaults", cwd=AGENTCORE_DIR)
-    if r.returncode != 0:
-        raise Exception("agentcore create failed")
-    project_dir = os.path.join(AGENTCORE_DIR, "smarthome")
+    project_dir = str(agentcore_project.new_runtime_project(
+        AGENTCORE_DIR, "smarthome", protocol="HTTP", region=REGION))
 
     # --------------------------------------------------------
     # Step 2: Replace default agent code with our SmartHome agent
@@ -1604,7 +1679,8 @@ def main():
     # Exclude tests/ and __pycache__/ from the CodeZip — keeps the container
     # small and avoids shipping test-only imports (pytest) to production.
     shutil.copytree(agent_code_src, default_app,
-                    ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
+                    ignore=shutil.ignore_patterns(
+                        "tests", "__pycache__", "*.pyc", *agentcore_project.NOT_SHIPPED))
 
     # Patch agentcore.json: set entrypoint, JWT auth, env vars
     config_file = os.path.join(project_dir, "agentcore", "agentcore.json")
@@ -1615,14 +1691,16 @@ def main():
         rt = config["runtimes"][0]
         rt["entrypoint"] = "agent.py"
         # CUSTOM_JWT: AgentCore Identity validates the user's idToken at the edge
-        # and the container reads it as `Authorization` (agent/caller.py). Declared
+        # and keeps it; the container exchanges the workload token (agent/caller.py). Declared
         # here as well as patched after deploy, because `agentcore deploy` rewrites
         # the runtime from this file and would otherwise put it back on AWS_IAM.
         _declare_jwt_in_agentcore_json(rt, runtime_authorizer)
-        rt["environmentVariables"] = {
-            "MODEL_ID": DEFAULT_MODEL_ID,
-            "AWS_REGION": REGION,
-        }
+        # No environment here (`envVars` in a CLI 1.x project,
+        # `environmentVariables` in a 0.x one). It is written after the deploy,
+        # with the values that are only known then, and a model id declared here
+        # would go stale the first time an admin changed the model.
+        rt.pop("envVars", None)
+        rt.pop("environmentVariables", None)
 
     with open(config_file, "w") as f:
         json.dump(config, f, indent=2)
@@ -1665,16 +1743,31 @@ def main():
     # --------------------------------------------------------
     # Step 4: Add AgentCore Gateway
     # --------------------------------------------------------
-    print("\n[4/8] Adding AgentCore Gateway (JWT auth for per-user tool control)...")
+    print("\n[4/8] Adding AgentCore Gateway (JWT auth, exchanged tokens only)...")
+    gateway_authorizer = json.dumps({"customJwtAuthorizer": {
+        "discoveryUrl": discovery_url,
+        "allowedAudience": [tools_gateway_audience],
+    }})
     r = run(
-        f'agentcore add gateway --name SmartHomeGateway '
-        f'--authorizer-type CUSTOM_JWT '
-        f'--discovery-url {discovery_url} '
-        f'--allowed-audience {client_id}',
+        f"agentcore add gateway --name SmartHomeGateway "
+        f"--authorizer-type CUSTOM_JWT "
+        f"--authorizer-configuration '{gateway_authorizer}'",
         cwd=project_dir,
     )
     if r.returncode != 0:
         raise Exception("Failed to add gateway")
+    # Semantic tool search: on by default in CLI 0.x, off in 1.x, and a gateway
+    # only takes it at creation. The flag (`--enable-semantic-search`) insists on
+    # `--protocol-type MCP`, which is not what the 0.x gateways were created
+    # with, so the field is set in the project file, the way `agentcore migrate`
+    # writes it for an existing gateway.
+    with open(config_file) as f:
+        config = json.load(f)
+    for gw in config.get("agentCoreGateways", []):
+        if gw.get("name") == "SmartHomeGateway":
+            gw["enableSemanticSearch"] = True
+    with open(config_file, "w") as f:
+        json.dump(config, f, indent=2)
 
     # --------------------------------------------------------
     # Step 5: Add Lambda target to gateway
@@ -1707,14 +1800,7 @@ def main():
             },
         }], f, indent=2)
 
-    r = run(
-        f'agentcore add gateway-target --name SmartHomeDeviceControl '
-        f'--gateway SmartHomeGateway '
-        f'--type lambda-function-arn '
-        f'--lambda-arn {lambda_arn} '
-        f'--tool-schema-file tools.json',
-        cwd=project_dir,
-    )
+    r = run(_add_lambda_target("SmartHomeDeviceControl", lambda_arn, "tools.json"), cwd=project_dir)
     if r.returncode != 0:
         raise Exception("Failed to add gateway target")
 
@@ -1722,14 +1808,7 @@ def main():
     with open(os.path.join(project_dir, "discovery-tools.json"), "w") as f:
         json.dump(_discover_devices_tool_schema(), f, indent=2)
 
-    r = run(
-        f'agentcore add gateway-target --name SmartHomeDeviceDiscovery '
-        f'--gateway SmartHomeGateway '
-        f'--type lambda-function-arn '
-        f'--lambda-arn {discovery_lambda_arn} '
-        f'--tool-schema-file discovery-tools.json',
-        cwd=project_dir,
-    )
+    r = run(_add_lambda_target("SmartHomeDeviceDiscovery", discovery_lambda_arn, "discovery-tools.json"), cwd=project_dir)
     if r.returncode != 0:
         raise Exception("Failed to add discovery gateway target")
 
@@ -1739,14 +1818,8 @@ def main():
         with open(os.path.join(project_dir, "kb-query-tools.json"), "w") as f:
             json.dump(_kb_tool_schema(), f, indent=2)
 
-        r = run(
-            f'agentcore add gateway-target --name SmartHomeKnowledgeBase '
-            f'--gateway SmartHomeGateway '
-            f'--type lambda-function-arn '
-            f'--lambda-arn {kb_query_lambda_arn} '
-            f'--tool-schema-file kb-query-tools.json',
-            cwd=project_dir,
-        )
+        r = run(_add_lambda_target("SmartHomeKnowledgeBase", kb_query_lambda_arn,
+                                   "kb-query-tools.json"), cwd=project_dir)
         if r.returncode != 0:
             print("  Warning: Failed to add KB query gateway target (non-fatal)")
 
@@ -1755,9 +1828,8 @@ def main():
     # --------------------------------------------------------
     print("\n[6/8] Adding evaluator...")
     r = run(
-        'agentcore add evaluator --name SmartHomeQuality '
+        'agentcore add evaluator llm-as-a-judge --name SmartHomeQuality '
         '--level SESSION '
-        '--type llm-as-a-judge '
         '--model us.anthropic.claude-sonnet-4-20250514-v1:0 '
         '--rating-scale 1-5-quality '
         '--instructions "Evaluate the smart home assistant response. '
@@ -1776,10 +1848,9 @@ def main():
     print("\n[7/8] Adding online evaluation config...")
     r = run(
         'agentcore add online-eval --name SmartHomeOnlineEval '
-        '--runtime smarthome '
-        '--evaluator SmartHomeQuality '
-        '--sampling-rate 100 '
-        '--enable-on-create',
+        '--agent smarthome '
+        '--evaluators SmartHomeQuality '
+        '--sampling-rate 100',   # enabled on create by default
         cwd=project_dir,
     )
     if r.returncode != 0:
@@ -1789,7 +1860,7 @@ def main():
     # Step 8: Deploy all AgentCore resources
     # --------------------------------------------------------
     print("\n[8/8] Deploying AgentCore resources...")
-    r = run("agentcore deploy -y --verbose", cwd=project_dir)
+    r = run(AGENTCORE_DEPLOY, cwd=project_dir)
 
     # --------------------------------------------------------
     # Post-deploy: fetch IDs from AgentCore CFN stack outputs
@@ -2063,7 +2134,7 @@ def main():
             websearch_info = _ensure_websearch_gateway(
                 tools_gateway_id=gateway_id,
                 discovery_url=discovery_url,
-                client_id=client_id,
+                audience=tools_gateway_audience,
                 region=REGION,
             )
         except Exception as e:
@@ -2128,12 +2199,20 @@ def main():
                   "recall will be inactive (the other three strategies still work)")
         # Runtime auth: CUSTOM_JWT. The browser sends the user's idToken as a
         # Bearer (WebSocket: as the `base64UrlBearerAuthorization` subprotocol),
-        # AgentCore Identity validates it, and the container reads the verified
-        # token from `Authorization` (agent/caller.py) and forwards it to the
-        # gateways. This replaced AWS_IAM, which was chosen when CUSTOM_JWT on /ws
+        # AgentCore Identity validates it and keeps it, and the container
+        # exchanges its workload access token for the tokens the gateways accept
+        # (agent/caller.py). This replaced AWS_IAM, which was chosen when CUSTOM_JWT on /ws
         # failed with 424; re-measured 2026-10-02 on platform V2, JWT works for
         # /invocations and /ws alike, including from a real browser.
         existing_env.update(runtime_identity_env)
+        existing_env.update(runtime_exchange_env)
+        # The bundles runtime, if it exists, runs under the same role: the grant
+        # is replaced as a whole and must keep naming it.
+        _grant_runtime_exchange(ac, [rt_info] + [
+            ac.get_agent_runtime(agentRuntimeId=r["agentRuntimeId"])
+            for page in ac.get_paginator("list_agent_runtimes").paginate()
+            for r in page.get("agentRuntimes", [])
+            if r.get("agentRuntimeName") == "smarthome_bundles"])
         runtime_inbound.update_runtime(
             ac, runtime_id, authorizer=runtime_authorizer,
             env_updates=existing_env, info=rt_info,
@@ -2286,10 +2365,8 @@ def main():
             shutil.rmtree(voice_project_parent)
         os.makedirs(voice_project_parent)
 
-        r = run("agentcore create --name smarthomevoice --defaults", cwd=voice_project_parent)
-        if r.returncode != 0:
-            raise Exception("agentcore create smarthomevoice failed")
-        voice_project_dir = os.path.join(voice_project_parent, "smarthomevoice")
+        voice_project_dir = str(agentcore_project.new_runtime_project(
+            voice_project_parent, "smarthomevoice", protocol="HTTP", region=REGION))
 
         # Replace default agent code with our agent/ directory — same source as
         # text runtime but with voice_agent.py as entrypoint (see single-package
@@ -2298,7 +2375,8 @@ def main():
         if os.path.exists(voice_default_app):
             shutil.rmtree(voice_default_app)
         shutil.copytree(agent_code_src, voice_default_app,
-                        ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
+                        ignore=shutil.ignore_patterns(
+                        "tests", "__pycache__", "*.pyc", *agentcore_project.NOT_SHIPPED))
 
         # Patch agentcore.json: entrypoint, env vars, AWS_IAM auth (/ws needs it)
         voice_config_file = os.path.join(voice_project_dir, "agentcore", "agentcore.json")
@@ -2310,10 +2388,8 @@ def main():
             # CUSTOM_JWT, as on the text runtime; the browser sends the idToken
             # as the WebSocket subprotocol (chatbot/src/voice/VoiceClient.ts).
             _declare_jwt_in_agentcore_json(vrt, runtime_authorizer)
-            vrt["environmentVariables"] = {
-                "AWS_REGION": REGION,
-                "DISABLE_ADOT": "1",
-            }
+            vrt.pop("envVars", None)  # written after the deploy
+            vrt.pop("environmentVariables", None)
         with open(voice_config_file, "w") as vf:
             json.dump(voice_config, vf, indent=2)
 
@@ -2322,7 +2398,7 @@ def main():
             json.dump([{"name": "default", "region": REGION, "account": account_id}], vf, indent=2)
 
         print("\n  Deploying smarthomevoice runtime...")
-        r = run("agentcore deploy -y --verbose", cwd=voice_project_dir)
+        r = run(AGENTCORE_DEPLOY, cwd=voice_project_dir)
 
         # Same benign-non-zero handling as the text runtime (see the long note
         # at the text `agentcore deploy` above): the CLI can exit non-zero on a
@@ -2375,6 +2451,8 @@ def main():
             voice_env.update(runtime_inbound.memory_env(existing_env))
 
             voice_env.update(runtime_identity_env)
+            voice_env.update(runtime_exchange_env)
+            _grant_runtime_exchange(ac, [v_rt_info])
             runtime_inbound.update_runtime(
                 ac, voice_runtime_id, authorizer=runtime_authorizer,
                 env_updates=voice_env, info=v_rt_info,
