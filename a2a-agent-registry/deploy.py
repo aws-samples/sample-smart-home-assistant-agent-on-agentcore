@@ -643,13 +643,20 @@ def agentcore_deploy(agent: str, project_dir: Path, state: dict[str, Any]) -> di
                 f"{token_exchange.SUB_AGENT_PROVIDER} only")
     elif exchange_ops.revoke(boto3.client("iam"), role_name):
         log(f"  [{agent}] {token_exchange.ROLE_POLICY_NAME} removed")
+    # The door also names the A2A gateway itself, so a token its client minted is
+    # refused unless the gateway is what forwards it. On a fresh install there is no
+    # gateway to name yet; setup-a2a-gateway.py pins the door when it creates one.
+    a2a_gateway = exchange_ops.a2a_gateway(ac)
     authorizer = token_exchange.sub_agent_authorizer(
-        _authorizer_config(agent, discovery_url), exchange)
-    log(f"  [{agent}] door LOCKED to the A2A gateway's exchange client "
-        f"(audience {authorizer['allowedAudience']}); gateway target: {target_mode}"
+        _authorizer_config(agent, discovery_url), exchange,
+        (a2a_gateway or {}).get("gatewayArn") or "")
+    log(f"  [{agent}] door LOCKED: {token_exchange.door_summary(authorizer)}; "
+        f"gateway target: {target_mode}"
         + ("" if target_mode == token_exchange.EXCHANGING else
            "  <-- NOT exchanging yet: every delegation is refused until "
-           "scripts/setup-obo.py --apply converts the target"))
+           "scripts/setup-obo.py --apply converts the target")
+        + ("" if a2a_gateway else
+           "  <-- no A2A gateway yet: scripts/setup-a2a-gateway.py pins this door to it"))
     update_kwargs = dict(
         agentRuntimeId=runtime_id,
         agentRuntimeArtifact=rt_info["agentRuntimeArtifact"],
@@ -942,8 +949,9 @@ def _authorizer_config(agent: str, discovery_url: str) -> dict[str, Any]:
     the authorizer refuses it: only a token that names a user gets through.
 
     WHICH token that is, is not decided here. `token_exchange.sub_agent_authorizer`
-    adds `allowedAudience` (the sub-agents' exchange audience) and `allowedClients`
-    (the A2A gateway's exchange client). Until 2026-12 this function listed the app
+    adds `allowedAudience` (the sub-agents' exchange audience), `allowedClients`
+    (the A2A gateway's exchange client) and `allowedWorkloadConfiguration` (the A2A
+    gateway itself, so the token is only good on a request the gateway forwarded). Until 2026-12 this function listed the app
     clients as the audience, which made the door open to the user's own idToken;
     no app client is named for a sub-agent any more.
     """

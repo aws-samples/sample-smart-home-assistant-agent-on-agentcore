@@ -285,3 +285,34 @@ def test_the_retired_m2m_headers_are_not_published():
     assert allow == ["Authorization"]
     assert "X-A2A-Allowed-Skills" not in allow
     assert "X-SuperApp-User-Token" not in allow
+
+
+# ---------------------------------------------------------------------------
+# The gateway pin: published when the deployment can name its gateway
+# ---------------------------------------------------------------------------
+
+GATEWAY_ARN = "arn:aws:bedrock-agentcore:us-west-2:123:gateway/smarthome-a2a-gw-abc123"
+
+
+def test_the_gateway_pin_is_published_in_the_shape_the_checker_accepts():
+    m = _build(exchange={**EXCHANGE, "gateway": GATEWAY_ARN})
+    a = m["authorizer"]
+    assert a["allowedWorkloadConfiguration"] == conf.gateway_only(GATEWAY_ARN)
+    assert a["template"]["customJWTAuthorizer"]["allowedWorkloadConfiguration"] == \
+        a["allowedWorkloadConfiguration"]
+    assert "Transaction token required" in a["allowedWorkloadConfigurationNote"]
+    assert json.loads(json.dumps(m)) == m
+
+
+def test_without_a_gateway_arn_nothing_about_the_pin_is_published():
+    """An absent field, not an empty one: `{"hostingEnvironments": []}` copied into a
+    runtime is a restriction nobody chose."""
+    text = json.dumps(_build())
+    assert "allowedWorkloadConfiguration" not in text
+
+
+def test_the_pin_is_additive_and_does_not_move_the_version():
+    """A consumer pinned to this major keeps working: a door without the field is
+    still admitted by the gateway and still passes the check (INFO)."""
+    assert _build(exchange={**EXCHANGE, "gateway": GATEWAY_ARN})["manifestVersion"] == \
+        _build()["manifestVersion"]

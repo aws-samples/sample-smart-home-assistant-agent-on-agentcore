@@ -157,7 +157,9 @@ def build(*, region: str, registry_id: str, user_pool_id: str,
     gateway's exchange client. Both are REQUIRED and a missing one raises
     `ValueError`. They are the door, and a manifest published with a hole there has
     a third party configure an authorizer that either admits nobody or admits
-    anyone who can exchange a token.
+    anyone who can exchange a token. `exchange["gateway"]`, the A2A gateway's ARN,
+    is published as `authorizer.allowedWorkloadConfiguration` when known and left
+    out when not (an additive field, so the version does not move).
 
     `gateway_url` is optional and omitted when empty: publishing a blank field would
     read like a broken deployment rather than an unused option.
@@ -209,6 +211,19 @@ def build(*, region: str, registry_id: str, user_pool_id: str,
                 "deployment that can exchange tokens can ask for this audience, so "
                 "the audience alone leaves your agent callable around the gateway, "
                 "past its policies and its audit trail."),
+            # Present when the deployment has an A2A gateway to name. The client
+            # above says who MINTED the token; this says who must be PRESENTING it.
+            **({"allowedWorkloadConfiguration":
+                    authorizer_template["allowedWorkloadConfiguration"],
+                "allowedWorkloadConfigurationNote": (
+                    "Set it as published. Your runtime then answers only a request "
+                    "the A2A gateway forwarded: the same token on a direct call is "
+                    "refused with \"Transaction token required\". Without it, a "
+                    "principal that can use the gateway's credential provider can call "
+                    "your agent around the gateway. It needs nothing from your "
+                    "container, and it works because the gateway's targets exchange "
+                    "tokens rather than pass the caller's through.")}
+               if "allowedWorkloadConfiguration" in authorizer_template else {}),
             "claimName": conf.CLAIM_NAME,
             "claimValueType": conf.CLAIM_VALUE_TYPE,
             "claimMatchOperator": conf.CLAIM_OPERATOR,

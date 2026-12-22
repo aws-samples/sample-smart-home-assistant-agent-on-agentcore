@@ -406,6 +406,32 @@ def check_authorizer(card: dict, authorizer: dict, manifest: dict) -> list[dict]
                 "exchange client of the deployment is accepted and the agent can be "
                 f"called around the A2A gateway. Set allowedClients to {want_clients}"))
 
+    # The gateway itself, when the manifest names it. Absent from a manifest whose
+    # deployment has no A2A gateway yet, and then there is nothing to hold a door to.
+    want_gateways = [str(e.get("arn")) for e in
+                     (_dig(manifest, "authorizer.allowedWorkloadConfiguration.hostingEnvironments")
+                      or []) if isinstance(e, dict) and e.get("arn")]
+    if want_gateways:
+        awc = jwt.get("allowedWorkloadConfiguration") or {}
+        have_arns = [str(e.get("arn")) for e in (awc.get("hostingEnvironments") or [])
+                     if isinstance(e, dict) and e.get("arn")]
+        have_names = [str(n) for n in (awc.get("workloadIdentities") or []) if n]
+        pinned = any(a in have_arns or a.rsplit("/", 1)[-1] in have_names
+                     for a in want_gateways)
+        if (have_arns or have_names) and not pinned:
+            findings.append(_finding(
+                "wrong-gateway", BLOCK,
+                f"allowedWorkloadConfiguration lists {have_arns + have_names} and not "
+                f"the A2A gateway {want_gateways}; the runtime refuses the gateway's "
+                "requests, so every delegation is refused"))
+        elif not pinned:
+            findings.append(_finding(
+                "gateway-not-pinned", NOTE,
+                "allowedWorkloadConfiguration is not set, so a token minted through the "
+                "A2A gateway's exchange client also opens this agent on a direct call, "
+                "past the gateway's policies and audit trail. Set "
+                f"hostingEnvironments to {[{'arn': a} for a in want_gateways]}"))
+
     claims = list(jwt.get("customClaims") or [])
     if not claims:
         findings.append(_finding(

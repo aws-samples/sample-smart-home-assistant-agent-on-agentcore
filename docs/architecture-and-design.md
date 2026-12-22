@@ -1016,7 +1016,8 @@ Browser --idToken--> Runtime edge (CUSTOM_JWT validates it and KEEPS it;
                                             v  aud smarthome-agents
                                        Sub-agent Runtime
                                        (allowedAudience [smarthome-agents],
-                                        allowedClients  [the gateway's client])
+                                        allowedClients  [the gateway's client],
+                                        allowedWorkloadConfiguration [the A2A gateway])
                                             |  provider smarthome-obo-sub-agent
                                             v  aud smarthome-tools
                                        tools gateway, as the same user
@@ -1027,8 +1028,8 @@ Browser --idToken--> Runtime edge (CUSTOM_JWT validates it and KEEPS it;
 | Resource servers (the three audiences), one exchange app client and one AgentCore Identity credential provider per hop, Managed Login, the V2 pre-token trigger | `cdk/lib/smarthome-stack.ts` ("Token exchange (on-behalf-of)") |
 | Names and shapes every writer shares: env, the sub-agent door, target credentials, the role policy | `scripts/token_exchange.py` (pure, tested); AWS calls in `scripts/exchange_ops.py` |
 | Orchestrator runtimes: `OBO_*` env, no `Authorization` on the allowlist, the role's grant | `scripts/restore-text-runtime-config.py` (and `setup-agentcore.py`) |
-| Sub-agents: `OBO_*` env, the door, the role's grant | `a2a-agent-registry/deploy.py` |
-| Gateways: audiences, A2A targets that exchange, locking the doors | `scripts/setup-obo.py` (one direction only) |
+| Sub-agents: `OBO_*` env, the door (audience, client, the gateway it is pinned to), the role's grant | `a2a-agent-registry/deploy.py` |
+| Gateways: audiences, A2A targets that exchange, locking the doors | `scripts/setup-obo.py` (one direction only; `--rolling` changes one door at a time); `scripts/setup-a2a-gateway.py` pins the doors on a fresh install, where the gateway is created after the sub-agents |
 | The exchange itself | `shared/obo.py` (copied to `agent/` and `a2a-agent-registry/common/`) |
 | Reading identity from a derived token, the only verifier there is | `user_identity.verify_exchanged_token`; `agent/caller.py`, `a2a-agent-registry/common/server.py` |
 | Calling a door as an agent would, from an operator's machine | `scripts/operator_exchange.py` (needs IAM rights on the credential providers) |
@@ -1043,12 +1044,36 @@ for the first row, `.e2e/obo-live/doors.py` for the rest):
 | `smarthome-tools` (orchestrator or sub-agent) | accepted | refused | refused |
 | `smarthome-a2a` (orchestrator) | refused | accepted | refused |
 | `smarthome-agents` minted by the orchestrator's client | refused | refused | **refused** (`allowedClients`) |
-| `smarthome-agents` minted by the gateway's client | refused | refused | accepted |
+| `smarthome-agents` minted by the gateway's client | refused | refused | **refused** (`allowedWorkloadConfiguration`); accepted only when the A2A gateway forwards it |
 
 The fourth row is why the door pins the client as well as the audience: any
 exchange client of the pool can ask Cognito for any audience, so the audience alone
 would let the orchestrator mint a sub-agent token itself and call the runtime
 around the gateway, past its Cedar policies, guardrails and audit trail.
+
+The fifth row is why the door also names the gateway. `allowedClients` says who
+minted a token, not who presents it: a principal with IAM rights on the gateway's
+credential provider (an operator, or a role that was granted too much) can mint the
+very token the gateway sends and call the runtime with it. With
+`allowedWorkloadConfiguration.hostingEnvironments` set to the A2A gateway's ARN the
+runtime answers such a call with 401 "Transaction token required: authorizer has
+AllowedWorkloadConfiguration configured", and answers the same token when the
+gateway forwards it. It needs nothing from the container. It works because the
+targets exchange (`OAUTH`, `TOKEN_EXCHANGE`): the gateway then authenticates to the
+runtime itself, which is what makes AgentCore stamp the request as coming from it.
+Under JWT passthrough the same setting refused the gateway too (§9.13.5).
+`shared/a2a_conformance.py` reports a door that names another gateway as CLOSED
+(`wrong-gateway`) and one that names none as INFO (`gateway-not-pinned`): the agent
+works, and no token a user or another agent can obtain gets in.
+
+The list is about which gateway, not about what the token says. Measured
+2026-12-22 with a throwaway second gateway that copied the A2A gateway in
+everything a door checks (the same JWT authorizer, a target exchanging through the
+same credential provider, so the token it presented had the right audience and the
+right client): the runtime answered 401 "Transaction token authorization evaluated
+and denied", while the same request through the A2A gateway was answered. The
+wording differs from the direct call's "Transaction token required": the second
+gateway did stamp its request, and the runtime read the stamp and refused it.
 
 **Claims survive the exchange.** The pre-token trigger runs on every exchange
 (`TokenGeneration_TokenExchange`), so a derived token carries the `cognito:groups`
@@ -5642,8 +5667,7 @@ AllowedWorkloadConfiguration configured". A throwaway gateway with an
 gateway stamps the workload "transaction token" only when it authenticates to the
 runtime itself (IAM SigV4, or an OAuth token from a credential provider), and either
 replaces the end user's idToken, the very token every sub-agent authorizes on.
-`scripts/close-front-doors.py` encodes this: it refuses to close a door whose target
-is JWT_PASSTHROUGH. The ways to close it, each with its price:
+The ways to close it, each with its price:
 
 1. The gateway signs with IAM and passes the user as `runtimeUserId`
    (`InvokeAgentRuntimeForUser`), with a resource policy allowing only the gateway
@@ -5656,7 +5680,18 @@ is JWT_PASSTHROUGH. The ways to close it, each with its price:
    `common/server.py`, so the path does not matter. Not closed, but nothing is lost
    by skipping the gateway.
 
-Not done here; the demo accepts the risk as described above.
+That was the state until 2026-12-17. Token exchange (§8.3.1) is the second of
+these in a stricter form: the gateway authenticates with an OAuth credential
+provider, and what it presents is not a second token riding along but the user's
+own identity re-minted for the sub-agents' audience, so the container still
+verifies a token that names the user. The idToken no longer opens any door, and
+since the gateway now authenticates to the runtime itself, the documented closure
+fits: re-measured 2026-12-21 on the energy-optimization runtime and then applied to
+all ten sub-agents, `allowedWorkloadConfiguration` naming the A2A gateway lets the
+gateway's requests through and refuses a direct call even with the token the
+gateway itself would send. The setting is part of the door every writer produces
+(`token_exchange.sub_agent_authorizer`), so there is no separate script to close
+the doors and none to open them.
 
 #### 9.13.6 An enterprise gateway in front of the orchestrator
 

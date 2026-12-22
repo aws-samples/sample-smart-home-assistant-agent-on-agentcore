@@ -339,7 +339,8 @@ def test_without_the_credential_provider_no_target_is_created(idx):
     control.create_gateway_target.assert_not_called()
     assert body["created"] == []
     assert any("setup-obo.py" in e and "third-party-agent" in e for e in body["errors"])
-    assert exchange == {"audience": "smarthome-agents", "client": "", "providerArn": ""}
+    assert exchange == {"audience": "smarthome-agents", "client": "", "providerArn": "",
+                        "gateway": ""}
 
 
 def test_an_unreadable_provider_is_not_cached(idx):
@@ -352,6 +353,104 @@ def test_an_unreadable_provider_is_not_cached(idx):
         assert idx._a2a_exchange()["client"] == "gw-exchange-client"
     idx._a2a_exchange_cache.clear()
     assert control.get_oauth2_credential_provider.call_count == 2
+
+
+def _gateway_control(arn_or_error):
+    control = MagicMock()
+    control.get_oauth2_credential_provider.return_value = PROVIDER
+    control.get_paginator.return_value.paginate.return_value = [
+        {"items": [{"name": idx_name, "gatewayId": "G1"} for idx_name in ("smarthome-a2a-gw",)]}]
+    if isinstance(arn_or_error, Exception):
+        control.get_gateway.side_effect = arn_or_error
+    else:
+        control.get_gateway.return_value = {"gatewayArn": arn_or_error}
+    return control
+
+
+def _clear_gateway_caches(idx):
+    idx._a2a_exchange_cache.clear()
+    idx._a2a_gateway_arn_cache["arn"] = ""
+    idx._a2a_gateway_id_cache["id"] = ""
+
+
+GATEWAY_ARN = "arn:aws:bedrock-agentcore:us-west-2:123:gateway/G1"
+
+
+def test_the_exchange_names_the_gateway_a_door_must_be_pinned_to(idx):
+    """What the conformance rule and the manifest read to say "only on a request this
+    gateway forwarded". Found by name, like the gateway's id and URL."""
+    assert idx.A2A_GATEWAY_NAME == "smarthome-a2a-gw"
+    control = _gateway_control(GATEWAY_ARN)
+    _clear_gateway_caches(idx)
+    try:
+        with patch.object(idx, "agentcore_control", control):
+            assert idx._a2a_exchange() == {
+                "audience": "smarthome-agents", "client": "gw-exchange-client",
+                "providerArn": PROVIDER_ARN, "gateway": GATEWAY_ARN}
+        control.get_gateway.assert_called_once_with(gatewayIdentifier="G1")
+    finally:
+        _clear_gateway_caches(idx)
+
+
+def test_an_unreadable_gateway_leaves_the_pin_unjudged_not_wrong(idx):
+    """"" is "unknown": the conformance rule then says nothing about the pin. A
+    failed lookup must not turn ten correctly pinned agents into findings, and it is
+    not remembered, so the next request asks again."""
+    control = _gateway_control(RuntimeError("AccessDenied"))
+    _clear_gateway_caches(idx)
+    try:
+        with patch.object(idx, "agentcore_control", control):
+            assert idx._a2a_gateway_arn() == ""
+            control.get_gateway.side_effect = None
+            control.get_gateway.return_value = {"gatewayArn": GATEWAY_ARN}
+            assert idx._a2a_gateway_arn() == GATEWAY_ARN
+            assert idx._a2a_gateway_arn() == GATEWAY_ARN
+        assert control.get_gateway.call_count == 2
+    finally:
+        _clear_gateway_caches(idx)
+
+
+def _route(idx, handler, arn_or_error):
+    control = _gateway_control(arn_or_error)
+    control.get_agent_runtime.return_value = {"authorizerConfiguration": {}}
+    _clear_gateway_caches(idx)
+    try:
+        with patch.object(idx, "agentcore_control", control), \
+                patch.object(idx, "_fetch_a2a_records", return_value=[]), \
+                patch.object(idx, "COGNITO_USER_POOL_ID", "us-west-2_pool"), \
+                patch.object(idx, "_a2a_gateway_url", return_value=GW_HOST):
+            result = handler({})
+    finally:
+        _clear_gateway_caches(idx)
+    return result["statusCode"], json.loads(result["body"])
+
+
+def test_the_published_manifest_names_the_gateway_a_door_is_pinned_to(idx):
+    """The handler, not the builder: it once rebuilt the exchange from two of its
+    keys, so the gateway was looked up, every unit test of the builder passed, and
+    the live manifest still told agent teams nothing about the pin."""
+    status, manifest = _route(idx, idx.get_a2a_manifest, GATEWAY_ARN)
+    assert status == 200
+    want = {"hostingEnvironments": [{"arn": GATEWAY_ARN}]}
+    assert manifest["authorizer"]["allowedWorkloadConfiguration"] == want
+    assert manifest["authorizer"]["template"]["customJWTAuthorizer"][
+        "allowedWorkloadConfiguration"] == want
+    assert PROVIDER_ARN not in json.dumps(manifest)
+
+
+def test_a_manifest_is_still_published_when_the_gateway_cannot_be_named(idx):
+    status, manifest = _route(idx, idx.get_a2a_manifest, RuntimeError("AccessDenied"))
+    assert status == 200
+    assert "allowedWorkloadConfiguration" not in json.dumps(manifest)
+
+
+def test_the_conformance_report_says_which_gateway_it_judged_against(idx):
+    """A clean report means "pinned" only if the gateway was known. Echoing it is
+    what tells the two apart."""
+    status, body = _route(idx, idx.check_a2a_conformance, GATEWAY_ARN)
+    assert status == 200 and body["expected"]["tokenExchange"]["gateway"] == GATEWAY_ARN
+    status, body = _route(idx, idx.check_a2a_conformance, RuntimeError("AccessDenied"))
+    assert status == 200 and body["expected"]["tokenExchange"]["gateway"] == ""
 
 
 def test_the_target_credentials_are_the_ones_the_setup_script_writes(idx):

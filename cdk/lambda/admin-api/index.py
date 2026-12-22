@@ -2857,8 +2857,11 @@ def check_a2a_conformance(_event=None):
         # `appClientId` is listed for the opposite reason it once was: these are
         # the clients a sub-agent's door must NOT name.
         "expected": {"discoveryUrl": discovery_url, "appClientId": app_client,
+                     # `gateway` is "" when the A2A gateway could not be found,
+                     # and then no row was judged on whether its door names it.
                      "tokenExchange": {"audience": exchange["audience"],
-                                       "client": exchange["client"]}},
+                                       "client": exchange["client"],
+                                       "gateway": exchange.get("gateway") or ""}},
     })
 
 
@@ -2923,14 +2926,44 @@ _A2A_EXCHANGE_TTL_SECONDS = 300
 _a2a_exchange_cache: dict = {}
 
 
+_a2a_gateway_arn_cache: dict = {"arn": ""}
+
+
+def _a2a_gateway_arn() -> str:
+    """The A2A gateway's ARN, or "" when there is none or it cannot be read.
+
+    Found by name like its id and its URL, for the same reason: no env var survives
+    a cdk deploy that changes this Lambda's declared environment. Cached per
+    container once found; a failure is not cached.
+    """
+    if _a2a_gateway_arn_cache["arn"]:
+        return _a2a_gateway_arn_cache["arn"]
+    try:
+        gateway_id = _a2a_gateway_id()
+        if not gateway_id:
+            return ""
+        arn = agentcore_control.get_gateway(gatewayIdentifier=gateway_id).get("gatewayArn") or ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("could not read the A2A gateway's ARN: %s", exc)
+        return ""
+    _a2a_gateway_arn_cache["arn"] = arn
+    return arn
+
+
 def _a2a_exchange() -> dict:
-    """What a sub-agent's door must admit: `{"audience", "client", "providerArn"}`.
+    """What a sub-agent's door must admit:
+    `{"audience", "client", "providerArn", "gateway"}`.
 
     The audience is the deployment's constant. The client id and the provider ARN are
     read from the A2A gateway's credential provider; both are "" when it cannot be
     read, and each caller decides what that means: the conformance rule skips the
     client check rather than reporting a wrong one, the manifest refuses to publish a
     door it cannot pin, and no gateway target is created without the provider.
+
+    `gateway` is the A2A gateway's ARN, which a door names in
+    `allowedWorkloadConfiguration` so that it answers only what the gateway forwarded
+    (measured 2026-12-21). "" when the gateway cannot be found: the conformance rule
+    then says nothing about it and the manifest leaves the field out.
 
     This used to be read off the gateway's targets, and was None when they passed the
     caller's token through. That made "what we expect" follow "what happens to be
@@ -2952,7 +2985,7 @@ def _a2a_exchange() -> dict:
         logger.warning("could not read the A2A gateway's credential provider %s: %s",
                        A2A_EXCHANGE_PROVIDER, exc)
     found = {"audience": A2A_EXCHANGE_AUDIENCE, "client": client,
-             "providerArn": provider_arn}
+             "providerArn": provider_arn, "gateway": _a2a_gateway_arn()}
     if client and provider_arn:
         # Only a complete answer is cached: a throttled read must not pin "unknown"
         # for five minutes.
@@ -3011,7 +3044,11 @@ def get_a2a_manifest(_event=None):
         discovery_url=_discovery_url(),
         gateway_url=_a2a_gateway_url(records),
         grant_grace_seconds=registry_ns.grant_grace_seconds(),
-        exchange={"audience": exchange["audience"], "client": exchange["client"]},
+        # The provider's ARN stays here: it names an account resource a third
+        # party has no use for. The gateway's ARN is published, because their door
+        # has to name it.
+        exchange={"audience": exchange["audience"], "client": exchange["client"],
+                  "gateway": exchange.get("gateway") or ""},
     )
     return response(200, manifest)
 

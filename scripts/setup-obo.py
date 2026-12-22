@@ -11,11 +11,13 @@ env, header allowlist and role are written by the script that deploys it
       opens the Runtime edge and nothing behind it)
   [3] the A2A gateway targets exchange instead of passing the caller's token through
   [4] each sub-agent's door accepts only what its target sends: the sub-agents'
-      audience, from the gateway's exchange client
+      audience, from the gateway's exchange client, on a request the A2A gateway
+      itself forwarded (`allowedWorkloadConfiguration`)
 
     ./venv/bin/python scripts/setup-obo.py            # report, change nothing
     ./venv/bin/python scripts/setup-obo.py --apply    # converge everything
     ./venv/bin/python scripts/setup-obo.py --apply --agent user-files   # [3] [4] for one
+    ./venv/bin/python scripts/setup-obo.py --apply --rolling            # [4] one door at a time
 
 One direction only. Whatever state a gateway, target or door is in (an install
 that predates token exchange has passthrough targets and gateways that accept an
@@ -47,7 +49,6 @@ import boto3
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exchange_ops  # noqa: E402
-import runtime_inbound  # noqa: E402
 import token_exchange  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -153,31 +154,16 @@ def step_targets(ac, gateway: dict, s, agents: list[str], apply: bool) -> None:
                 raise RuntimeError(f"target {name} did not take {want}")
 
 
-def _door(ac, entry: dict, s, apply: bool) -> str:
-    agent, rt_id = entry["agent"], entry["runtimeId"]
-    info = runtime_inbound.wait_ready(ac, rt_id)
-    jwt = (info.get("authorizerConfiguration") or {}).get("customJWTAuthorizer") or {}
-    want = token_exchange.sub_agent_authorizer(jwt, s)
-    if want == jwt:
-        return f"    {agent}: already locked"
-    if not apply:
-        return (f"    {agent}: audience {jwt.get('allowedAudience')} clients "
-                f"{jwt.get('allowedClients') or '-'} -> would be locked")
-    # receives_bearer: a sub-agent's container reads the gateway's derived token.
-    runtime_inbound.update_runtime(ac, rt_id, authorizer={"customJWTAuthorizer": want},
-                                   info=info, receives_bearer=True)
-    got = runtime_inbound.wait_ready(ac, rt_id)
-    got_jwt = (got.get("authorizerConfiguration") or {}).get("customJWTAuthorizer") or {}
-    if got.get("status") != "READY" or got_jwt != want:
-        raise RuntimeError(f"{agent}: door did not stick ({got.get('status')}, {got_jwt})")
-    return f"    {agent}: now locked (audience {want['allowedAudience']})"
-
-
-def step_doors(ac, entries: list[dict], s, apply: bool) -> None:
+def step_doors(ac, entries: list[dict], s, gateway: dict, apply: bool,
+               one_at_a_time: bool = False) -> None:
     log("[4] sub-agent doors")
-    # In parallel: a platform-V2 runtime update takes minutes.
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for line in pool.map(lambda e: _door(ac, e, s, apply), entries):
+    # In parallel by default: a platform-V2 runtime update takes minutes, and on an
+    # install being converged the doors refuse everything until it is done anyway.
+    # A runtime refuses delegations while it updates, so `--rolling` changes one
+    # door at a time and the others keep answering.
+    with ThreadPoolExecutor(max_workers=1 if one_at_a_time else 8) as pool:
+        for line in pool.map(
+                lambda e: exchange_ops.lock_door(ac, e, s, gateway["gatewayArn"], apply), entries):
             log(line)
 
 
@@ -186,6 +172,9 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--agent", action="append", default=[],
                     help="limit steps [3] and [4] to these agents")
+    ap.add_argument("--rolling", action="store_true",
+                    help="change one sub-agent's door at a time (a runtime refuses "
+                         "delegations for a few minutes while it updates)")
     args = ap.parse_args(argv)
 
     cdk = _load(ROOT / "cdk-outputs.json")
@@ -212,7 +201,7 @@ def main(argv=None) -> int:
     step_gateway_role(ac, boto3.client("iam", region_name=REGION), gateway, args.apply)
     step_audiences(ac, state, gateway, s, args.apply)
     step_targets(ac, gateway, s, wanted, args.apply)
-    step_doors(ac, entries, s, args.apply)
+    step_doors(ac, entries, s, gateway, args.apply, args.rolling)
     return 0
 
 

@@ -17,6 +17,7 @@ import json
 import time
 from typing import Any
 
+import runtime_inbound
 import token_exchange
 
 A2A_GATEWAY_NAME = "smarthome-a2a-gw"  # scripts/setup-a2a-gateway.py
@@ -170,3 +171,42 @@ def wait_targets(ac, gateway_id: str, names: list[str]) -> dict[str, str]:
             return states
         time.sleep(2)
     return states
+
+
+# ---------------------------------------------------------------------------
+# Sub-agent doors
+# ---------------------------------------------------------------------------
+
+def lock_door(ac, entry: dict, s: token_exchange.Settings, gateway_arn: str, apply: bool) -> str:
+    """Put one sub-agent runtime's authorizer in the closed shape. Returns a log line.
+
+    `entry` is a deployed-state.json agent (`agent`, `runtimeId`). The shape is
+    `token_exchange.sub_agent_authorizer`: the sub-agents' audience, from the A2A
+    gateway's exchange client, on a request that gateway forwarded. Used by
+    setup-obo.py (converging an older install) and by setup-a2a-gateway.py (a fresh
+    install deploys the sub-agents before the gateway exists, so their doors cannot
+    name it until now).
+    """
+    agent, rt_id = entry["agent"], entry["runtimeId"]
+    info = runtime_inbound.wait_ready(ac, rt_id)
+    jwt = (info.get("authorizerConfiguration") or {}).get("customJWTAuthorizer") or {}
+    want = token_exchange.sub_agent_authorizer(jwt, s, gateway_arn)
+    if want == jwt:
+        return f"    {agent}: already locked ({token_exchange.door_summary(jwt)})"
+    if not apply:
+        return (f"    {agent}: {token_exchange.door_summary(jwt)} -> would be locked "
+                f"({token_exchange.door_summary(want)})")
+    # receives_bearer: a sub-agent's container reads the gateway's derived token.
+    # Without it the updater takes `Authorization` off the allowlist and the agent
+    # answers every delegation with "no skill grant".
+    runtime_inbound.update_runtime(ac, rt_id, authorizer={"customJWTAuthorizer": want},
+                                   info=info, receives_bearer=True)
+    got = runtime_inbound.wait_ready(ac, rt_id)
+    got_jwt = (got.get("authorizerConfiguration") or {}).get("customJWTAuthorizer") or {}
+    allow = ((got.get("requestHeaderConfiguration") or {}).get("requestHeaderAllowlist")) or []
+    if got.get("status") != "READY" or got_jwt != want:
+        raise RuntimeError(f"{agent}: door did not stick ({got.get('status')}, {got_jwt})")
+    if "Authorization" not in allow:
+        raise RuntimeError(f"{agent}: `Authorization` is off the header allowlist ({allow}); "
+                           "the container cannot read the caller and refuses every delegation")
+    return f"    {agent}: now locked ({token_exchange.door_summary(want)})"

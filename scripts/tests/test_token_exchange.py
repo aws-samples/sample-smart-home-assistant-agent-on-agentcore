@@ -39,7 +39,10 @@ def test_no_writer_has_a_switch_back_to_the_idtoken():
     """The rollback switches are gone by name; a new one should have to be argued for."""
     assert not hasattr(tx, "FORWARD_IDTOKEN_ENV")
     assert list(inspect.signature(tx.settings).parameters) == ["cdk_out"]
-    assert list(inspect.signature(tx.sub_agent_authorizer).parameters) == ["jwt", "s"]
+    # `gateway_arn` narrows the door further (to the gateway itself); it has no value
+    # that widens it back to a browser-held token.
+    assert list(inspect.signature(tx.sub_agent_authorizer).parameters) == [
+        "jwt", "s", "gateway_arn"]
     assert list(inspect.signature(tx.gateway_audiences).parameters) == ["s", "kind"]
     assert list(inspect.signature(tx.a2a_target_credentials).parameters) == ["s", "provider_arn"]
     for fn in (runtime_inbound.update_runtime, runtime_inbound.inbound_problems,
@@ -78,6 +81,50 @@ def test_a_door_that_took_idtokens_is_closed_by_the_next_write():
                    {**JWT, "allowedAudience": ["smarthome-agents"], "allowedClients": ["old"]}):
         assert tx.sub_agent_authorizer(before, S) == {
             **JWT, "allowedAudience": ["smarthome-agents"], "allowedClients": ["gw-c"]}
+
+
+GW_ARN = "arn:aws:bedrock-agentcore:us-west-2:123:gateway/smarthome-a2a-gw-abc"
+
+
+def test_a_door_is_pinned_to_the_gateway_that_fronts_it():
+    """`allowedClients` says who minted the token; this says who must present it."""
+    out = tx.sub_agent_authorizer(JWT, S, GW_ARN)
+    assert out == {**JWT, "allowedAudience": ["smarthome-agents"], "allowedClients": ["gw-c"],
+                   "allowedWorkloadConfiguration": {"hostingEnvironments": [{"arn": GW_ARN}]}}
+    assert "allowedWorkloadConfiguration" not in JWT  # not modified
+
+
+def test_the_pin_is_rewritten_not_merged():
+    """A door pinned to a gateway that no longer exists refuses every delegation, so
+    the write names THE gateway rather than adding it to whatever was there."""
+    stale = {**JWT, "allowedWorkloadConfiguration": {
+        "hostingEnvironments": [{"arn": GW_ARN + "-old"}], "workloadIdentities": ["x"]}}
+    assert tx.sub_agent_authorizer(stale, S, GW_ARN)["allowedWorkloadConfiguration"] == \
+        tx.gateway_only(GW_ARN)
+
+
+def test_without_a_gateway_the_door_carries_no_pin_at_all():
+    """Fresh install: the sub-agents are deployed before the gateway exists. A pin
+    copied from the last read would name something this writer never chose."""
+    stale = {**JWT, "allowedWorkloadConfiguration": tx.gateway_only(GW_ARN)}
+    assert "allowedWorkloadConfiguration" not in tx.sub_agent_authorizer(stale, S)
+    with pytest.raises(ValueError):
+        tx.gateway_only("")
+
+
+def test_the_pin_has_one_shape_in_both_modules_that_write_or_judge_it():
+    """`scripts/` writes the door, `shared/` judges it and publishes it; neither can
+    import the other. A drift here is a door the deploy writes and the check rejects."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "shared"))
+    import a2a_conformance
+    assert tx.gateway_only(GW_ARN) == a2a_conformance.gateway_only(GW_ARN)
+    assert a2a_conformance.pinned_gateways(tx.sub_agent_authorizer(JWT, S, GW_ARN)) == \
+        ([GW_ARN], [])
+
+
+def test_the_door_summary_says_when_no_gateway_is_pinned():
+    assert "smarthome-a2a-gw-abc" in tx.door_summary(tx.sub_agent_authorizer(JWT, S, GW_ARN))
+    assert "ANY caller" in tx.door_summary(tx.sub_agent_authorizer(JWT, S))
 
 
 def test_gateways_behind_the_entry_points_take_their_exchange_audience_only():
@@ -236,3 +283,82 @@ def test_the_update_drops_the_app_client_list_nothing_reads_any_more():
                                    overrides={"environmentVariables": {
                                        "KEEP": "1", "COGNITO_APP_CLIENT_ID": "app1"}})
     assert ac.sent["environmentVariables"] == {"KEEP": "1"}
+
+
+# ---------------------------------------------------------------------------
+# lock_door: the one writer of a sub-agent's door on an existing runtime
+# ---------------------------------------------------------------------------
+
+class _LiveRuntime(_FakeControl):
+    """A runtime that applies what it is sent, the way the service does (a full PUT:
+    a field left out of the update is gone afterwards)."""
+
+    def __init__(self, jwt, allow=("Authorization",), lose_header=False):
+        super().__init__()
+        self.info = {"status": "READY", "roleArn": "r", "environmentVariables": {},
+                     "authorizerConfiguration": {"customJWTAuthorizer": dict(jwt)}}
+        if allow:
+            self.info["requestHeaderConfiguration"] = {"requestHeaderAllowlist": list(allow)}
+        self.lose_header = lose_header
+
+    def get_agent_runtime(self, agentRuntimeId):
+        return dict(self.info)
+
+    def update_agent_runtime(self, **kwargs):
+        super().update_agent_runtime(**kwargs)
+        self.info = {"status": "READY", **{k: v for k, v in kwargs.items()
+                                           if k != "agentRuntimeId"}}
+        if self.lose_header:
+            self.info.pop("requestHeaderConfiguration", None)
+
+
+ENTRY = {"agent": "energy-optimization", "runtimeId": "rt"}
+
+
+def _lock(ac, apply, gateway=None):
+    import exchange_ops
+    return exchange_ops.lock_door(ac, ENTRY, S, GW_ARN if gateway is None else gateway, apply)
+
+
+def test_a_dry_run_says_what_would_change_and_sends_nothing():
+    ac = _LiveRuntime(tx.sub_agent_authorizer(JWT, S))
+    line = _lock(ac, apply=False)
+    assert "would be locked" in line and "ANY caller" in line and "smarthome-a2a-gw-abc" in line
+    assert ac.sent is None
+
+
+def test_locking_pins_the_gateway_and_keeps_the_bearer_header():
+    ac = _LiveRuntime(tx.sub_agent_authorizer(JWT, S))
+    assert "now locked" in _lock(ac, apply=True)
+    assert ac.sent["authorizerConfiguration"] == {
+        "customJWTAuthorizer": tx.sub_agent_authorizer(JWT, S, GW_ARN)}
+    assert ac.sent["requestHeaderConfiguration"] == {"requestHeaderAllowlist": ["Authorization"]}
+
+
+def test_a_locked_door_is_left_alone():
+    """Every update costs the agent a few minutes of refused delegations."""
+    ac = _LiveRuntime(tx.sub_agent_authorizer(JWT, S, GW_ARN))
+    assert "already locked" in _lock(ac, apply=True)
+    assert ac.sent is None
+
+
+def test_a_door_that_lost_its_bearer_header_is_an_error_not_a_success():
+    """Measured 2026-12-21: an update that dropped `Authorization` from the allowlist
+    left the door correct and the agent answering HTTP 200 "no skill grant" to every
+    delegation. The door reading back right is not enough to call it locked."""
+    ac = _LiveRuntime(tx.sub_agent_authorizer(JWT, S), lose_header=True)
+    with pytest.raises(RuntimeError, match="Authorization"):
+        _lock(ac, apply=True)
+
+
+def test_the_read_only_network_field_is_not_echoed_back():
+    """'Agents created after 2026-06-11 cannot modify requireServiceS3Endpoint' —
+    even passing back the value GetAgentRuntime returned. Every door update goes
+    through this, and one of the ten sub-agents (user-files) is a VPC runtime."""
+    kwargs = {"networkConfiguration": {"networkMode": "VPC", "networkModeConfig": {
+        "subnets": ["s"], "securityGroups": ["g"], "requireServiceS3Endpoint": False}}}
+    runtime_inbound._drop_read_only_network_fields(kwargs)
+    assert kwargs["networkConfiguration"]["networkModeConfig"] == {"subnets": ["s"], "securityGroups": ["g"]}
+    public = {"networkConfiguration": {"networkMode": "PUBLIC"}}
+    runtime_inbound._drop_read_only_network_fields(public)
+    assert public == {"networkConfiguration": {"networkMode": "PUBLIC"}}

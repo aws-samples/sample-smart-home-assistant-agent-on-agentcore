@@ -577,3 +577,73 @@ def test_under_exchange_an_open_front_door_blocks_and_names_the_fix(card, exchan
     findings = pf.check_authorizer(card, authorizer, exchange_manifest)
     assert [(f["code"], f["severity"]) for f in findings] == [("front-door-open", pf.BLOCK)]
     assert "gw-exchange-client" in findings[0]["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The gateway pin: held to the manifest when the manifest publishes one
+# ---------------------------------------------------------------------------
+
+GATEWAY_ARN = "arn:aws:bedrock-agentcore:us-west-2:123:gateway/smarthome-a2a-gw-ab12"
+PINNED_EXCHANGE = {**EXCHANGE, "gateway": GATEWAY_ARN}
+
+
+@pytest.fixture
+def pinned_manifest():
+    return a2a_manifest.build(
+        region="us-west-2", registry_id="Zuy3YNKrPQ5uwE9t", user_pool_id=POOL,
+        discovery_url=DISCOVERY, gateway_url=GW, exchange=PINNED_EXCHANGE)
+
+
+def test_the_published_template_carries_the_pin_and_is_clean(card, pinned_manifest):
+    authorizer = pf.expected_authorizer(card, pinned_manifest)
+    assert authorizer["customJWTAuthorizer"]["allowedWorkloadConfiguration"] == \
+        conf.gateway_only(GATEWAY_ARN)
+    assert pf.check_authorizer(card, authorizer, pinned_manifest) == []
+
+
+def test_a_door_without_the_pin_is_a_note_not_a_block(card, pinned_manifest):
+    authorizer = _drop(pf.expected_authorizer(card, pinned_manifest),
+                       "allowedWorkloadConfiguration")
+    findings = pf.check_authorizer(card, authorizer, pinned_manifest)
+    assert [(f["code"], f["severity"]) for f in findings] == [("gateway-not-pinned", pf.NOTE)]
+    assert GATEWAY_ARN in findings[0]["detail"]
+    assert not pf.is_blocking(findings)
+
+
+def test_a_door_pinned_to_another_gateway_blocks(card, pinned_manifest):
+    authorizer = pf.expected_authorizer(card, pinned_manifest)
+    _set(authorizer, "allowedWorkloadConfiguration", conf.gateway_only(GATEWAY_ARN + "-old"))
+    findings = pf.check_authorizer(card, authorizer, pinned_manifest)
+    assert [(f["code"], f["severity"]) for f in findings] == [("wrong-gateway", pf.BLOCK)]
+
+
+def test_naming_the_gateways_workload_identity_is_pinned_too(card, pinned_manifest):
+    authorizer = pf.expected_authorizer(card, pinned_manifest)
+    _set(authorizer, "allowedWorkloadConfiguration",
+         {"workloadIdentities": ["smarthome-a2a-gw-ab12"]})
+    assert pf.check_authorizer(card, authorizer, pinned_manifest) == []
+
+
+def test_a_manifest_that_names_no_gateway_judges_no_pin(card, manifest):
+    authorizer = pf.expected_authorizer(card, manifest)
+    _set(authorizer, "allowedWorkloadConfiguration", conf.gateway_only(GATEWAY_ARN))
+    assert pf.check_authorizer(card, authorizer, manifest) == []
+
+
+@pytest.mark.parametrize("awc,label", [
+    ("keep", "the published template"),
+    (None, "no pin"),
+    ({"hostingEnvironments": [{"arn": GATEWAY_ARN + "-old"}]}, "another gateway"),
+    ({"workloadIdentities": ["smarthome-a2a-gw-ab12"]}, "by workload identity"),
+])
+def test_on_the_pin_preflight_and_the_gate_reach_the_same_verdict(
+        card, pinned_manifest, awc, label):
+    authorizer = copy.deepcopy(pf.expected_authorizer(card, pinned_manifest))
+    if awc is None:
+        _drop(authorizer, "allowedWorkloadConfiguration")
+    elif awc != "keep":
+        _set(authorizer, "allowedWorkloadConfiguration", awc)
+    pre_blocking = pf.is_blocking(pf.check_authorizer(card, authorizer, pinned_manifest))
+    gate = conf.check(card, _conf_shaped(authorizer), DISCOVERY, CLIENT, PINNED_EXCHANGE)
+    assert pre_blocking == (conf.worst_severity(gate) in (conf.OPEN, conf.CLOSED)), \
+        (label, [f["code"] for f in gate])

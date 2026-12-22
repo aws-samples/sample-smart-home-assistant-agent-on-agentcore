@@ -107,8 +107,31 @@ def expected_groups(card: dict) -> tuple[list[str], list[dict]]:
         return [], findings
 
 
+def gateway_only(gateway_arn: str) -> dict:
+    """`allowedWorkloadConfiguration` that admits only requests this gateway forwarded.
+
+    The same shape `scripts/token_exchange.gateway_only` writes; a test holds the two
+    together (`scripts/tests/test_token_exchange.py`).
+    """
+    return {"hostingEnvironments": [{"arn": gateway_arn}]}
+
+
+def pinned_gateways(jwt: dict) -> tuple[list[str], list[str]]:
+    """`(gateway ARNs, workload identity names)` a door's `allowedWorkloadConfiguration`
+    lists. Both empty when the door has no such restriction."""
+    awc = jwt.get("allowedWorkloadConfiguration") or {}
+    arns = [str(e.get("arn") or "") for e in (awc.get("hostingEnvironments") or [])
+            if isinstance(e, dict) and e.get("arn")]
+    return arns, [str(n) for n in (awc.get("workloadIdentities") or []) if n]
+
+
 def require_exchange(exchange, need_client: bool = False) -> dict:
     """`exchange` as `{"audience", "client"}`, or `ValueError` saying what is missing.
+
+    It may also carry `gateway`, the A2A gateway's ARN. Optional everywhere: the
+    gateway is created after the sub-agents on a fresh install, and a caller that
+    cannot name it yet describes (or judges) the door without that part rather than
+    with a wrong one.
 
     Token exchange is the only way a user's identity reaches a sub-agent, so there is
     no door to describe or judge without its audience. The client may be unknown to a
@@ -152,6 +175,7 @@ def check(card: dict, authorizer: dict | None, discovery_url: str,
     A2A gateway mints for sub-agents, and the gateway's exchange client. The door is
     judged against THAT token (see `_exchange_door`), the only one a sub-agent is
     sent. Required (`require_exchange`); `client` may be "" when it could not be read.
+    With `gateway` (the A2A gateway's ARN) the door is also checked for naming it.
     """
     require_exchange(exchange)
     findings: list[dict] = []
@@ -310,7 +334,49 @@ def _exchange_door(jwt: dict, audience: list[str], app_clients: list[str],
             + f". Set allowedAudience to [{want_audience!r}] and allowedClients to "
             + (f"[{want_client!r}]" if want_client else "the A2A gateway's exchange client")
             + " to close it"))
+    findings.extend(_gateway_pin(jwt, exchange.get("gateway") or ""))
     return findings
+
+
+def _gateway_pin(jwt: dict, gateway_arn: str) -> list[dict]:
+    """Whether the door admits only requests the A2A gateway forwarded.
+
+    `allowedClients` says who MINTED the token, not who presents it. A principal
+    with IAM rights on the gateway's credential provider can mint the same token and
+    call the runtime directly; `allowedWorkloadConfiguration` naming the gateway is
+    what refuses that call.
+
+      - Names other gateways and not this one: the A2A gateway's own requests are
+        refused, so every delegation is (CLOSED).
+      - Absent: the agent works and the direct call above is possible (INFO). Not
+        OPEN: unlike a missing `allowedClients`, no token a user or another agent
+        can obtain gets in, only one from a principal already trusted with the
+        gateway's own credentials.
+
+    Nothing is reported when the gateway's ARN is unknown to the caller.
+    """
+    if not gateway_arn:
+        return []
+    arns, names = pinned_gateways(jwt)
+    gateway_id = gateway_arn.rsplit("/", 1)[-1]
+    # A gateway's workload identity is named after its id, so a door that lists it
+    # by name instead of by ARN is pinned just the same.
+    if gateway_arn in arns or gateway_id in names:
+        return []
+    if arns or names:
+        return [_finding(
+            "wrong-gateway", CLOSED,
+            f"allowedWorkloadConfiguration lists {arns + names} and not the A2A gateway "
+            f"{gateway_arn!r}; the runtime refuses the gateway's requests, so every "
+            "delegation is refused")]
+    return [_finding(
+        "gateway-not-pinned", INFO,
+        "allowedWorkloadConfiguration is not set, so a token minted through the A2A "
+        "gateway's exchange client is accepted on a DIRECT call too, past the "
+        "gateway's policies, guardrail and audit trail. Only a principal with IAM "
+        "rights on the gateway's credential provider can mint one. Set "
+        f"allowedWorkloadConfiguration.hostingEnvironments to [{{'arn': {gateway_arn!r}}}] "
+        "so the runtime answers only what the gateway forwarded")]
 
 
 def worst_severity(findings: list[dict]) -> str:
@@ -330,14 +396,18 @@ def authorizer_for(card: dict, discovery_url: str, exchange: dict) -> dict:
     scripts/a2a-authorizer-contract.py so an agent's author can copy it rather than
     infer it from a failure. It is the closed door: the sub-agents' audience, from
     the A2A gateway's exchange client only (`exchange`, as in `check`, with the
-    client required because a door without it is the open one).
+    client required because a door without it is the open one), and, when the
+    gateway's ARN is known, only on a request that gateway forwarded.
     """
     require_exchange(exchange, need_client=True)
     groups, _ = expected_groups(card)
+    gateway = ({"allowedWorkloadConfiguration": gateway_only(exchange["gateway"])}
+               if exchange.get("gateway") else {})
     return {
         "discoveryUrl": discovery_url,
         "allowedAudience": [exchange["audience"]],
         "allowedClients": [exchange["client"]],
+        **gateway,
         "customClaims": [{
             "inboundTokenClaimName": CLAIM_NAME,
             "inboundTokenClaimValueType": CLAIM_VALUE_TYPE,

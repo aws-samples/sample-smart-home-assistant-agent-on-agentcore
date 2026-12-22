@@ -46,8 +46,11 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "shared"))
 sys.path.insert(0, str(REPO / "scripts"))
 
+import boto3  # noqa: E402
+
 import a2a_conformance as conf  # noqa: E402
 import agent_registry as registry_ns  # noqa: E402
+import exchange_ops  # noqa: E402
 import token_exchange  # noqa: E402
 
 REGION = "us-west-2"
@@ -79,7 +82,17 @@ def _exchange() -> dict:
         settings = token_exchange.settings(stack)
     except token_exchange.NotProvisioned as exc:
         sys.exit(str(exc))
-    return {"audience": settings.aud_agents, "client": settings.gateway_client}
+    # The A2A gateway itself is part of the door (`allowedWorkloadConfiguration`).
+    # Looked up live: it is created by setup-a2a-gateway.py, not by the stack.
+    gateway = exchange_ops.a2a_gateway(
+        boto3.client("bedrock-agentcore-control", region_name=REGION))
+    if not gateway:
+        print(f"WARNING no {exchange_ops.A2A_GATEWAY_NAME} gateway in this account: the "
+              "authorizer below cannot name it, so it admits a direct call that carries "
+              "the gateway's token. Run scripts/setup-a2a-gateway.py and print this again.",
+              file=sys.stderr)
+    return {"audience": settings.aud_agents, "client": settings.gateway_client,
+            "gateway": (gateway or {}).get("gatewayArn") or ""}
 
 
 def _card_from_record(record_id: str) -> dict:
@@ -139,6 +152,10 @@ def main(argv=None) -> int:
     print(f"#   aud {exchange['audience']!r}, client_id {exchange['client']!r}.")
     print("#   Set BOTH allowedAudience and allowedClients as below; the audience")
     print("#   alone leaves the agent callable around the gateway.")
+    if exchange.get("gateway"):
+        print("#   allowedWorkloadConfiguration names the A2A gateway: the runtime then")
+        print("#   answers only a request that gateway forwarded, so the same token")
+        print("#   presented directly is refused (\"Transaction token required\").")
     print()
 
     if args.format == "json":

@@ -506,6 +506,12 @@ def main(argv=None) -> int:
     gw = ensure_gateway(ac, s)
     log(f"status={gw.get('status')} url={gw.get('gatewayUrl')}")
     ensure_targets(ac, gw["gatewayId"], agents, s)
+    # The sub-agents were deployed before this gateway existed, so their doors could
+    # not name it. Now they can: nothing but a request this gateway forwarded gets in.
+    log("sub-agent doors (pinned to this gateway):")
+    for entry in agents:
+        if entry.get("runtimeId"):
+            log(exchange_ops.lock_door(ac, entry, s, gw["gatewayArn"], apply=True))
     if args.policy:
         ensure_policy_engine(ac, gw["gatewayArn"], agents, args.policy)
 

@@ -311,3 +311,78 @@ def test_under_exchange_the_audience_alone_still_lets_any_exchange_client_in():
     findings = conf.check(CARD, _exchange_door(["smarthome-agents"]), DISCOVERY, CLIENT, EXCHANGE)
     assert _codes(findings) == {"front-door-open"}
     assert "idToken" not in findings[0]["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The door, continued: only on a request the A2A gateway forwarded
+# ---------------------------------------------------------------------------
+
+GATEWAY_ARN = "arn:aws:bedrock-agentcore:us-west-2:123:gateway/smarthome-a2a-gw-abc"
+WITH_GATEWAY = {**EXCHANGE, "gateway": GATEWAY_ARN}
+
+
+def _pinned(awc):
+    door = _exchange_door(["smarthome-agents"], ["gw-exchange-client"])
+    if awc is not None:
+        door["customJWTAuthorizer"]["allowedWorkloadConfiguration"] = awc
+    return door
+
+
+def test_a_door_pinned_to_the_gateway_has_no_findings():
+    door = _pinned(conf.gateway_only(GATEWAY_ARN))
+    assert conf.check(CARD, door, DISCOVERY, CLIENT, WITH_GATEWAY) == []
+
+
+def test_the_generator_pins_the_gateway_when_it_is_known_and_only_then():
+    with_gw = conf.authorizer_for(CARD, DISCOVERY, WITH_GATEWAY)
+    assert with_gw["allowedWorkloadConfiguration"] == {
+        "hostingEnvironments": [{"arn": GATEWAY_ARN}]}
+    assert conf.check(CARD, {"customJWTAuthorizer": with_gw}, DISCOVERY, CLIENT, WITH_GATEWAY) == []
+    assert "allowedWorkloadConfiguration" not in conf.authorizer_for(CARD, DISCOVERY, EXCHANGE)
+
+
+def test_a_door_that_names_the_gateways_workload_identity_is_pinned_too():
+    """The service takes either form, and a gateway's workload identity carries the
+    gateway's id as its name. Reporting the second form would send an operator to
+    fix a door that already refuses the direct call."""
+    door = _pinned({"workloadIdentities": ["smarthome-a2a-gw-abc"]})
+    assert conf.check(CARD, door, DISCOVERY, CLIENT, WITH_GATEWAY) == []
+
+
+def test_an_unpinned_door_is_info_because_it_works_and_no_user_token_gets_in():
+    """Not OPEN: the token that gets in on a direct call can only be minted by a
+    principal already trusted with the gateway's credential provider. Reporting it
+    next to "users' own idTokens are accepted" would teach operators to ignore OPEN."""
+    findings = conf.check(CARD, _pinned(None), DISCOVERY, CLIENT, WITH_GATEWAY)
+    assert [(f["code"], f["severity"]) for f in findings] == [("gateway-not-pinned", conf.INFO)]
+    assert GATEWAY_ARN in findings[0]["detail"]
+    assert conf.worst_severity(findings) == conf.INFO
+
+
+def test_a_door_pinned_to_another_gateway_refuses_every_delegation():
+    other = GATEWAY_ARN + "-old"
+    for awc in (conf.gateway_only(other), {"workloadIdentities": ["something-else"]}):
+        findings = conf.check(CARD, _pinned(awc), DISCOVERY, CLIENT, WITH_GATEWAY)
+        assert [(f["code"], f["severity"]) for f in findings] == [("wrong-gateway", conf.CLOSED)]
+
+
+def test_a_second_gateway_alongside_ours_is_not_a_finding():
+    awc = {"hostingEnvironments": [{"arn": GATEWAY_ARN + "-b"}, {"arn": GATEWAY_ARN}]}
+    assert conf.check(CARD, _pinned(awc), DISCOVERY, CLIENT, WITH_GATEWAY) == []
+
+
+def test_without_the_gateways_arn_the_pin_is_not_judged():
+    """A caller that cannot name the gateway (a fresh install, a failed lookup) gets
+    no verdict on this part, in either direction."""
+    for awc in (None, conf.gateway_only(GATEWAY_ARN + "-old")):
+        for exchange in (EXCHANGE, {**EXCHANGE, "gateway": ""}):
+            assert conf.check(CARD, _pinned(awc), DISCOVERY, CLIENT, exchange) == []
+
+
+def test_the_pin_is_not_reported_on_top_of_a_door_that_is_already_wrong():
+    """`_exchange_door` reports the audience and client first; the pin is one more
+    line, never a replacement for them."""
+    door = _exchange_door(["smarthome-agents"], ["some-other-client"])
+    findings = conf.check(CARD, door, DISCOVERY, CLIENT, WITH_GATEWAY)
+    assert "wrong-client" in _codes(findings)
+    assert conf.worst_severity(findings) == conf.CLOSED

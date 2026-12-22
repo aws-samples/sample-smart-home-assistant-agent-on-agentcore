@@ -10,7 +10,8 @@ has its own writer:
   orchestrator runtimes   env naming their provider and audiences; `Authorization`
                           OFF the header allowlist            runtime_inbound.py
   sub-agent runtimes      env; an authorizer that accepts only the sub-agents'
-                          audience from the gateway's client  a2a-agent-registry/deploy.py
+                          audience from the gateway's client, on a request the
+                          A2A gateway itself forwarded        a2a-agent-registry/deploy.py
   gateways                the derived audiences in `allowedAudience`; A2A targets
                           that exchange instead of passing through      setup-obo.py
   IAM                     each role may exchange through its OWN provider only
@@ -117,7 +118,22 @@ def sub_agent_env(s: Settings) -> dict[str, str]:
     }
 
 
-def sub_agent_authorizer(jwt: Mapping[str, Any], s: Settings) -> dict:
+def gateway_only(gateway_arn: str) -> dict:
+    """`allowedWorkloadConfiguration` admitting requests the A2A gateway forwarded.
+
+    AgentCore accepts a request at such a door only when its workload identity
+    chain includes the listed gateway; a direct call is refused with "Transaction
+    token required", whatever bearer it carries.
+    """
+    if not gateway_arn:
+        raise ValueError("the A2A gateway's ARN is needed to pin a door to it")
+    return {"hostingEnvironments": [{"arn": gateway_arn}]}
+
+
+_DOOR_FIELDS = ("allowedAudience", "allowedClients", "allowedWorkloadConfiguration")
+
+
+def sub_agent_authorizer(jwt: Mapping[str, Any], s: Settings, gateway_arn: str = "") -> dict:
     """A sub-agent Runtime's `customJWTAuthorizer`: the front door, closed.
 
     `jwt` supplies everything else (the discovery URL and the `cognito:groups` door
@@ -131,16 +147,42 @@ def sub_agent_authorizer(jwt: Mapping[str, Any], s: Settings) -> dict:
     through the gateway, and the container refuses one as well
     (common/server.resolve_caller).
 
+    And ONLY on a request the A2A gateway forwarded (`gateway_only`). The client
+    says who minted the token, not who is presenting it: a principal with IAM
+    rights on the gateway's credential provider can mint the same token and call
+    the runtime directly, past Cedar, the guardrail and the gateway's audit trail.
+    Measured 2026-12-21: with the gateway listed, that call is refused and the
+    gateway's own is answered. It works because the targets EXCHANGE, so the
+    gateway authenticates as itself and stamps the request; under JWT passthrough
+    the same setting refused the gateway too (2026-10-03, 2026-12-03).
+
+    `gateway_arn` is "" only while there is no A2A gateway yet, which is a fresh
+    install between a2a-agent-registry/deploy.py and setup-a2a-gateway.py. The
+    door then has the audience and the client and no gateway to name, and
+    setup-a2a-gateway.py pins it once the gateway exists. Any restriction `jwt`
+    already carries is dropped, never kept: it names a gateway that is gone.
+
     The door therefore requires an A2A gateway target that EXCHANGES, which is what
     setup-a2a-gateway.py and the admin API's reconcile create. A target that still
     passes the caller's token through (one created before token exchange) gets
     every delegation refused until setup-obo.py converts it; that is the safe
     failure, and the door is not widened to wait for it.
     """
-    out = {k: v for k, v in dict(jwt).items() if k not in ("allowedAudience", "allowedClients")}
+    out = {k: v for k, v in dict(jwt).items() if k not in _DOOR_FIELDS}
     out["allowedAudience"] = [s.aud_agents]
     out["allowedClients"] = [s.gateway_client]
+    if gateway_arn:
+        out["allowedWorkloadConfiguration"] = gateway_only(gateway_arn)
     return out
+
+
+def door_summary(jwt: Mapping[str, Any]) -> str:
+    """One line saying what a door admits, for the writers' logs."""
+    arns = [e.get("arn", "") for e in
+            ((jwt.get("allowedWorkloadConfiguration") or {}).get("hostingEnvironments") or [])]
+    via = ", ".join(a.rsplit("/", 1)[-1] for a in arns) if arns else "ANY caller (no gateway pinned)"
+    return (f"audience {jwt.get('allowedAudience')} clients {jwt.get('allowedClients') or '-'} "
+            f"via {via}")
 
 
 def gateway_audiences(s: Settings, kind: str) -> list[str]:
