@@ -28,6 +28,33 @@ export class SmartHomeStack extends cdk.Stack {
     super(scope, id, props);
 
     // ========================
+    // Who may invoke the tool Lambdas through their resource policy
+    //
+    // The five Lambdas behind the tools gateway each carry a resource policy
+    // statement for the AgentCore service principal. It used to be unconditional,
+    // which names a whole AWS service rather than our gateway: the confused-deputy
+    // shape, any gateway in any account being the deputy. It is now bound to this
+    // account and to the tools gateway.
+    //
+    // The gateway is created after this stack, by the AgentCore CLI, so its id is
+    // not known here; its name is (`SmartHomeGateway` in project `smarthome`,
+    // scripts/setup-agentcore.py), and a gateway's id is its name in lower case
+    // plus a random suffix.
+    //
+    // Measured 2026-12-22 with a second gateway: the service does not use this
+    // statement. A gateway invokes a Lambda target with its own execution role
+    // (CreateGatewayTarget refuses a role without lambda:InvokeFunction, and a
+    // call fails once the role loses it, whatever this policy says). What lets
+    // the tools gateway in is its role's identity policy; this statement only
+    // bounds what the service principal could ever be used for.
+    // ========================
+    const toolsGatewayInvoke: lambda.Permission = {
+      principal: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
+      sourceAccount: cdk.Aws.ACCOUNT_ID,
+      sourceArn: `arn:aws:bedrock-agentcore:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:gateway/smarthome-smarthomegateway-*`,
+    };
+
+    // ========================
     // Cognito User Pool
     // ========================
     const userPool = new cognito.UserPool(this, "SmartHomeUserPool", {
@@ -281,9 +308,7 @@ export class SmartHomeStack extends cdk.Stack {
       resources: [`arn:aws:iot:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:topic/smarthome/*`],
     }));
 
-    iotControlLambda.addPermission("AgentCoreGatewayInvoke", {
-      principal: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
-    });
+    iotControlLambda.addPermission("AgentCoreGatewayInvoke", toolsGatewayInvoke);
 
     // ========================
     // Lambda - IoT Discovery (AgentCore Gateway target)
@@ -298,9 +323,7 @@ export class SmartHomeStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_WEEK,
     });
 
-    iotDiscoveryLambda.addPermission("AgentCoreGatewayInvoke", {
-      principal: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
-    });
+    iotDiscoveryLambda.addPermission("AgentCoreGatewayInvoke", toolsGatewayInvoke);
 
     // ========================
     // DynamoDB - Device State
@@ -447,9 +470,7 @@ export class SmartHomeStack extends cdk.Stack {
     deviceStateTable.grantReadData(iotQueryLambda);
     sensorHistoryTable.grantReadData(iotQueryLambda);
 
-    iotQueryLambda.addPermission("AgentCoreGatewayInvoke", {
-      principal: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
-    });
+    iotQueryLambda.addPermission("AgentCoreGatewayInvoke", toolsGatewayInvoke);
 
     // ========================
     // Lambda - Navigation DeepLink (AgentCore Gateway target)
@@ -472,9 +493,7 @@ export class SmartHomeStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_WEEK,
     });
 
-    navDeepLinkLambda.addPermission("AgentCoreGatewayInvoke", {
-      principal: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
-    });
+    navDeepLinkLambda.addPermission("AgentCoreGatewayInvoke", toolsGatewayInvoke);
 
     // ========================
     // Cognito Admin Group + Default Admin User
@@ -1511,9 +1530,7 @@ export class SmartHomeStack extends cdk.Stack {
       actions: ["bedrock:Retrieve", "bedrock:RetrieveAndGenerate"],
       resources: ["*"],
     }));
-    kbQueryLambda.addPermission("AgentCoreGatewayInvoke", {
-      principal: new iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
-    });
+    kbQueryLambda.addPermission("AgentCoreGatewayInvoke", toolsGatewayInvoke);
 
     // Grant admin Lambda KB-related permissions
     adminLambda.addEnvironment("KB_DOCS_BUCKET", kbDocsBucket.bucketName);

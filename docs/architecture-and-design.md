@@ -1075,6 +1075,22 @@ and denied", while the same request through the A2A gateway was answered. The
 wording differs from the direct call's "Transaction token required": the second
 gateway did stamp its request, and the runtime read the stamp and refused it.
 
+**Behind the tools gateway the same question has a different answer.** Its five
+targets are Lambda functions, which have no authorizer to pin; what decides who can
+invoke them is IAM. A gateway invokes a Lambda target with its own execution role
+(`GATEWAY_IAM_ROLE`), so the grant that matters is `lambda:InvokeFunction` in that
+role's identity policy, and it lists these five functions only. Measured with the
+same second gateway: `CreateGatewayTarget` refuses a role without the permission,
+and a target created while the role had it fails on every call once the role loses
+it, although the function's resource policy allowed the AgentCore service principal
+the whole time. That resource policy statement (`AgentCoreGatewayInvoke`, one per
+function in `cdk/lib/smarthome-stack.ts`) is therefore not what lets the gateway in.
+It used to be unconditional, the confused-deputy shape; it now carries
+`aws:SourceAccount` and an `aws:SourceArn` pattern for the tools gateway, so the
+service principal is bounded to this deployment even if the service starts using it.
+`scripts/tests/test_tool_lambda_permissions.py` keeps a bare service principal out
+of the stack.
+
 **Claims survive the exchange.** The pre-token trigger runs on every exchange
 (`TokenGeneration_TokenExchange`), so a derived token carries the `cognito:groups`
 and `brand` the user has now, and since trigger version 2 it also carries `email`
