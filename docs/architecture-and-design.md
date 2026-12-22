@@ -1083,13 +1083,15 @@ role's identity policy, and it lists these five functions only. Measured with th
 same second gateway: `CreateGatewayTarget` refuses a role without the permission,
 and a target created while the role had it fails on every call once the role loses
 it, although the function's resource policy allowed the AgentCore service principal
-the whole time. That resource policy statement (`AgentCoreGatewayInvoke`, one per
-function in `cdk/lib/smarthome-stack.ts`) is therefore not what lets the gateway in.
-It used to be unconditional, the confused-deputy shape; it now carries
-`aws:SourceAccount` and an `aws:SourceArn` pattern for the tools gateway, so the
-service principal is bounded to this deployment even if the service starts using it.
-`scripts/tests/test_tool_lambda_permissions.py` keeps a bare service principal out
-of the stack.
+the whole time. So the functions carry no resource policy at all. Each used to have
+a statement for the AgentCore service principal (`AgentCoreGatewayInvoke` in
+`cdk/lib/smarthome-stack.ts`), unconditional at first, which is the confused-deputy
+shape: it names an AWS service, not this deployment's gateway. Nothing used it, so
+it was removed rather than narrowed, and all five tools answer as before.
+`scripts/tests/test_tool_lambda_permissions.py` keeps it from coming back. What
+protects these functions is therefore who can write a gateway role's policy: a
+second gateway in the same account whose role may invoke one reaches it with no
+Cedar policy in front.
 
 **Claims survive the exchange.** The pre-token trigger runs on every exchange
 (`TokenGeneration_TokenExchange`), so a derived token carries the `cognito:groups`
